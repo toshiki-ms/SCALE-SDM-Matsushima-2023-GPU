@@ -114,13 +114,41 @@ contains
     logical, intent(in) :: flag_onlylower
 
     ! work for FCT
+#ifdef _OPENACC
+    real(RP), allocatable, save :: phi_lo(:,:,:)
+#else
     real(RP) :: phi_lo(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: pjpls(:,:,:)
+#else
     real(RP) :: pjpls(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: pjmns(:,:,:)
+#else
     real(RP) :: pjmns(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qjpls(:,:,:)
+#else
     real(RP) :: qjpls(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qjmns(:,:,:)
+#else
     real(RP) :: qjmns(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: rjpls(:,:,:)
+#else
     real(RP) :: rjpls(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: rjmns(:,:,:)
+#else
     real(RP) :: rjmns(KA,IA,JA)
+#endif
 
     real(RP) :: qmin, qmax
     real(RP) :: zerosw, dirsw
@@ -133,8 +161,97 @@ contains
     integer :: k, i, j, ijs
     integer :: KKS, KKE
     integer :: IIS, IIE, JJS, JJE
+#ifdef _OPENACC
+    logical, allocatable, save :: recv_dir(:)
+#else
     logical :: recv_dir(26)
+#endif
     !---------------------------------------------------------------------------
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(phi_lo) ) then
+   if ( lbound(phi_lo,1) /= 1 .or. ubound(phi_lo,1) /= KA .or. lbound(phi_lo,2) /= 1 .or. ubound(phi_lo,2) /= IA .or. lbound(phi_lo,3) /= 1 .or. ubound(phi_lo,3) /= JA ) then
+      !$acc exit data delete(phi_lo)
+      deallocate( phi_lo )
+   endif
+endif
+if ( .not. allocated(phi_lo) ) then
+   allocate( phi_lo(KA,IA,JA) )
+   !$acc enter data create(phi_lo)
+endif
+if ( allocated(pjpls) ) then
+   if ( lbound(pjpls,1) /= 1 .or. ubound(pjpls,1) /= KA .or. lbound(pjpls,2) /= 1 .or. ubound(pjpls,2) /= IA .or. lbound(pjpls,3) /= 1 .or. ubound(pjpls,3) /= JA ) then
+      !$acc exit data delete(pjpls)
+      deallocate( pjpls )
+   endif
+endif
+if ( .not. allocated(pjpls) ) then
+   allocate( pjpls(KA,IA,JA) )
+   !$acc enter data create(pjpls)
+endif
+if ( allocated(pjmns) ) then
+   if ( lbound(pjmns,1) /= 1 .or. ubound(pjmns,1) /= KA .or. lbound(pjmns,2) /= 1 .or. ubound(pjmns,2) /= IA .or. lbound(pjmns,3) /= 1 .or. ubound(pjmns,3) /= JA ) then
+      !$acc exit data delete(pjmns)
+      deallocate( pjmns )
+   endif
+endif
+if ( .not. allocated(pjmns) ) then
+   allocate( pjmns(KA,IA,JA) )
+   !$acc enter data create(pjmns)
+endif
+if ( allocated(qjpls) ) then
+   if ( lbound(qjpls,1) /= 1 .or. ubound(qjpls,1) /= KA .or. lbound(qjpls,2) /= 1 .or. ubound(qjpls,2) /= IA .or. lbound(qjpls,3) /= 1 .or. ubound(qjpls,3) /= JA ) then
+      !$acc exit data delete(qjpls)
+      deallocate( qjpls )
+   endif
+endif
+if ( .not. allocated(qjpls) ) then
+   allocate( qjpls(KA,IA,JA) )
+   !$acc enter data create(qjpls)
+endif
+if ( allocated(qjmns) ) then
+   if ( lbound(qjmns,1) /= 1 .or. ubound(qjmns,1) /= KA .or. lbound(qjmns,2) /= 1 .or. ubound(qjmns,2) /= IA .or. lbound(qjmns,3) /= 1 .or. ubound(qjmns,3) /= JA ) then
+      !$acc exit data delete(qjmns)
+      deallocate( qjmns )
+   endif
+endif
+if ( .not. allocated(qjmns) ) then
+   allocate( qjmns(KA,IA,JA) )
+   !$acc enter data create(qjmns)
+endif
+if ( allocated(rjpls) ) then
+   if ( lbound(rjpls,1) /= 1 .or. ubound(rjpls,1) /= KA .or. lbound(rjpls,2) /= 1 .or. ubound(rjpls,2) /= IA .or. lbound(rjpls,3) /= 1 .or. ubound(rjpls,3) /= JA ) then
+      !$acc exit data delete(rjpls)
+      deallocate( rjpls )
+   endif
+endif
+if ( .not. allocated(rjpls) ) then
+   allocate( rjpls(KA,IA,JA) )
+   !$acc enter data create(rjpls)
+endif
+if ( allocated(rjmns) ) then
+   if ( lbound(rjmns,1) /= 1 .or. ubound(rjmns,1) /= KA .or. lbound(rjmns,2) /= 1 .or. ubound(rjmns,2) /= IA .or. lbound(rjmns,3) /= 1 .or. ubound(rjmns,3) /= JA ) then
+      !$acc exit data delete(rjmns)
+      deallocate( rjmns )
+   endif
+endif
+if ( .not. allocated(rjmns) ) then
+   allocate( rjmns(KA,IA,JA) )
+   !$acc enter data create(rjmns)
+endif
+if ( allocated(recv_dir) ) then
+   if ( lbound(recv_dir,1) /= 1 .or. ubound(recv_dir,1) /= 26 ) then
+      !$acc exit data delete(recv_dir)
+      deallocate( recv_dir )
+   endif
+endif
+if ( .not. allocated(recv_dir) ) then
+   allocate( recv_dir(26) )
+   !$acc enter data create(recv_dir)
+endif
+#endif
+!$acc data copy(qflx_anti) copyin(phi_in, DENS0, DENS, qflx_hi, qflx_lo, mflx_hi, RDZ, RDX, RDY, GSQRT, MAPF) &
+    !$acc     create(phi_lo, pjpls, pjmns, qjpls, qjmns, rjpls, rjmns, recv_dir) async
 
 #ifdef DEBUG
     qflx_anti(:,:,:,:) = UNDEF
@@ -158,6 +275,7 @@ contains
        if( BND_U ) KKE = KE-1
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KKS, KKE
@@ -173,6 +291,7 @@ contains
        k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k)
        do j = JJS, JJE
        do i = IIS, IIE
           if( BND_D ) then
@@ -189,6 +308,7 @@ contains
 
        if ( .not. TwoD ) then
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS  , JJE
           do i = IIS-1, IIE
           do k = KS, KE
@@ -206,6 +326,7 @@ contains
        end if
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS  , IIE
        do k = KS, KE
@@ -229,6 +350,7 @@ contains
        !--- update monotone scheme
        if ( TwoD ) then
           !$omp parallel do private(j,k) OMP_SCHEDULE_
+          !$acc parallel loop async collapse(2) default(present)
           do j = JJS-1, JJE+1
           do k = KKS, KKE
 #ifdef DEBUG
@@ -247,6 +369,7 @@ contains
           enddo
        else
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS-1, JJE+1
           do i = IIS-1, IIE+1
           do k = KKS, KKE
@@ -277,6 +400,7 @@ contains
        !--- calc net incoming quantity change by antidiffusive flux
        if ( TwoD ) then
           !$omp parallel do private(j,k) OMP_SCHEDULE_
+          !$acc parallel loop async collapse(2) default(present)
           do j = JJS, JJE
           do k = KS, KE
 #ifdef DEBUG
@@ -292,6 +416,7 @@ contains
           enddo
        else
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -319,6 +444,7 @@ contains
        !--- calc net outgoing quantity change by antidiffusive flux
        if ( TwoD ) then
           !$omp parallel do private(j,k) OMP_SCHEDULE_
+          !$acc parallel loop async collapse(2) default(present)
           do j = JJS, JJE
           do k = KS, KE
 #ifdef DEBUG
@@ -334,6 +460,7 @@ contains
           enddo
        else
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -369,6 +496,7 @@ contains
           if ( TwoD ) then
              i = IS
              !$omp parallel do private(j,k,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(2) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
              do k = KKS, KKE
                 rw = (mflx_hi(k,i,j,ZDIR)+mflx_hi(k-1,i  ,j  ,ZDIR)) * RDZ(k) ! 2 * rho * w / dz
@@ -415,6 +543,7 @@ contains
              if( BND_D ) then
              ! k = KS
              !$omp parallel do private(j,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(1) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
                 rw = (mflx_hi(KS,i,j,ZDIR)                           ) * RDZ(KS)! 2 * rho * w / dz
                 ru = 0.0_RP
@@ -460,6 +589,7 @@ contains
              if( BND_U ) then
              ! k = KE
              !$omp parallel do private(j,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(1) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
                 rw = (                     mflx_hi(KE-1,i  ,j  ,ZDIR)) * RDZ(KE)! 2 * rho * w / dz
                 ru = 0.0_RP
@@ -504,6 +634,7 @@ contains
 
           else
              !$omp parallel do private(i,j,k,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(3) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
                 do i = IIS, IIE
                    !OCL SIMD
@@ -589,6 +720,7 @@ contains
              if( BND_D ) then
              ! k = KS
              !$omp parallel do private(i,j,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(2) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
              do i = IIS, IIE
                 rw = (mflx_hi(KS,i,j,ZDIR)                           ) * RDZ(KS)! 2 * rho * w / dz
@@ -672,6 +804,7 @@ contains
              if( BND_U ) then
              ! k = KE
              !$omp parallel do private(i,j,rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(2) default(present) private(rw,ru,rv,fact,qa_in,qb_in,qa_lo,qb_lo,qmax,qmin)
              do j = JJS, JJE
              do i = IIS, IIE
                 rw = (                     mflx_hi(KE-1,i  ,j  ,ZDIR)) * RDZ(KE)! 2 * rho * w / dz
@@ -758,6 +891,7 @@ contains
           if ( twoD ) then
              i = IS
              !$omp parallel do private(j,k,qmax,qmin) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(2) default(present) private(qmax,qmin)
              do j = JJS, JJE
              do k = KKS, KKE
 #ifdef DEBUG
@@ -802,6 +936,7 @@ contains
              k = IUNDEF; j = IUNDEF
 #endif
              !$omp parallel do private(i,j,qmax,qmin) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(1) default(present) private(i,qmax,qmin)
              do j = JJS, JJE
                 if( BND_D ) then
 #ifdef DEBUG
@@ -877,6 +1012,7 @@ contains
 #endif
           else
              !$omp parallel do private(i,j,k,qmax,qmin) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(3) default(present) private(qmax,qmin)
              do j = JJS, JJE
                 do i = IIS, IIE
                    !OCL SIMD
@@ -936,6 +1072,7 @@ contains
              k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
              !$omp parallel do private(i,j,qmax,qmin) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(2) default(present) private(qmax,qmin)
              do j = JJS, JJE
              do i = IIS, IIE
                 if( BND_D ) then
@@ -1041,6 +1178,7 @@ contains
        !--- incoming flux limitation factor (0-1)
        if ( .not. flag_onlylower ) then
        !$omp parallel do private(i,j,k,zerosw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(zerosw)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KS, KE
@@ -1061,6 +1199,7 @@ contains
 
        !--- outgoing flux limitation factor (0-1)
        !$omp parallel do private(i,j,k,zerosw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(zerosw)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KS, KE
@@ -1111,6 +1250,7 @@ contains
        !--- update high order flux with antidiffusive flux
        if ( flag_onlylower ) then
        !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(dirsw)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KKS, KKE
@@ -1130,6 +1270,7 @@ contains
        enddo
        else
        !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(dirsw)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KKS, KKE
@@ -1154,6 +1295,7 @@ contains
        k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
        !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS, JJE
        do i = IIS, IIE
           if( BND_D ) then
@@ -1183,6 +1325,7 @@ contains
 
           if ( flag_onlylower ) then
           !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present) private(dirsw)
           do j = JJS, JJE
           do i = ijs, IIE
           do k = KS, KE
@@ -1202,6 +1345,7 @@ contains
           enddo
           else
           !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present) private(dirsw)
           do j = JJS, JJE
           do i = ijs, IIE
           do k = KS, KE
@@ -1234,6 +1378,7 @@ contains
        end if
        if ( flag_onlylower ) then
        !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(dirsw)
        do j = ijs, JJE
        do i = IIS, IIE
        do k = KS, KE
@@ -1253,6 +1398,7 @@ contains
        enddo
        else
        !$omp parallel do private(i,j,k,dirsw) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(dirsw)
        do j = ijs, JJE
        do i = IIS, IIE
        do k = KS, KE
@@ -1280,6 +1426,8 @@ contains
     enddo
     enddo
 
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_fvm_fct
 
@@ -1292,6 +1440,7 @@ contains
     use scale_const, only: &
        EPSILON => CONST_EPS
     implicit none
+    !$acc routine seq
     real(RP), intent(out) :: fact(0:1,-1:1,-1:1)
     real(RP), intent(in)  :: rw, ru, rv
 
@@ -1342,6 +1491,7 @@ contains
     fact(1, 0,-1) = (1.0_RP-sign_vw) * (1.0_RP-umax) * ( vgew * wv * (1.0_RP-uv) + (1.0_RP-vgew) * vw * (1.0_RP-uw) )
     fact(0, 1, 1) =         sign_uv  * (1.0_RP-wmax) * ( ugev * vu * (1.0_RP-wu) + (1.0_RP-ugev) * uv * (1.0_RP-wv) )
     fact(0, 1,-1) = (1.0_RP-sign_uv) * (1.0_RP-wmax) * ( ugev * vu * (1.0_RP-wu) + (1.0_RP-ugev) * uv * (1.0_RP-wv) )
+
 
     return
   end subroutine get_fact_fct

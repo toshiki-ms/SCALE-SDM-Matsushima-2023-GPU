@@ -48,6 +48,15 @@ OBJS	= \
 	  $(SDM_BUILD_DIR)/sdm_qrandom.o \
 	  $(SDM_BUILD_DIR)/sdm_common.o
 
+ifeq ($(SDM_H5CHUNK),T)
+OBJS	+= $(SDM_BUILD_DIR)/sdm_h5chunk.o
+endif
+
+ifeq ($(SCALE_ENABLE_CUDA),T)
+MODS	+= $(SDM_BUILD_DIR)/m_sdm_gpu.mod
+OBJS	+= $(SDM_BUILD_DIR)/sdm_gpu.o $(SDM_BUILD_DIR)/sdm_gpu_cuda.o
+endif
+
 all: makedir $(LIBDIR)/$(LIBNAME) makemodules scale_atmos_phy_mp_sdm.F90
 
 makedir:
@@ -140,6 +149,15 @@ $(SDM_BUILD_DIR)/sdm_qrandom.o: sdm_qrandom.F90 \
 	$(SCALESRCDIR)/scale_io.o \
 	$(SCALESRCDIR)/scale_prc.o
 	$(FC) $(FFLAGS) -I$(SCALELIBDIR)/include -I$(BUILD_DIR) -I$(SCALESRCDIR) -I$(MODDIR) $(MODDIROPT) $(SDM_BUILD_DIR) -o $@ -c $<
+
+$(SDM_BUILD_DIR)/sdm_gpu.o: sdm_gpu.F90
+	$(FC) $(FFLAGS) $(MODDIROPT) $(SDM_BUILD_DIR) -o $@ -c $<
+
+$(SDM_BUILD_DIR)/sdm_h5chunk.o: sdm_h5chunk.c
+	$(CC) $(CFLAGS) $(SCALE_HDF5_INCLUDE) -o $@ -c $<
+
+$(SDM_BUILD_DIR)/sdm_gpu_cuda.o: gpu/sdm_gpu.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ -c $<
 
 $(SDM_BUILD_DIR)/sdm_common.o: sdm_common.f90 \
 	$(DEPENDLIB) \

@@ -162,6 +162,7 @@ contains
 
        allocate( PROG(KA,IA,JA,1) ) ! for safety
        PROG(:,:,:,:) = UNDEF
+       !$acc enter data copyin(PROG) ! not used, kept on the GPU so that the dynamics does not copy it
        ATMOS_DYN_RESTART_OUTPUT = .false.
 
     endif
@@ -178,7 +179,10 @@ contains
     LOG_NEWLINE
     LOG_INFO("ATMOS_DYN_vars_finalize",*) 'Finalize'
 
-    if ( allocated( PROG ) ) deallocate( PROG )
+    if ( allocated( PROG ) ) then
+       !$acc exit data delete(PROG)
+       deallocate( PROG )
+    endif
 
     return
   end subroutine ATMOS_DYN_vars_finalize

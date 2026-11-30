@@ -273,6 +273,14 @@ all:
 	$(MAKE) build
 	$(MAKE) install
 
+ifeq ($(SCALE_ENABLE_CUDA),T)
+OBJS += $(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_heve_cuda.o
+OBJS += $(BUILD_DIR)/scale_comm_cartesC_cuda.o
+OBJS += $(BUILD_DIR)/scale_atmos_phy_tb_smg_cuda.o
+OBJS += $(BUILD_DIR)/scale_statistics_cuda.o
+OBJS += $(BUILD_DIR)/scale_atmos_diagnostic_cuda.o
+endif
+
 build:
 	@echo;echo "Entering scalelib..."; echo "Current version is " $(LIBVERSION)
 	mkdir -p $(BUILD_DIR)
@@ -364,7 +372,7 @@ dependency:
 
 
 .SUFFIXES:
-.SUFFIXES: .o .F90 .c .erb .mod
+.SUFFIXES: .o .F90 .c .cu .erb .mod
 
 %.F90 : %.F90.erb
 	erb $< > $@
@@ -410,6 +418,8 @@ $(OBJS_FOR_DYN) : $(BUILD_DIR)/%.o : %.F90
 	$(FC) $(FFLAGS_DYN) $(ADDITIONAL_FFLAGS) -DVERSION_MACRO=\"$(LIBVERSION)\" -I$(SCALELIBDIR)/include -I$(BUILD_DIR) $(SCALE_PAPI_INCLUDE) $(SCALE_NETCDF_INCLUDE) $(CONTRIB_INCLUDE) $(MODDIROPT) $(BUILD_DIR) -o $@ -c $<
 $(BUILD_DIR)/%.o : %.c
 	$(CC) $(CFLAGS) -I$(SCALELIBDIR)/include $(SCALE_NETCDF_INCLUDE) -o $@ -c $<
+$(BUILD_DIR)/%.o : %.cu
+	$(NVCC) $(NVCCFLAGS) -o $@ -c $<
 
 .PHONY : clean distclean allclean depend modules dependency
 

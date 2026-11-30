@@ -33,6 +33,7 @@ module scale_file_history_cartesC
   public :: FILE_HISTORY_CARTESC_setup
   public :: FILE_HISTORY_CARTESC_finalize
   public :: FILE_HISTORY_CARTESC_Set_Pres
+  public :: FILE_HISTORY_CARTESC_PRES_nlayer
 
   !-----------------------------------------------------------------------------
   !

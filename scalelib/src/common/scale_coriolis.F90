@@ -121,6 +121,8 @@ contains
        call PRC_abort
     end select
 
+    !$acc enter data copyin(CORIOLIS_f)
+
     return
   end subroutine CORIOLIS_setup
 

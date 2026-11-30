@@ -19,6 +19,9 @@
 !-------------------------------------------------------------------------------
 #include "scalelib.h"
 module scale_atmos_phy_tb_smg
+#ifdef SCALE_CUDA
+  use iso_c_binding, only: c_intptr_t
+#endif
   !-----------------------------------------------------------------------------
   !
   !++ used modules
@@ -46,6 +49,9 @@ module scale_atmos_phy_tb_smg
   public :: ATMOS_PHY_TB_smg_setup
   public :: ATMOS_PHY_TB_smg_finalize
   public :: ATMOS_PHY_TB_smg
+#ifdef SCALE_CUDA
+  public :: ATMOS_PHY_TB_smg_cuda
+#endif
 
   !-----------------------------------------------------------------------------
   !
@@ -94,6 +100,40 @@ module scale_atmos_phy_tb_smg
   logical,  private              :: BND_D = .true.
   logical,  private              :: BND_U = .true.
 
+  ! the scheme in CUDA C (scale_atmos_phy_tb_smg_cuda.cu); the driver also takes the tendencies
+  ! from the fluxes in CUDA C when use_cuda is set
+#ifdef SCALE_CUDA
+  logical,  public, protected    :: ATMOS_PHY_TB_SMG_use_cuda   = .true.  !< use the CUDA version
+#else
+  logical,  public, protected    :: ATMOS_PHY_TB_SMG_use_cuda   = .false.
+#endif
+  logical,  public, protected    :: ATMOS_PHY_TB_SMG_check_cuda = .false. !< compute every call with both versions and log the differences
+#ifdef SCALE_CUDA
+  integer(c_intptr_t), private   :: cuda_stream  !< the OpenACC queue (see COMM_setup)
+  integer,  private              :: cuda_nq = -1 !< advected tracers
+  integer,  private, allocatable :: cuda_iq(:)
+
+  interface
+     subroutine atmos_phy_tb_smg_cuda_c( &
+          KA, KS, KE, IA, IS, IE, JA, JS, JE, bnd_d, bnd_u, nq, iq, par, stream, &
+          MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2, lambda,                       &
+          RCDZ, RFDZ, FDZ, RCDX, RFDX, FDX, RCDY, RFDY, FDY,                    &
+          qflx_momz, qflx_momx, qflx_momy, qflx_rhot, qflx_rhoq,                &
+          MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t, nu, Ri, Pr, TKE ) bind(C, name="atmos_phy_tb_smg_cuda")
+       use iso_c_binding, only: c_int, c_double, c_intptr_t
+       integer(c_int),      value :: KA, KS, KE, IA, IS, IE, JA, JS, JE, bnd_d, bnd_u, nq
+       integer(c_int),      intent(in) :: iq(*)
+       real(c_double),      intent(in) :: par(*)
+       integer(c_intptr_t), value :: stream
+       real(c_double),      intent(in) :: MOMZ(*), MOMX(*), MOMY(*), POTT(*), DENS(*), QTRC(*), N2(*), lambda(*)
+       real(c_double),      intent(in) :: RCDZ(*), RFDZ(*), FDZ(*), RCDX(*), RFDX(*), FDX(*), RCDY(*), RFDY(*), FDY(*)
+       real(c_double)                  :: qflx_momz(*), qflx_momx(*), qflx_momy(*), qflx_rhot(*), qflx_rhoq(*)
+       real(c_double)                  :: MOMZ_t(*), MOMX_t(*), MOMY_t(*), RHOT_t(*), RHOQ_t(*)
+       real(c_double)                  :: nu(*), Ri(*), Pr(*), TKE(*)
+     end subroutine atmos_phy_tb_smg_cuda_c
+  end interface
+#endif
+
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -135,7 +175,9 @@ contains
        ATMOS_PHY_TB_SMG_backscatter,    &
        ATMOS_PHY_TB_SMG_implicit,       &
        ATMOS_PHY_TB_SMG_consistent_tke, &
-       ATMOS_PHY_TB_SMG_horizontal
+       ATMOS_PHY_TB_SMG_horizontal,     &
+       ATMOS_PHY_TB_SMG_use_cuda,       &
+       ATMOS_PHY_TB_SMG_check_cuda
 
     real(RP) :: FZG_SURFACE(IA,JA)
     integer :: KKS, KKE
@@ -163,6 +205,25 @@ contains
        call PRC_abort
     endif
     LOG_NML(PARAM_ATMOS_PHY_TB_SMG)
+
+#ifdef SCALE_CUDA
+    if ( ATMOS_PHY_TB_SMG_use_cuda .or. ATMOS_PHY_TB_SMG_check_cuda ) then
+       if ( ATMOS_PHY_TB_SMG_backscatter .or. ATMOS_PHY_TB_SMG_implicit .or. ATMOS_PHY_TB_SMG_horizontal ) then
+          LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'the CUDA version has no backscatter, implicit or horizontal option; ', &
+                                                 'set ATMOS_PHY_TB_SMG_use_cuda = .false. in PARAM_ATMOS_PHY_TB_SMG'
+          call PRC_abort
+       endif
+       if ( RP /= 8 ) then
+          LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'the CUDA version needs double precision'
+          call PRC_abort
+       endif
+    endif
+#else
+    if ( ATMOS_PHY_TB_SMG_use_cuda .or. ATMOS_PHY_TB_SMG_check_cuda ) then
+       LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'ATMOS_PHY_TB_SMG_use_cuda and ATMOS_PHY_TB_SMG_check_cuda need the CUDA build (SCALE_ENABLE_CUDA=T)'
+       call PRC_abort
+    endif
+#endif
 
     Cs = ATMOS_PHY_TB_SMG_Cs
 
@@ -257,12 +318,15 @@ contains
        tke_fact = 0.0_RP ! neglect
     end if
 
+    !$acc enter data copyin(lambda0, lambda)
+
     return
   end subroutine ATMOS_PHY_TB_smg_setup
 
   !-----------------------------------------------------------------------------
   !> finalize
   subroutine ATMOS_PHY_TB_smg_finalize
+    !$acc exit data delete(lambda0, lambda)
 
     deallocate( lambda0 )
     deallocate( lambda  )
@@ -342,22 +406,71 @@ contains
     real(DP), intent(in)  :: dt
 
     ! tke
+#ifdef _OPENACC
+    real(RP), allocatable, save :: TKE(:,:,:)
+#else
     real(RP) :: TKE(KA,IA,JA)
+#endif
 
     ! deformation rate tensor
-    real(RP) :: S33_C(KA,IA,JA) ! (cell center)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S33_C(:,:,:)
+#else
+    real(RP) :: S33_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S11_C(:,:,:)
+#else
     real(RP) :: S11_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S22_C(:,:,:)
+#else
     real(RP) :: S22_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S31_C(:,:,:)
+#else
     real(RP) :: S31_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S12_C(:,:,:)
+#else
     real(RP) :: S12_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S23_C(:,:,:)
+#else
     real(RP) :: S23_C(KA,IA,JA)
-    real(RP) :: S12_Z(KA,IA,JA) ! (z edge or x-y plane)
-    real(RP) :: S23_X(KA,IA,JA) ! (x edge or y-z plane)
-    real(RP) :: S31_Y(KA,IA,JA) ! (y edge or z-x plane)
-    real(RP) :: S2   (KA,IA,JA) ! |S|^2
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S12_Z(:,:,:)
+#else
+    real(RP) :: S12_Z(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S23_X(:,:,:)
+#else
+    real(RP) :: S23_X(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S31_Y(:,:,:)
+#else
+    real(RP) :: S31_Y(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: S2(:,:,:)
+#else
+    real(RP) :: S2(KA,IA,JA)
+#endif
 
-    real(RP) :: Kh(KA,IA,JA) ! eddy diffusion
+#ifdef _OPENACC
+    real(RP), allocatable, save :: Kh(:,:,:)
+#else
+    real(RP) :: Kh(KA,IA,JA)
+#endif
     real(RP) :: fm(KA)
+    real(RP) :: fm_s, lr_s, C1_s, e_s   ! pointwise versions on the GPU
     real(RP) :: e(KA)
     real(RP) :: et
     real(RP) :: lambda_r(KA)
@@ -367,22 +480,70 @@ contains
     real(RP) :: D2
 
     ! implicit scheme
+#ifdef _OPENACC
+    real(RP), allocatable, save :: TEND(:,:,:)
+#else
     real(RP) :: TEND(KA,IA,JA)
-    real(RP) :: a   (KA,IA,JA)
-    real(RP) :: b   (KA,IA,JA)
-    real(RP) :: c   (KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: a(:,:,:)
+#else
+    real(RP) :: a(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: b(:,:,:)
+#else
+    real(RP) :: b(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: c(:,:,:)
+#else
+    real(RP) :: c(KA,IA,JA)
+#endif
     real(RP) :: d   (KA)
     real(RP) :: ap
 
     ! backscatter
-    real(RP) :: random   (KA,IA,JA)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random(:,:,:)
+#else
+    real(RP) :: random(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_mz(:,:,:)
+#else
     real(RP) :: random_mz(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_mx(:,:,:)
+#else
     real(RP) :: random_mx(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_my(:,:,:)
+#else
     real(RP) :: random_my(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_qz(:,:,:)
+#else
     real(RP) :: random_qz(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_qx(:,:,:)
+#else
     real(RP) :: random_qx(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: random_qy(:,:,:)
+#else
     real(RP) :: random_qy(KA,IA,JA)
-    real(RP) :: dd       (KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: dd(:,:,:)
+#else
+    real(RP) :: dd(KA,IA,JA)
+#endif
     real(RP) :: leOvleo5
     real(RP) :: dz, dx, dy
     real(RP) :: fact
@@ -394,6 +555,271 @@ contains
     integer :: KE_OFF
     integer :: k, i, j, iq
     !---------------------------------------------------------------------------
+#ifdef _OPENACC
+#ifdef SCALE_CUDA
+    if ( ATMOS_PHY_TB_SMG_use_cuda .and. .not. ATMOS_PHY_TB_SMG_check_cuda ) then
+       if ( .not. allocated(TKE) ) then
+          allocate( TKE(KA,IA,JA) )
+          !$acc enter data create(TKE)
+       endif
+       call ATMOS_PHY_TB_smg_cuda( qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, & ! [OUT]
+                                   qflx_sgs_rhot, qflx_sgs_rhoq,                & ! [OUT]
+                                   MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t,      & ! [OUT]
+                                   Nu, Ri, Pr, TKE,                             & ! [OUT]
+                                   MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2       ) ! [IN]
+       call FILE_HISTORY_in( TKE(:,:,:), 'TKE_SMG', 'turbulent kinetic energy (Smagorinsky)', 'm2/s2', fill_halo=.true. )
+       return
+    endif
+#endif
+
+! work arrays kept on the device between calls
+if ( allocated(TKE) ) then
+   if ( lbound(TKE,1) /= 1 .or. ubound(TKE,1) /= KA .or. lbound(TKE,2) /= 1 .or. ubound(TKE,2) /= IA .or. lbound(TKE,3) /= 1 .or. ubound(TKE,3) /= JA ) then
+      !$acc exit data delete(TKE)
+      deallocate( TKE )
+   endif
+endif
+if ( .not. allocated(TKE) ) then
+   allocate( TKE(KA,IA,JA) )
+   !$acc enter data create(TKE)
+endif
+if ( allocated(S33_C) ) then
+   if ( lbound(S33_C,1) /= 1 .or. ubound(S33_C,1) /= KA .or. lbound(S33_C,2) /= 1 .or. ubound(S33_C,2) /= IA .or. lbound(S33_C,3) /= 1 .or. ubound(S33_C,3) /= JA ) then
+      !$acc exit data delete(S33_C)
+      deallocate( S33_C )
+   endif
+endif
+if ( .not. allocated(S33_C) ) then
+   allocate( S33_C(KA,IA,JA) )
+   !$acc enter data create(S33_C)
+endif
+if ( allocated(S11_C) ) then
+   if ( lbound(S11_C,1) /= 1 .or. ubound(S11_C,1) /= KA .or. lbound(S11_C,2) /= 1 .or. ubound(S11_C,2) /= IA .or. lbound(S11_C,3) /= 1 .or. ubound(S11_C,3) /= JA ) then
+      !$acc exit data delete(S11_C)
+      deallocate( S11_C )
+   endif
+endif
+if ( .not. allocated(S11_C) ) then
+   allocate( S11_C(KA,IA,JA) )
+   !$acc enter data create(S11_C)
+endif
+if ( allocated(S22_C) ) then
+   if ( lbound(S22_C,1) /= 1 .or. ubound(S22_C,1) /= KA .or. lbound(S22_C,2) /= 1 .or. ubound(S22_C,2) /= IA .or. lbound(S22_C,3) /= 1 .or. ubound(S22_C,3) /= JA ) then
+      !$acc exit data delete(S22_C)
+      deallocate( S22_C )
+   endif
+endif
+if ( .not. allocated(S22_C) ) then
+   allocate( S22_C(KA,IA,JA) )
+   !$acc enter data create(S22_C)
+endif
+if ( allocated(S31_C) ) then
+   if ( lbound(S31_C,1) /= 1 .or. ubound(S31_C,1) /= KA .or. lbound(S31_C,2) /= 1 .or. ubound(S31_C,2) /= IA .or. lbound(S31_C,3) /= 1 .or. ubound(S31_C,3) /= JA ) then
+      !$acc exit data delete(S31_C)
+      deallocate( S31_C )
+   endif
+endif
+if ( .not. allocated(S31_C) ) then
+   allocate( S31_C(KA,IA,JA) )
+   !$acc enter data create(S31_C)
+endif
+if ( allocated(S12_C) ) then
+   if ( lbound(S12_C,1) /= 1 .or. ubound(S12_C,1) /= KA .or. lbound(S12_C,2) /= 1 .or. ubound(S12_C,2) /= IA .or. lbound(S12_C,3) /= 1 .or. ubound(S12_C,3) /= JA ) then
+      !$acc exit data delete(S12_C)
+      deallocate( S12_C )
+   endif
+endif
+if ( .not. allocated(S12_C) ) then
+   allocate( S12_C(KA,IA,JA) )
+   !$acc enter data create(S12_C)
+endif
+if ( allocated(S23_C) ) then
+   if ( lbound(S23_C,1) /= 1 .or. ubound(S23_C,1) /= KA .or. lbound(S23_C,2) /= 1 .or. ubound(S23_C,2) /= IA .or. lbound(S23_C,3) /= 1 .or. ubound(S23_C,3) /= JA ) then
+      !$acc exit data delete(S23_C)
+      deallocate( S23_C )
+   endif
+endif
+if ( .not. allocated(S23_C) ) then
+   allocate( S23_C(KA,IA,JA) )
+   !$acc enter data create(S23_C)
+endif
+if ( allocated(S12_Z) ) then
+   if ( lbound(S12_Z,1) /= 1 .or. ubound(S12_Z,1) /= KA .or. lbound(S12_Z,2) /= 1 .or. ubound(S12_Z,2) /= IA .or. lbound(S12_Z,3) /= 1 .or. ubound(S12_Z,3) /= JA ) then
+      !$acc exit data delete(S12_Z)
+      deallocate( S12_Z )
+   endif
+endif
+if ( .not. allocated(S12_Z) ) then
+   allocate( S12_Z(KA,IA,JA) )
+   !$acc enter data create(S12_Z)
+endif
+if ( allocated(S23_X) ) then
+   if ( lbound(S23_X,1) /= 1 .or. ubound(S23_X,1) /= KA .or. lbound(S23_X,2) /= 1 .or. ubound(S23_X,2) /= IA .or. lbound(S23_X,3) /= 1 .or. ubound(S23_X,3) /= JA ) then
+      !$acc exit data delete(S23_X)
+      deallocate( S23_X )
+   endif
+endif
+if ( .not. allocated(S23_X) ) then
+   allocate( S23_X(KA,IA,JA) )
+   !$acc enter data create(S23_X)
+endif
+if ( allocated(S31_Y) ) then
+   if ( lbound(S31_Y,1) /= 1 .or. ubound(S31_Y,1) /= KA .or. lbound(S31_Y,2) /= 1 .or. ubound(S31_Y,2) /= IA .or. lbound(S31_Y,3) /= 1 .or. ubound(S31_Y,3) /= JA ) then
+      !$acc exit data delete(S31_Y)
+      deallocate( S31_Y )
+   endif
+endif
+if ( .not. allocated(S31_Y) ) then
+   allocate( S31_Y(KA,IA,JA) )
+   !$acc enter data create(S31_Y)
+endif
+if ( allocated(S2) ) then
+   if ( lbound(S2,1) /= 1 .or. ubound(S2,1) /= KA .or. lbound(S2,2) /= 1 .or. ubound(S2,2) /= IA .or. lbound(S2,3) /= 1 .or. ubound(S2,3) /= JA ) then
+      !$acc exit data delete(S2)
+      deallocate( S2 )
+   endif
+endif
+if ( .not. allocated(S2) ) then
+   allocate( S2(KA,IA,JA) )
+   !$acc enter data create(S2)
+endif
+if ( allocated(Kh) ) then
+   if ( lbound(Kh,1) /= 1 .or. ubound(Kh,1) /= KA .or. lbound(Kh,2) /= 1 .or. ubound(Kh,2) /= IA .or. lbound(Kh,3) /= 1 .or. ubound(Kh,3) /= JA ) then
+      !$acc exit data delete(Kh)
+      deallocate( Kh )
+   endif
+endif
+if ( .not. allocated(Kh) ) then
+   allocate( Kh(KA,IA,JA) )
+   !$acc enter data create(Kh)
+endif
+if ( allocated(TEND) ) then
+   if ( lbound(TEND,1) /= 1 .or. ubound(TEND,1) /= KA .or. lbound(TEND,2) /= 1 .or. ubound(TEND,2) /= IA .or. lbound(TEND,3) /= 1 .or. ubound(TEND,3) /= JA ) then
+      !$acc exit data delete(TEND)
+      deallocate( TEND )
+   endif
+endif
+if ( .not. allocated(TEND) ) then
+   allocate( TEND(KA,IA,JA) )
+   !$acc enter data create(TEND)
+endif
+if ( allocated(a) ) then
+   if ( lbound(a,1) /= 1 .or. ubound(a,1) /= KA .or. lbound(a,2) /= 1 .or. ubound(a,2) /= IA .or. lbound(a,3) /= 1 .or. ubound(a,3) /= JA ) then
+      !$acc exit data delete(a)
+      deallocate( a )
+   endif
+endif
+if ( .not. allocated(a) ) then
+   allocate( a(KA,IA,JA) )
+   !$acc enter data create(a)
+endif
+if ( allocated(b) ) then
+   if ( lbound(b,1) /= 1 .or. ubound(b,1) /= KA .or. lbound(b,2) /= 1 .or. ubound(b,2) /= IA .or. lbound(b,3) /= 1 .or. ubound(b,3) /= JA ) then
+      !$acc exit data delete(b)
+      deallocate( b )
+   endif
+endif
+if ( .not. allocated(b) ) then
+   allocate( b(KA,IA,JA) )
+   !$acc enter data create(b)
+endif
+if ( allocated(c) ) then
+   if ( lbound(c,1) /= 1 .or. ubound(c,1) /= KA .or. lbound(c,2) /= 1 .or. ubound(c,2) /= IA .or. lbound(c,3) /= 1 .or. ubound(c,3) /= JA ) then
+      !$acc exit data delete(c)
+      deallocate( c )
+   endif
+endif
+if ( .not. allocated(c) ) then
+   allocate( c(KA,IA,JA) )
+   !$acc enter data create(c)
+endif
+if ( allocated(random) ) then
+   if ( lbound(random,1) /= 1 .or. ubound(random,1) /= KA .or. lbound(random,2) /= 1 .or. ubound(random,2) /= IA .or. lbound(random,3) /= 1 .or. ubound(random,3) /= JA ) then
+      !$acc exit data delete(random)
+      deallocate( random )
+   endif
+endif
+if ( .not. allocated(random) ) then
+   allocate( random(KA,IA,JA) )
+   !$acc enter data create(random)
+endif
+if ( allocated(random_mz) ) then
+   if ( lbound(random_mz,1) /= 1 .or. ubound(random_mz,1) /= KA .or. lbound(random_mz,2) /= 1 .or. ubound(random_mz,2) /= IA .or. lbound(random_mz,3) /= 1 .or. ubound(random_mz,3) /= JA ) then
+      !$acc exit data delete(random_mz)
+      deallocate( random_mz )
+   endif
+endif
+if ( .not. allocated(random_mz) ) then
+   allocate( random_mz(KA,IA,JA) )
+   !$acc enter data create(random_mz)
+endif
+if ( allocated(random_mx) ) then
+   if ( lbound(random_mx,1) /= 1 .or. ubound(random_mx,1) /= KA .or. lbound(random_mx,2) /= 1 .or. ubound(random_mx,2) /= IA .or. lbound(random_mx,3) /= 1 .or. ubound(random_mx,3) /= JA ) then
+      !$acc exit data delete(random_mx)
+      deallocate( random_mx )
+   endif
+endif
+if ( .not. allocated(random_mx) ) then
+   allocate( random_mx(KA,IA,JA) )
+   !$acc enter data create(random_mx)
+endif
+if ( allocated(random_my) ) then
+   if ( lbound(random_my,1) /= 1 .or. ubound(random_my,1) /= KA .or. lbound(random_my,2) /= 1 .or. ubound(random_my,2) /= IA .or. lbound(random_my,3) /= 1 .or. ubound(random_my,3) /= JA ) then
+      !$acc exit data delete(random_my)
+      deallocate( random_my )
+   endif
+endif
+if ( .not. allocated(random_my) ) then
+   allocate( random_my(KA,IA,JA) )
+   !$acc enter data create(random_my)
+endif
+if ( allocated(random_qz) ) then
+   if ( lbound(random_qz,1) /= 1 .or. ubound(random_qz,1) /= KA .or. lbound(random_qz,2) /= 1 .or. ubound(random_qz,2) /= IA .or. lbound(random_qz,3) /= 1 .or. ubound(random_qz,3) /= JA ) then
+      !$acc exit data delete(random_qz)
+      deallocate( random_qz )
+   endif
+endif
+if ( .not. allocated(random_qz) ) then
+   allocate( random_qz(KA,IA,JA) )
+   !$acc enter data create(random_qz)
+endif
+if ( allocated(random_qx) ) then
+   if ( lbound(random_qx,1) /= 1 .or. ubound(random_qx,1) /= KA .or. lbound(random_qx,2) /= 1 .or. ubound(random_qx,2) /= IA .or. lbound(random_qx,3) /= 1 .or. ubound(random_qx,3) /= JA ) then
+      !$acc exit data delete(random_qx)
+      deallocate( random_qx )
+   endif
+endif
+if ( .not. allocated(random_qx) ) then
+   allocate( random_qx(KA,IA,JA) )
+   !$acc enter data create(random_qx)
+endif
+if ( allocated(random_qy) ) then
+   if ( lbound(random_qy,1) /= 1 .or. ubound(random_qy,1) /= KA .or. lbound(random_qy,2) /= 1 .or. ubound(random_qy,2) /= IA .or. lbound(random_qy,3) /= 1 .or. ubound(random_qy,3) /= JA ) then
+      !$acc exit data delete(random_qy)
+      deallocate( random_qy )
+   endif
+endif
+if ( .not. allocated(random_qy) ) then
+   allocate( random_qy(KA,IA,JA) )
+   !$acc enter data create(random_qy)
+endif
+if ( allocated(dd) ) then
+   if ( lbound(dd,1) /= 1 .or. ubound(dd,1) /= KA .or. lbound(dd,2) /= 1 .or. ubound(dd,2) /= IA .or. lbound(dd,3) /= 1 .or. ubound(dd,3) /= JA ) then
+      !$acc exit data delete(dd)
+      deallocate( dd )
+   endif
+endif
+if ( .not. allocated(dd) ) then
+   allocate( dd(KA,IA,JA) )
+   !$acc enter data create(dd)
+endif
+#endif
+!$acc data copy(qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, qflx_sgs_rhot, qflx_sgs_rhoq, MOMZ_t, MOMX_t, &
+    !$acc     MOMY_t, RHOT_t, RHOQ_t, nu, Ri, Pr) copyin(MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2, FZ, FDZ, &
+    !$acc     RCDZ, RFDZ, CDX, FDX, CDY, FDY, GSQRT, J13G, J23G, MAPF) &
+    !$acc     create(TKE, S33_C, S11_C, S22_C, S31_C, S12_C, S23_C, S12_Z, S23_X, S31_Y, S2, Kh, &
+    !$acc     TEND, a, b, c, random, random_mz, random_mx, random_my, random_qz, random_qx, &
+    !$acc     random_qy, dd)
 
     LOG_PROGRESS(*) 'atmosphere / physics / turbulence / Smagorinsky'
 
@@ -452,8 +878,10 @@ contains
        if( BND_U ) KKE = KE-1
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -478,8 +906,10 @@ contains
        end do
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -504,8 +934,10 @@ contains
        end do
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -530,8 +962,10 @@ contains
        end do
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -556,8 +990,10 @@ contains
        end do
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -582,8 +1018,10 @@ contains
        end do
 
        call RANDOM_normal( random(:,:,:) )
+       !$acc update device(random)
        ! 1:2:1 filter
        !$omp parallel do collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS-1, JE+1
        do i = IS-1, IE+1
           do k = KKS, KKE
@@ -615,6 +1053,66 @@ contains
     KKE = KE+1
     if( BND_U ) KKE = KE
 
+#ifdef _OPENACC
+    ! pointwise on the GPU (the per-column work arrays fm, lambda_r, C1 and e would be private arrays,
+    ! allocated at every launch); the same formulas as below
+    !$acc parallel loop async collapse(3) default(present) &
+    !$acc private(fm_s,Rf,lr_s,leOvleo5,C1_s,C2,D2,e_s,et,fact,dz,dx,dy)
+    do j = JS-1, JE+1
+    do i = IS-1, IE+1
+    do k = KKS, KKE
+       Ri(k,i,j) = N2(k,i,j) / max(S2(k,i,j), EPS)
+       if ( Ri(k,i,j) < 0.0_RP ) then ! stable
+          fm_s = sqrt( 1.0_RP - FmC * Ri(k,i,j) )
+          nu(k,i,j) = lambda(k,i,j)**2 * sqrt( S2(k,i,j) ) * fm_s
+          Pr(k,i,j) = fm_s / sqrt( 1.0_RP - FhB*Ri(k,i,j) ) * PrN
+       else if ( Ri(k,i,j) < RiC ) then ! weakly stable
+          fm_s = ( 1.0_RP - Ri(k,i,j)*RRiC )**4
+          nu(k,i,j) = lambda(k,i,j)**2 * sqrt( S2(k,i,j) ) * fm_s
+          Pr(k,i,j) = PrN / ( 1.0_RP - PrNovRiC * Ri(k,i,j) )
+       else ! strongly stable
+          fm_s = 0.0_RP
+          nu(k,i,j) = 0.0_RP
+          Kh(k,i,j) = 0.0_RP
+          Pr(k,i,j) = 1.0_RP
+       endif
+       if ( Ri(k,i,j) < RiC ) then
+          Kh(k,i,j) = max( min( nu(k,i,j) / Pr(k,i,j), ATMOS_PHY_TB_SMG_NU_MAX ), EPS )
+          nu(k,i,j) = max( min( nu(k,i,j), ATMOS_PHY_TB_SMG_NU_MAX ), EPS )
+          Pr(k,i,j) = nu(k,i,j) / Kh(k,i,j)
+          Rf = Ri(k,i,j) / Pr(k,i,j)
+          lr_s = lambda(k,i,j) * sqrt( fm_s / sqrt( 1.0_RP - Rf ) )
+       else
+          lr_s = 0.0_RP
+       end if
+       if ( ATMOS_PHY_TB_SMG_backscatter ) then
+          lr_s = min( 1.8_RP * lambda0(k,i,j), lr_s )
+          leOvleo5 = ( lr_s / lambda0(k,i,j) )**5
+          C2 = CB  * leOvleo5 / ( 1.0_RP + CB * leOvleo5 )
+          D2 = CBt  * leOvleo5 / ( 1.0_RP + CBt * leOvleo5 )
+          C1_s = C1o / sqrt( 1.0_RP - C2 )
+          e_s = nu(k,i,j)**3 * ( 1.0_RP - C2 ) / ( lr_s**4 + EPS )
+          et = Kh(k,i,j) * ( 1.0_RP - D2 ) ! epsilon_t / D^2
+          dz = FZ(k,i,j) - FZ(k-1,i,j)
+          dx = CDX(i)
+          dy = CDY(j)
+          fact = sqrt( CB * leovleo5 * e_s / ( 3.0_RP * dt ) ) * DENS(k,i,j)
+          random_mz(k,i,j) = random_mz(k,i,j) * fact * dx * dy / sqrt( dx**2 + dy**2 )
+          random_mx(k,i,j) = random_mx(k,i,j) * fact * dy * dz / sqrt( dy**2 + dz**2 )
+          random_my(k,i,j) = random_my(k,i,j) * fact * dz * dx / sqrt( dz**2 + dx**2 )
+          fact = sqrt( CBt * leovleo5 * et / ( 3.0_RP * dt ) ) * DENS(k,i,j)
+          random_qz(k,i,j) = random_qz(k,i,j) * fact * dz
+          random_qx(k,i,j) = random_qx(k,i,j) * fact * dx
+          random_qy(k,i,j) = random_qy(k,i,j) * fact * dy
+       else
+          e_s = nu(k,i,j)**3 / ( lr_s**4 + EPS )
+          C1_s = C1o
+       end if
+       TKE(k,i,j) = ( e_s * lr_s / C1_s )**TwoOverThree
+    enddo
+    enddo
+    enddo
+#else
     !$omp parallel do collapse(2) &
     !$omp private(fm,Rf,lambda_r,leOvleo5,C1,C2,D2,e,et,fact,dz,dx,dy)
     do j = JS-1, JE+1
@@ -698,6 +1196,7 @@ contains
 
     enddo
     enddo
+#endif
 #ifdef DEBUG
     i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
@@ -723,6 +1222,7 @@ contains
           !$omp end workshare nowait
        else
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present) private(KKS,KKE)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KKS, KKE
@@ -746,6 +1246,7 @@ contains
           i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
           !$omp do
+          !$acc parallel loop async collapse(2) default(present) private(k,KKS,KKE)
           do j = JJS, JJE
           do i = IIS, IIE
              ! momentum will not be conserved
@@ -771,6 +1272,7 @@ contains
 
        ! (y edge)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(KKS,KKE)
        do j = JJS,   JJE
        do i = IIS-1, IIE
        do k = KKS, KKE
@@ -798,6 +1300,7 @@ contains
 #endif
        ! (x edge)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present) private(KKS,KKE)
        do j = JJS-1, JJE
        do i = IIS,   IIE
        do k = KKS, KKE
@@ -836,6 +1339,7 @@ contains
 
           !$omp parallel do collapse(2) &
           !$omp private (ap,d)
+          !$acc parallel loop async collapse(2) default(present) private(ap,d)
           do j = JJS, JJE
           do i = IIS, IIE
 
@@ -893,6 +1397,7 @@ contains
           !$omp end workshare nowait
        else
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KKS, KKE
@@ -919,6 +1424,7 @@ contains
           i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
           !$omp do
+          !$acc parallel loop async collapse(2) default(present) private(k)
           do j = JJS, JJE
           do i = IIS, IIE
              if( BND_D ) then
@@ -937,6 +1443,7 @@ contains
 
        ! (cell center)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS, JJE
        do i = IIS, IIE+1
        do k = KS, KE
@@ -962,6 +1469,7 @@ contains
 
        ! (z edge)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS,   IIE
        do k = KS, KE
@@ -999,6 +1507,7 @@ contains
 
           !$omp parallel do collapse(2) &
           !$omp private(ap,d)
+          !$acc parallel loop async collapse(2) default(present) private(ap,d)
           do j = JJS, JJE
           do i = IIS, IIE
 
@@ -1063,6 +1572,7 @@ contains
           !$omp end workshare nowait
        else
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KKS, KKE
@@ -1089,6 +1599,7 @@ contains
           i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
           !$omp do
+          !$acc parallel loop async collapse(2) default(present) private(k)
           do j = JJS, JJE
           do i = IIS, IIE
              if( BND_D ) then
@@ -1107,6 +1618,7 @@ contains
 
        ! (z edge)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS,   JJE
        do i = IIS-1, IIE
        do k = KS, KE
@@ -1135,6 +1647,7 @@ contains
 
        ! (z-x plane)
        !$omp do collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS, JJE+1
        do i = IIS, IIE
        do k = KS, KE
@@ -1169,6 +1682,7 @@ contains
 
           !$omp parallel do collapse(2) &
           !$omp private(ap,d)
+          !$acc parallel loop async collapse(2) default(present) private(ap,d)
           do j = JJS, JJE
           do i = IIS, IIE
 
@@ -1225,6 +1739,7 @@ contains
 
           ! MOMZ : dfy/dx - dfx/dy
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(2) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
              do k = KS, KE-KE_OFF
@@ -1249,6 +1764,7 @@ contains
 
           ! MOMX : dfz/dy - dfy/dz
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
              do k = KS, KE
@@ -1262,6 +1778,7 @@ contains
 
           ! MOMY : dfx/dz - dfz/dx
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
              do k = KS, KE
@@ -1282,6 +1799,7 @@ contains
 
 !OCL XFILL
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -1293,6 +1811,7 @@ contains
 
 !OCL XFILL
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -1304,6 +1823,7 @@ contains
 
 !OCL XFILL
           !$omp do collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -1323,6 +1843,7 @@ contains
 
           !$omp parallel do collapse(2) &
           !$omp private (ap,d)
+          !$acc parallel loop async collapse(2) default(present) private(ap,d)
           do j = JJS, JJE
           do i = IIS, IIE
 
@@ -1362,6 +1883,7 @@ contains
        if ( ATMOS_PHY_TB_SMG_backscatter ) then
 
           !$omp parallel do collapse(2)
+          !$acc parallel loop async collapse(2) default(present)
           do j = JJS-1, JJE+1
           do i = IIS-1, IIE+1
 
@@ -1389,6 +1911,7 @@ contains
 
           !$omp parallel do collapse(2) &
           !$omp private(flxz)
+          !$acc parallel loop async collapse(2) default(present) private(flxz)
           do j = JJS, JJE
           do i = IIS, IIE
              do k = KS-1, KE
@@ -1413,6 +1936,7 @@ contains
 
           !$omp parallel do collapse(2)
 !OCL XFILL
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -1450,6 +1974,7 @@ contains
           if ( ATMOS_PHY_TB_SMG_backscatter .and. iq == I_QV ) then
 
              !$omp parallel do collapse(2)
+             !$acc parallel loop async collapse(2) default(present)
              do j = JJS-1, JJE+1
              do i = IIS-1, IIE+1
 
@@ -1476,6 +2001,7 @@ contains
 
              !$omp parallel do collapse(2) &
              !$omp private (flxz)
+             !$acc parallel loop async collapse(2) default(present) private(flxz)
              do j = JJS, JJE
              do i = IIS, IIE
                 do k = KS-1, KE
@@ -1500,6 +2026,7 @@ contains
 
              !$omp parallel do collapse(2)
 !OCL XFILL
+             !$acc parallel loop async collapse(3) default(present)
              do j = JJS, JJE
              do i = IIS, IIE
              do k = KS, KE
@@ -1521,8 +2048,84 @@ contains
     call FILE_HISTORY_in( TKE(:,:,:), 'TKE_SMG', 'turbulent kinetic energy (Smagorinsky)', 'm2/s2', fill_halo=.true. )
 
 
+    !$acc end data
+
     return
   end subroutine ATMOS_PHY_TB_smg
+
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_TB_smg in CUDA C (the default options; see the setup), launched on the OpenACC
+  !> queue without waiting. The arrays must be on the device. TKE is returned, not put to history.
+  subroutine ATMOS_PHY_TB_smg_cuda( &
+       qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, &
+       qflx_sgs_rhot, qflx_sgs_rhoq,                &
+       MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t,      &
+       Nu, Ri, Pr, TKE,                             &
+       MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2       )
+    use openacc, only: &
+       acc_get_cuda_stream, &
+       acc_async_noval
+    use scale_const, only: &
+       EPS => CONST_EPS
+    use scale_atmos_grid_cartesC, only: &
+       FDZ  => ATMOS_GRID_CARTESC_FDZ,  &
+       RCDZ => ATMOS_GRID_CARTESC_RCDZ, &
+       RFDZ => ATMOS_GRID_CARTESC_RFDZ, &
+       FDX  => ATMOS_GRID_CARTESC_FDX,  &
+       RCDX => ATMOS_GRID_CARTESC_RCDX, &
+       RFDX => ATMOS_GRID_CARTESC_RFDX, &
+       FDY  => ATMOS_GRID_CARTESC_FDY,  &
+       RCDY => ATMOS_GRID_CARTESC_RCDY, &
+       RFDY => ATMOS_GRID_CARTESC_RFDY
+    implicit none
+    real(RP), intent(out) :: qflx_sgs_momz(KA,IA,JA,3)
+    real(RP), intent(out) :: qflx_sgs_momx(KA,IA,JA,3)
+    real(RP), intent(out) :: qflx_sgs_momy(KA,IA,JA,3)
+    real(RP), intent(out) :: qflx_sgs_rhot(KA,IA,JA,3)
+    real(RP), intent(out) :: qflx_sgs_rhoq(KA,IA,JA,3,QA)
+    real(RP), intent(out) :: MOMZ_t(KA,IA,JA), MOMX_t(KA,IA,JA), MOMY_t(KA,IA,JA), RHOT_t(KA,IA,JA)
+    real(RP), intent(out) :: RHOQ_t(KA,IA,JA,QA)
+    real(RP), intent(out) :: Nu(KA,IA,JA), Ri(KA,IA,JA), Pr(KA,IA,JA), TKE(KA,IA,JA)
+    real(RP), intent(in)  :: MOMZ(KA,IA,JA), MOMX(KA,IA,JA), MOMY(KA,IA,JA)
+    real(RP), intent(in)  :: POTT(KA,IA,JA), DENS(KA,IA,JA), QTRC(KA,IA,JA,QA), N2(KA,IA,JA)
+
+    real(RP) :: par(10)
+    integer  :: iq, n
+    !---------------------------------------------------------------------------
+
+    if ( cuda_nq < 0 ) then
+       cuda_stream = acc_get_cuda_stream( acc_async_noval )
+       allocate( cuda_iq(max(QA,1)) )
+       n = 0
+       do iq = 1, QA
+          if ( TRACER_ADVC(iq) ) then
+             n = n + 1
+             cuda_iq(n) = iq
+          endif
+       enddo
+       cuda_nq = n
+       LOG_INFO("ATMOS_PHY_TB_smg_cuda",*) 'CUDA version of the Smagorinsky scheme: use_cuda, check_cuda = ', &
+                                           ATMOS_PHY_TB_SMG_use_cuda, ATMOS_PHY_TB_SMG_check_cuda
+    endif
+
+    par = (/ FmC, FhB, PrN, RiC, RRiC, PrNovRiC, ATMOS_PHY_TB_SMG_NU_MAX, EPS, C1o, tke_fact /)
+
+    !$acc host_data use_device(MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2, lambda, &
+    !$acc     RCDZ, RFDZ, FDZ, RCDX, RFDX, FDX, RCDY, RFDY, FDY, &
+    !$acc     qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, qflx_sgs_rhot, qflx_sgs_rhoq, &
+    !$acc     MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t, Nu, Ri, Pr, TKE)
+    call atmos_phy_tb_smg_cuda_c( KA, KS, KE, IA, IS, IE, JA, JS, JE,                              &
+                                  merge(1, 0, BND_D), merge(1, 0, BND_U), cuda_nq, cuda_iq, par, cuda_stream, &
+                                  MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2, lambda,                     &
+                                  RCDZ, RFDZ, FDZ, RCDX, RFDX, FDX, RCDY, RFDY, FDY,                  &
+                                  qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, qflx_sgs_rhot, qflx_sgs_rhoq, &
+                                  MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t, Nu, Ri, Pr, TKE              )
+    !$acc end host_data
+
+    return
+  end subroutine ATMOS_PHY_TB_smg_cuda
+#endif
 
 
   function mixlen(dz, dx, dy, filter_fact)

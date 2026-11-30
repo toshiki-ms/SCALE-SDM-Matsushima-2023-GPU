@@ -21,6 +21,14 @@ module scale_atmos_phy_mp_sdm
    use scale_precision
    use scale_io
    use scale_prof
+   use scale_file, only: &
+      FILE_aio_wait   ! the SD files use NetCDF directly: wait for the output worker first
+#ifdef SCALE_CUDA
+   use m_sdm_gpu
+   use openacc, only: &
+      acc_get_cuda_stream, &
+      acc_async_noval
+#endif
    use m_sdm_common, only: &
       RP_MP, &
       IP_ND, &
@@ -99,6 +107,27 @@ module scale_atmos_phy_mp_sdm
    logical :: SDM_Use_qmc = .false.                                 ! Use quasi monte calro method to make initial values
    logical :: SDM_Movement_Use_int = .false.                        ! Use integer to represent particle position
    logical :: SDM_COMM_split = .false.
+   logical :: SDM_GPU_check = .false.                               ! run each ported process also on the GPU and compare
+   integer :: SDM_GPU_seed = 20231102                               ! key of the Philox random numbers of the GPU version
+   logical :: SDM_GPU_run = .false.                                 ! run the SDM on the GPU (SDs resident on the device)
+   logical :: gpu_loaded = .false.                                  ! SDs have been copied to the device
+   logical :: gpu_resident = .false.                                ! fluid and work arrays of the SDM grid stay on the device
+   integer, allocatable :: gpu_sst0(:), gpu_sen0(:)                 ! block ranges of the initial layout (restart files)
+#ifdef SCALE_CUDA
+   real(RP_MP), allocatable :: gpu_ss(:,:,:), gpu_eq_a(:,:,:), gpu_dtivfdk(:,:,:)  ! condensation coefficients
+   ! SD history queued to the output worker (MP_sdm_gpu_history_job): slots 1:hist_num of the CPU arrays,
+   ! block ranges hist_sst:hist_sen
+   integer :: hist_num = 0
+   integer, allocatable :: hist_sst(:), hist_sen(:)
+   interface
+      !> fn is called by the output worker of scale_file_netcdf.c after the queued NetCDF calls
+      function file_aio_call_c( fn ) result( error ) bind(C, name='file_aio_call_c')
+        use iso_c_binding, only: c_funptr, c_int
+        type(c_funptr), value :: fn
+        integer(c_int) :: error
+      end function file_aio_call_c
+   end interface
+#endif
 
    ! file id
    integer, save :: fid
@@ -198,6 +227,7 @@ module scale_atmos_phy_mp_sdm
    real(RP), allocatable :: SFLX_rain1(:,:)
    real(RP), allocatable :: RWORK(:,:,:,:)
    real(RP), allocatable :: RWORK2(:,:,:,:,:)
+   real(RP), allocatable :: HWORK(:,:,:,:)   ! history fields computed on the GPU: NH, NC, NR, SND
 
    integer, parameter :: ZDIR=1
    integer, parameter :: XDIR=2
@@ -218,6 +248,28 @@ module scale_atmos_phy_mp_sdm
 
    !-----------------------------------------------------------------------------
 contains
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> 1 if this process is its own neighbour on both sides in x (dir = 1) or y (dir = 2), as the GPU
+  !! motion wraps the SDs there
+  function sdm_gpu_wrap( dir ) result(w)
+    use iso_c_binding, only: c_int
+    use scale_prc, only: &
+       PRC_myrank
+    use scale_prc_cartesC, only: &
+       PRC_next_2D => PRC_next_2Dtopology, &
+       PRC_W, PRC_E, PRC_S, PRC_N
+    integer, intent(in) :: dir
+    integer(c_int) :: w
+    w = 0
+    if( dir == 1 ) then
+       if( PRC_next_2D(PRC_W) == PRC_myrank .and. PRC_next_2D(PRC_E) == PRC_myrank ) w = 1
+    else
+       if( PRC_next_2D(PRC_S) == PRC_myrank .and. PRC_next_2D(PRC_N) == PRC_myrank ) w = 1
+    endif
+  end function sdm_gpu_wrap
+#endif
+
    !-----------------------------------------------------------------------------
    !> Configure
    subroutine ATMOS_PHY_MP_sdm_tracer_setup
@@ -337,6 +389,12 @@ contains
          ion_amsul, &
          rho_amsul, &
          GBLOCK, QGRID, INVALID_POS, SHIFT_BITS!, OFFSET1, OFFSET2
+#ifdef SCALE_CUDA
+      use scale_prc, only: &
+         PRC_myrank
+      use m_sdm_coalescence, only: &
+         sdm_coales_kernel_table
+#endif
       use m_sdm_boundary, only: &
          sdm_boundary_setup
       use m_sdm_file, only: &
@@ -384,6 +442,13 @@ contains
          SDM_movement_use_int, &
          SDM_COMM_split
          !OFFSET_BITS
+      NAMELIST / PARAM_ATMOS_PHY_MP_SDM_gpu / &
+         SDM_GPU_check, &
+         SDM_GPU_run, &
+         SDM_GPU_seed
+#ifdef SCALE_CUDA
+      real(RP_MP) :: gpu_ecoll_t(22,0:16)
+#endif
 
       integer,  intent(in) :: KA1, KS1, KE1
       integer,  intent(in) :: IA1, IS1, IE1
@@ -440,6 +505,32 @@ contains
          call PRC_abort
       endif
       LOG_NML(PARAM_ATMOS_PHY_MP_SDM_performance)
+
+      !--- read namelist
+      rewind(IO_FID_CONF)
+      read(IO_FID_CONF,nml=PARAM_ATMOS_PHY_MP_SDM_gpu,iostat=ierr)
+      if( ierr < 0 ) then !--- missing
+         LOG_INFO("ATMOS_PHY_MP_sdm_setup",*) 'Not found namelist. Default used.'
+      elseif( ierr > 0 ) then !--- fatal error
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'Not appropriate names in namelist PARAM_ATMOS_PHY_MP_SDM_gpu. Check!'
+         call PRC_abort
+      endif
+      LOG_NML(PARAM_ATMOS_PHY_MP_SDM_gpu)
+#ifndef SCALE_CUDA
+      if( SDM_GPU_check .or. SDM_GPU_run ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check and SDM_GPU_run need the CUDA build (SCALE_ENABLE_CUDA=T)'
+         call PRC_abort
+      endif
+#else
+      if( ( SDM_GPU_check .or. SDM_GPU_run ) .and. ( SDM_Movement_Use_int .or. SDM_DCI_Order /= 2 ) ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'The GPU version needs SDM_Movement_Use_int = .false. and SDM_DCI_Order = 2'
+         call PRC_abort
+      endif
+      if( SDM_GPU_check .and. SDM_GPU_run ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check and SDM_GPU_run are exclusive'
+         call PRC_abort
+      endif
+#endif
 
       nb = nbz*nbx*nby
       KA2 = (KE1-KS1+1)/nbz + 2*KHALO
@@ -616,6 +707,37 @@ contains
 
       allocate( RWORK(KA1,IA1,JA1,3) )
       allocate( RWORK2(KA1,IA1,JA1,2,3) )
+      ! the velocity derivatives in the halo columns read levels outside KS:KE, which no routine writes
+      RWORK(:,:,:,:) = 0.0_RP
+      RWORK2(:,:,:,:,:) = 0.0_RP
+
+#ifdef SCALE_CUDA
+      if( SDM_GPU_check .or. SDM_GPU_run ) then
+         if( sdnumasl_s2c /= 1 ) then
+            LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check supports one aerosol species only'
+            call PRC_abort
+         endif
+         call sdm_gpu_init( KA1, KS1, KE1, IA1, IS1, IE1, JA1, JS1, JE1, sdnum_s2c, &
+                            sdm_gpu_wrap(1) * sdm_gpu_wrap(2), merge(1, 0, SDM_GPU_check) )
+         call sdm_gpu_set_stream( acc_get_cuda_stream( acc_async_noval ) )
+         call sdm_coales_kernel_table( gpu_ecoll_t )
+         call sdm_gpu_coalescence_setup( gpu_ecoll_t, SDM_GPU_seed, PRC_myrank )
+         allocate( gpu_ss(KA1,IA1,JA1), gpu_eq_a(KA1,IA1,JA1), gpu_dtivfdk(KA1,IA1,JA1) )
+         gpu_ss(:,:,:) = 0.0_RP_MP
+         gpu_eq_a(:,:,:) = 1.0_RP_MP
+         gpu_dtivfdk(:,:,:) = 0.0_RP_MP
+         call sdm_gpu_set_grid( ivolume, iarea )
+      endif
+      if( SDM_GPU_run ) then
+         allocate( HWORK(KA1,IA1,JA1,4) )
+         HWORK(:,:,:,:) = 0.0_RP
+         ! the SDM grid arrays stay on the device; the tendency routine takes device-resident arrays
+         !$acc enter data create(DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1, &
+         !$acc                   SFLX_rain1) &
+         !$acc            copyin(RWORK, RWORK2, HWORK, gpu_ss, gpu_eq_a, gpu_dtivfdk)
+         gpu_resident = .true.
+      endif
+#endif
 
       call RANDOM_setup
       if( SDM_Use_qmc ) then
@@ -668,13 +790,25 @@ contains
          deallocate( pwork_t_ip )
       endif
       deallocate( coales_pair_t )
+#ifdef SCALE_CUDA
+      if( gpu_resident ) then
+         !$acc exit data delete(DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1, &
+         !$acc                  SFLX_rain1, RWORK, RWORK2, HWORK, gpu_ss, gpu_eq_a, gpu_dtivfdk)
+         gpu_resident = .false.
+         deallocate( HWORK )
+      endif
+#endif
       deallocate( RWORK, RWORK2 )
 
       deallocate( DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1, SFLX_rain1 )
 
       call sdm_boundary_finalize(pid)
+      call FILE_aio_wait
       call FILE_PARTICLE_finalize
       call RANDOM_finalize
+#ifdef SCALE_CUDA
+      if( SDM_GPU_check .or. SDM_GPU_run ) call sdm_gpu_finalize
+#endif
 
    end subroutine ATMOS_PHY_MP_sdm_finalize
 
@@ -704,6 +838,8 @@ contains
          sdm_sd2qhqcqr,sdm_sd2nhncnr,sdm_sd2nsd
       use m_sdm_condensation_water, only: &
          sdm_is_activated
+      use scale_const, only: &
+         CONST_PI, CONST_DWATR
       use m_sdm_file, only: &
          sdm_history_create, &
          sdm_history_write, &
@@ -757,6 +893,8 @@ contains
       logical :: do_puthist_snd
       logical :: do_puthist_qh, do_puthist_qc, do_puthist_qr, do_puthist_qhyd
       logical :: do_puthist_nh, do_puthist_nc, do_puthist_nr
+      logical :: gpu_hydro    ! QH, QC, QR, QHYD, NH, NC, NR and SND computed on the GPU
+      logical :: need_blocks  ! history needs the SDs in the CPU block layout
 
       integer  :: n, i, j, k         ! index
 
@@ -811,11 +949,19 @@ contains
       call FILE_HISTORY_query( itemid_nr,   & ! [IN]
          do_puthist_nr   )                    ! [OUT]
 
+      ! the CPU version works on host arrays
+      !$acc update host(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, TEMP, PRES, Qdry, CPtot, CVtot) &
+      !$acc        if_present if(.not. gpu_resident)
+
       call copy_variables( &
          DENS, MOMZ, MOMX, MOMY, RHOT, QTRC(:,:,:,I_QV:I_QV), Qdry, TEMP, PRES, CPtot, CVtot, &
          DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1(:,:,:,I_QV:I_QV), Qdry1, TEMP1, PRES1, CPtot1, CVtot1 )
 
       if( flag_first_call ) then
+
+         ! the initial SDs are made on the host
+         !$acc update host(DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1) &
+         !$acc        if(gpu_resident)
 
          call PROF_rapstart('MP_SDM_init', 2)
 
@@ -1140,12 +1286,23 @@ contains
 
       endif
 
+      ! in the resident GPU mode QH, QC, QR, QHYD, NH, NC, NR and SND are computed on the GPU and the
+      ! SDs of the SD history are selected there (MP_sdm_gpu_history_write); otherwise the outputs
+      ! use the SDs in the CPU block layout and their activation
+      gpu_hydro = .false.
+#ifdef SCALE_CUDA
+      gpu_hydro = SDM_GPU_run .and. gpu_loaded
+#endif
+      need_blocks = .not. gpu_hydro .and. ( do_puthist &
+                   .or. do_puthist_qh .or. do_puthist_qc .or. do_puthist_qr .or. do_puthist_qhyd &
+                   .or. do_puthist_snd .or. do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr )
       if( do_puthist .or. do_puthist_snd .or. do_puthist_qh .or. &
          do_puthist_qc .or. do_puthist_qr .or. do_puthist_qhyd .or. &
          do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr ) then
 
          call PROF_rapstart('MP_SDM_history', 2)
 
+         if( need_blocks ) then
          !$omp parallel do OMP_SCHEDULE_SDM_ &
          !$omp private(n, sst_t, sen_t, sdnum_t, KSB, KEB, ISB, IEB, JSB, JEB, dim) &
          !$omp private(TEMPB, num_cloud_droplets)
@@ -1173,10 +1330,12 @@ contains
                is_activated(sst_t:sen_t), num_cloud_droplets )                   ! [OUT]
 
          enddo
+         endif
 
          if( do_puthist ) then
 
             call FILE_HISTORY_put( itemid, 1.0_RP )
+            call FILE_aio_wait
 
             if( flag_first_history_output ) then
 
@@ -1186,6 +1345,11 @@ contains
 
             endif
 
+#ifdef SCALE_CUDA
+            if( gpu_hydro ) then
+               call MP_sdm_gpu_history_write
+            else
+#endif
             if( SDM_movement_use_int ) then
                call sdm_history_write(fid,sdnum_s2c,sdnumasl_s2c,sdqk_s2c,sdqi_s2c,sdqj_s2c,sdn_s2c,sdr_s2c,sdasl_s2c, &
                   SDM_FLAG_tracking, sdtrackid_s2c, &
@@ -1197,8 +1361,12 @@ contains
                   is_activated, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
                   nb, sst, sen)
             endif
+#ifdef SCALE_CUDA
+            endif
+#endif
 
             if( TIME_DOend ) then
+               call FILE_aio_wait
                call sdm_history_close(fid)
             endif
 
@@ -1209,7 +1377,25 @@ contains
          endif
 
          if( do_puthist_qh .or. do_puthist_qc .or. do_puthist_qr .or. do_puthist_qhyd ) then
-
+#ifdef SCALE_CUDA
+          if( gpu_hydro ) then
+            !$acc host_data use_device(DENS1, TEMP1, RWORK)
+            call sdm_gpu_hydrometeors( DENS1, TEMP1, sdm_rqc2qr, aslion(1), aslmw(1), CONST_PI, CONST_DWATR, RWORK )
+            !$acc end host_data
+            call FILE_HISTORY_put_wrap( itemid_qh, RWORK(:,:,:,1), on_device=.true. )
+            call FILE_HISTORY_put_wrap( itemid_qc, RWORK(:,:,:,2), on_device=.true. )
+            call FILE_HISTORY_put_wrap( itemid_qr, RWORK(:,:,:,3), on_device=.true. )
+            !$acc parallel loop async collapse(3) default(present)
+            do j = JS1, JE1
+               do i = IS1, IE1
+                  do k = KS1, KE1
+                     RWORK(k,i,j,1) = RWORK(k,i,j,1) + RWORK(k,i,j,2) + RWORK(k,i,j,3)
+                  enddo
+               enddo
+            enddo
+            call FILE_HISTORY_put_wrap( itemid_qhyd, RWORK(:,:,:,1), on_device=.true. )
+          else
+#endif
             !$omp parallel do OMP_SCHEDULE_SDM_ &
             !$omp private(n, sst_t, sen_t, sdnum_t, KSB, KEB, ISB, IEB, JSB, JEB, dim) &
             !$omp private(ivolumeB, DENSB, QHB, QCB, QRB )
@@ -1258,10 +1444,26 @@ contains
             enddo
 
             call FILE_HISTORY_put_wrap( itemid_qhyd, RWORK(:,:,:,1) )
-
+#ifdef SCALE_CUDA
+          endif
+#endif
          endif
 
-         if( do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr  ) then
+#ifdef SCALE_CUDA
+         if( gpu_hydro .and. ( do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr .or. do_puthist_snd ) ) then
+            !$acc host_data use_device(DENS1, TEMP1, HWORK)
+            call sdm_gpu_numbers( DENS1, TEMP1, sdm_rqc2qr, aslion(1), aslmw(1), HWORK )
+            !$acc end host_data
+            if( do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr ) then
+               call FILE_HISTORY_put_wrap( itemid_nh, HWORK(:,:,:,1), on_device=.true. )
+               call FILE_HISTORY_put_wrap( itemid_nc, HWORK(:,:,:,2), on_device=.true. )
+               call FILE_HISTORY_put_wrap( itemid_nr, HWORK(:,:,:,3), on_device=.true. )
+            endif
+            if( do_puthist_snd ) call FILE_HISTORY_put_wrap( itemid_snd, HWORK(:,:,:,4), on_device=.true. )
+         endif
+#endif
+
+         if( ( do_puthist_nh .or. do_puthist_nc .or. do_puthist_nr ) .and. .not. gpu_hydro ) then
 
             !$omp parallel do OMP_SCHEDULE_SDM_ &
             !$omp private(n, sst_t, sen_t, sdnum_t, KSB, KEB, ISB, IEB, JSB, JEB, dim) &
@@ -1302,7 +1504,7 @@ contains
 
          endif
 
-         if( do_puthist_snd ) then
+         if( do_puthist_snd .and. .not. gpu_hydro ) then
 
             !$omp parallel do OMP_SCHEDULE_SDM_ &
             !$omp private(n, sst_t, sen_t, sdnum_t, KSB, KEB, ISB, IEB, JSB, JEB, dim) &
@@ -1371,6 +1573,8 @@ contains
          dt, &
          DENS_t, MOMZ_t, RHOU_t, RHOV_t, RHOQ_t(:,:,:,I_QV), RHOT_t, SFLX_rain, SFLX_snow )
 
+      !$acc update device(DENS_t, MOMZ_t, RHOU_t, RHOV_t, RHOT_t, RHOQ_t, EVAPORATE, SFLX_rain, SFLX_snow) &
+      !$acc        if_present if(.not. gpu_resident)
 
       if( flag_first_call ) flag_first_call = .false.
 
@@ -1391,6 +1595,8 @@ contains
          ATMOS_THERMODYN_specific_heat
       use scale_atmos_diagnostic, only: &
          ATMOS_DIAGNOSTIC_get_therm_rhot
+      use scale_prc, only: &
+         PRC_abort
       implicit none
       real(RP) :: DENS(:,:,:)
       real(RP) :: MOMZ(:,:,:)
@@ -1423,6 +1629,7 @@ contains
 
          !OCL ZFILL
          !$omp parallel do private(k,i,j) collapse(2) OMP_SCHEDULE_
+         !$acc parallel loop async collapse(3) default(present) if(gpu_resident)
          do j = 1, JA
             do i = 1, IA
                do k = 1, KA
@@ -1443,6 +1650,10 @@ contains
 
       else
 
+         if( gpu_resident ) then
+            LOG_ERROR("copy_variables",*) 'SDM_GPU_run does not support the vertical decomposition'
+            call PRC_abort
+         endif
          call gconv_3Dto2Dtopology( DENS,  I_COMM_DENS_GCONV, DENS1 )
          call gconv_3Dto2Dtopology( MOMZ,  I_COMM_MOMZ_GCONV, MOMZ1 )
          call gconv_3Dto2Dtopology( MOMX,  I_COMM_MOMX_GCONV, MOMX1 )
@@ -1482,6 +1693,8 @@ contains
          Offset_i, Offset_j
       use scale_atmos_grid_cartesC_gconv, only: &
          gconv_2Dto3Dtopology
+      use scale_prc, only: &
+         PRC_abort
       implicit none
       real(RP) :: DENS(:,:,:)
       real(RP) :: MOMZ(:,:,:)
@@ -1524,6 +1737,7 @@ contains
 
          !OCL ZFILL
          !$omp parallel do private(k,i,j) collapse(2) OMP_SCHEDULE_
+         !$acc parallel loop async collapse(3) default(present) if(gpu_resident)
          do j = 1, JA
             do i = 1, IA
                do k = 1, KA
@@ -1534,6 +1748,11 @@ contains
                   RHOQV_t(k,i,j) = ( DENS1(k,i,j)*QV1(k,i,j) - DENS(k,i,j)*QV(k,i,j) ) / dt
                   RHOT_t(k,i,j)  = ( RHOT1(k,i,j) - RHOT(k,i,j) ) / dt
                enddo
+            enddo
+         enddo
+         !$acc parallel loop async collapse(2) default(present) if(gpu_resident)
+         do j = 1, JA
+            do i = 1, IA
                SFLX_rain(i,j)    = SFLX_rain1(i,j)
                SFLX_snow(i,j)    = 0.0_RP
             enddo
@@ -1541,6 +1760,10 @@ contains
 
       else
 
+         if( gpu_resident ) then
+            LOG_ERROR("calculate_tendency",*) 'SDM_GPU_run does not support the vertical decomposition'
+            call PRC_abort
+         endif
          call gconv_2Dto3Dtopology( DENS1, I_COMM_DENS_t_GCONV,  DENS_t )
          call gconv_2Dto3Dtopology( MOMZ1, I_COMM_MOMZ_t_GCONV,  MOMZ_t )
          call gconv_2Dto3Dtopology( RHOT1, I_COMM_RHOT_t_GCONV,  RHOT_t )
@@ -1574,7 +1797,7 @@ contains
 
    end subroutine calculate_tendency
 
-   subroutine FILE_HISTORY_put_wrap( itemid, var )
+   subroutine FILE_HISTORY_put_wrap( itemid, var, on_device )
       use scale_atmos_grid_cartesC_index, only: &
          KA,IA,JA, &
          KAG,IAL,JAL
@@ -1585,11 +1808,24 @@ contains
       implicit none
       integer, intent(in) :: itemid
       real(RP), intent(in) :: var(:,:,:)
+      logical,  intent(in), optional :: on_device !< var was computed on the GPU (default: on the host)
       real(RP) :: var2(KA,IA,JA)
+      logical  :: dev
+
+      dev = .false.
+      if ( present(on_device) ) dev = on_device
+      ! FILE_HISTORY_put takes the device copy of a resident array: a var computed on the host is
+      ! copied there first
+      if ( .not. dev ) then
+         !$acc update device(var) if_present
+      endif
 
       if( KA == size(var,1) .and. IA == size(var,2) .and. JA == size(var,3) ) then
          call FILE_HISTORY_put( itemid, var(:,:,:) )
       elseif( KAG == size(var,1) .and. IAL == size(var,2) .and. JAL == size(var,3) ) then
+         if ( dev ) then
+            !$acc update host(var)
+         endif
          call gconv_2Dto3Dtopology( var(:,:,:), 1, var2(:,:,:), .false. )
          call FILE_HISTORY_put( itemid, var2(:,:,:) )
       endif
@@ -2858,6 +3094,12 @@ contains
          get_velocity, get_derivative_of_velocity
       use m_sdm_boundary, only: &
          sdm_boundary
+#ifdef SCALE_CUDA
+      use scale_const, only: &
+         CONST_PI, CONST_DWATR
+      use m_sdm_common, only: &
+         INVALID_RP => INVALID
+#endif
       integer,  intent(in) :: KA, KS, KE
       integer,  intent(in) :: IA, IS, IE
       integer,  intent(in) :: JA, JS, JE
@@ -2926,11 +3168,28 @@ contains
       integer :: JSB, JEB
       integer :: dim
       integer :: t, n, k, i, j
+#ifdef SCALE_CUDA
+      integer         :: gpu_ncompared, gpu_ndiffer
+      integer(8)      :: gpu_maxdiff
+      real(RP_MP)     :: gpu_max_rel_r
+      real(RP)        :: gpu_max_rel_rhow
+      real(DP)        :: gpu_n0, gpu_n1, gpu_m0, gpu_m1, cpu_n0, cpu_n1, cpu_m0, cpu_m1
+      integer(8)      :: gpu_events
+#endif
 
       ! Calculate super-droplets process. (order: adjustment->tendency )
       !   1 : motion of super-droplets (advection, terminal velocity) + momentum transfer between fluid and particle
       !   2 : condensation / evaporation
       !   3 : stochastic coalescence
+
+#ifdef SCALE_CUDA
+      if( SDM_GPU_run ) then
+         call MP_sdm_adjustment_gpu( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+            DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, TEMP, PRES, Qdry, CPtot, CVtot, dt, &
+            GRID_FZ, GRID_FX, GRID_FY, SFLX_rain, sdrk, sdri, sdrj, sdn, sdr, sdasl )
+         return
+      endif
+#endif
 
       !=== 1 : motion of super-droplets ===!
      if( MP_do_movement ) then
@@ -3007,6 +3266,23 @@ contains
             endif
 
          endif
+
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            call sdm_gpu_load_blocks( nb, sst, sen2, KSBA, ISBA, JSBA, KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, &
+                                      sdrk, sdri, sdrj, sdn, sdr, sdasl )
+            !$acc data copyin(RWORK, RWORK2, DENS, TEMP, PRES)
+            !$acc host_data use_device(RWORK, RWORK2, DENS, TEMP, PRES)
+            call sdm_gpu_motion( RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR),        &
+                                 RWORK2(:,:,:,1,ZDIR), RWORK2(:,:,:,2,ZDIR),                     &
+                                 RWORK2(:,:,:,1,XDIR), RWORK2(:,:,:,2,XDIR),                     &
+                                 RWORK2(:,:,:,1,YDIR), RWORK2(:,:,:,2,YDIR),                     &
+                                 DENS, TEMP, PRES, dt, DZ, DX, DY, merge(1, 0, MP_do_precipitation), &
+                                 sdm_gpu_wrap(1), sdm_gpu_wrap(2) )
+            !$acc end host_data
+            !$acc end data
+         endif
+#endif
 
          call PROF_rapstart('MP_SDM_tracking', 2)
 
@@ -3146,11 +3422,35 @@ contains
 
          call PROF_rapend('MP_SDM_tracking', 2)
 
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            call sdm_gpu_compare_positions( sdrk, sdri, sdrj, gpu_ncompared, gpu_ndiffer, gpu_maxdiff )
+            LOG_INFO("MP_sdm_adjustment",'(1x,A,I10,A,I10,A,I6)') 'GPU check (motion): SDs =', gpu_ncompared, &
+                 ', differing =', gpu_ndiffer, ', max diff [2^-21 cell] =', gpu_maxdiff
+         endif
+#endif
+
       endif
 
 
       !=== 2 : condensation / evaporation ===!
       if( MP_do_condensation ) then
+
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            do j = JS, JE
+            do i = IS, IE
+               call sdm_condevp_calc_coef( KE-KS+1, QTRC(KS:KE,i,j,I_QV), TEMP(KS:KE,i,j), PRES(KS:KE,i,j), &
+                    Qdry(KS:KE,i,j), dt, gpu_ss(KS:KE,i,j), gpu_eq_a(KS:KE,i,j), gpu_dtivfdk(KS:KE,i,j) )
+            enddo
+            enddo
+            !$acc data copyin(gpu_ss, gpu_eq_a, gpu_dtivfdk)
+            !$acc host_data use_device(gpu_ss, gpu_eq_a, gpu_dtivfdk)
+            call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR )
+            !$acc end host_data
+            !$acc end data
+         endif
+#endif
 
          call PROF_rapstart('MP_SDM_condensation', 2)
 
@@ -3223,6 +3523,16 @@ contains
 
          call PROF_rapend('MP_SDM_condensation', 2)
 
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            call sdm_gpu_compare_condensation( sdr, RWORK(:,:,:,1), RWORK(:,:,:,2), gpu_ncompared, gpu_ndiffer, &
+                                               gpu_max_rel_r, gpu_max_rel_rhow )
+            LOG_INFO("MP_sdm_adjustment",'(1x,A,I10,A,I10,A,ES10.3,A,ES10.3)') 'GPU check (condensation): SDs =', &
+                 gpu_ncompared, ', differing =', gpu_ndiffer, ', max rel diff r =', gpu_max_rel_r,   &
+                 ', max rel diff rhow =', gpu_max_rel_rhow
+         endif
+#endif
+
          ! exchange the vapor and heat to fluid variables
          call sdm_condevp_update(KA, KS, KE, IA, IS, IE, JA, JS, JE, RWORK(:,:,:,1), RWORK(:,:,:,2), & ! [IN]
             DENS(:,:,:), RHOT(:,:,:), QTRC(:,:,:,I_QV), CPtot(:,:,:), CVtot(:,:,:),                  & ! [INOUT]
@@ -3239,6 +3549,27 @@ contains
       !=== 3 : stochastic coalescence ===!
 
       if( MP_do_autoconversion ) then
+
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            !$acc data copyin(DENS, TEMP, PRES)
+            !$acc host_data use_device(DENS, TEMP, PRES)
+            call sdm_gpu_coalescence( DENS, TEMP, PRES, dt, aslion(1), aslmw(1),            &
+                                      merge(1, 0, SDM_Do_coalescence_noncloudy_grids), 1,  &
+                                      gpu_n0, gpu_n1, gpu_m0, gpu_m1, gpu_events )
+            !$acc end host_data
+            !$acc end data
+            cpu_n0 = 0.0_DP
+            cpu_m0 = 0.0_DP
+            do n = 1, nb
+               do k = sst(n), sen2(n)
+                  if( sdrk(k) == INVALID_RP ) cycle
+                  cpu_n0 = cpu_n0 + real(sdn(k), DP)
+                  cpu_m0 = cpu_m0 + real(sdn(k), DP) * real(sdr(k), DP)**3
+               enddo
+            enddo
+         endif
+#endif
 
          call PROF_rapstart('MP_SDM_autoconversion', 2)
 
@@ -3355,6 +3686,24 @@ contains
 
          call PROF_rapend('MP_SDM_autoconversion', 2)
 
+#ifdef SCALE_CUDA
+         if( SDM_GPU_check ) then
+            cpu_n1 = 0.0_DP
+            cpu_m1 = 0.0_DP
+            do n = 1, nb
+               do k = sst(n), sen2(n)
+                  if( sdrk(k) == INVALID_RP ) cycle
+                  cpu_n1 = cpu_n1 + real(sdn(k), DP)
+                  cpu_m1 = cpu_m1 + real(sdn(k), DP) * real(sdr(k), DP)**3
+               enddo
+            enddo
+            LOG_INFO("MP_sdm_adjustment",'(1x,A,2ES14.6,A,2ES11.3,A,I10)') 'GPU check (coalescence): dN cpu/gpu =', &
+                 cpu_n1 - cpu_n0, gpu_n1 - gpu_n0, ', dM/M cpu/gpu =', &
+                 (cpu_m1 - cpu_m0) / max(cpu_m0, tiny(cpu_m0)), (gpu_m1 - gpu_m0) / max(gpu_m0, tiny(gpu_m0)), &
+                 ', gpu pairs =', gpu_events
+         endif
+#endif
+
       endif
 
       if( MP_do_movement ) then
@@ -3383,6 +3732,515 @@ contains
 
       return
    end subroutine MP_sdm_adjustment
+
+#ifdef SCALE_CUDA
+   !-----------------------------------------------------------------------------
+   !> One microphysics step with the SDs resident on the GPU (gpu/DESIGN.md).
+   !! Velocity fields, condensation coefficients and the fluid update stay on the CPU for now.
+   subroutine MP_sdm_adjustment_gpu( &
+      KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+      DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, &
+      TEMP, PRES, Qdry, CPtot, CVtot, dt, &
+      GRID_FZ, GRID_FX, GRID_FY, &
+      SFLX_rain, sdrk, sdri, sdrj, sdn, sdr, sdasl )
+      use scale_comm_cartesC, only: &
+         COMM_vars8, COMM_vars, &
+         COMM_wait, COMM_vars8_multi, COMM_wait_multi
+      use scale_prc, only: &
+         PRC_LOCAL_COMM_WORLD, &
+         PRC_abort
+      use scale_prc_cartesC, only: &
+         PRC_next_2D => PRC_next_2Dtopology, &
+         PRC_W, PRC_E, PRC_S, PRC_N
+      use scale_const, only: &
+         CONST_PI, CONST_DWATR
+      integer,  intent(in) :: KA, KS, KE
+      integer,  intent(in) :: IA, IS, IE
+      integer,  intent(in) :: JA, JS, JE
+      real(RP), intent(inout) :: DENS(KA,IA,JA)
+      real(RP), intent(inout) :: MOMZ(KA,IA,JA)
+      real(RP), intent(inout) :: MOMX(KA,IA,JA)
+      real(RP), intent(inout) :: MOMY(KA,IA,JA)
+      real(RP), intent(inout) :: RHOT(KA,IA,JA)
+      real(RP), intent(inout) :: QTRC(KA,IA,JA,QA_MP)
+      real(RP), intent(inout) :: TEMP(KA,IA,JA), PRES(KA,IA,JA)
+      real(RP), intent(inout) :: Qdry(KA,IA,JA)
+      real(RP), intent(inout) :: CPtot(KA,IA,JA)
+      real(RP), intent(inout) :: CVtot(KA,IA,JA)
+      real(DP), intent(in)  :: dt
+      real(RP), intent(in)  :: GRID_FZ(0:KA), GRID_FX(0:IA), GRID_FY(0:JA)
+      real(RP), intent(out) :: SFLX_rain(IA,JA)
+      real(RP_MP), intent(inout)    :: sdrk(:), sdri(:), sdrj(:)
+      integer(IP_ND), intent(inout) :: sdn(:)
+      real(RP_MP), intent(inout)    :: sdr(:), sdasl(:)
+
+      real(RP) :: DZ, DX, DY
+      real(DP) :: d1, d2, d3, d4
+      integer(8) :: nev
+      integer  :: ISB, IEB, JSB, JEB
+
+      ! The grid arrays are resident on the device (gpu_resident); the CUDA side takes their device
+      ! addresses. Grid computations are OpenACC versions of the CPU routines (MP_sdm_gpu_* below).
+
+      if( .not. gpu_loaded ) then
+         call sdm_gpu_load_blocks( nb, sst, sen2, KSBA, ISBA, JSBA, KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, &
+                                   sdrk, sdri, sdrj, sdn, sdr, sdasl )
+         if( SDM_FLAG_tracking ) &
+            call sdm_gpu_load_tracking( sdtrackid_s2c%id, sdtrackid_s2c%irank, sdtrackid_s2c%prank )
+         allocate( gpu_sst0(nb), gpu_sen0(nb) )
+         gpu_sst0(:) = sst(:)
+         gpu_sen0(:) = sen(:)
+         gpu_loaded = .true.
+      endif
+
+      !=== 1 : motion of super-droplets ===!
+      if( MP_do_movement ) then
+         call PROF_rapstart('MP_SDM_comm_vars', 2)
+         call COMM_vars( DENS(:,:,:), I_COMM_DENS_SDM, gid=gid, recv_dir = recv_dir )
+         call PROF_rapend('MP_SDM_comm_vars', 2)
+         call PROF_rapstart('MP_SDM_comm_wait', 2)
+         call COMM_wait( DENS(:,:,:), I_COMM_DENS_SDM, gid=gid, recv_dir = recv_dir )
+         call PROF_rapend('MP_SDM_comm_wait', 2)
+
+         call MP_sdm_gpu_velocity( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+            DENS, MOMZ, MOMX, MOMY, RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR) )
+
+         call PROF_rapstart('MP_SDM_comm_vars', 2)
+         call COMM_vars8_multi( I_COMM_VEL_SDM( (/ ZDIR, XDIR, YDIR /) ),                     &
+                                RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR), gid=gid )
+         call PROF_rapend('MP_SDM_comm_vars', 2)
+         call PROF_rapstart('MP_SDM_comm_wait', 2)
+         call COMM_wait_multi( I_COMM_VEL_SDM( (/ ZDIR, XDIR, YDIR /) ),                      &
+                               RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR), gid=gid )
+         call PROF_rapend('MP_SDM_comm_wait', 2)
+
+         DZ = GRID_FZ(1) - GRID_FZ(0)
+         DX = GRID_FX(1) - GRID_FX(0)
+         DY = GRID_FY(1) - GRID_FY(0)
+
+         if( IS >= 4 .and. JS >= 4 ) then ! IHALO, JHALO >= 3
+            ISB = IS-2
+            IEB = IE+2
+            JSB = JS-2
+            JEB = JE+2
+         else
+            LOG_ERROR("MP_sdm_adjustment_gpu",*) 'The GPU version needs IHALO, JHALO >= 3'
+            call PRC_abort
+         endif
+         call MP_sdm_gpu_velocity_derivatives( KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
+            RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR), DZ, DX, DY,       &
+            RWORK2(:,:,:,1,ZDIR), RWORK2(:,:,:,2,ZDIR),                                &
+            RWORK2(:,:,:,1,XDIR), RWORK2(:,:,:,2,XDIR),                                &
+            RWORK2(:,:,:,1,YDIR), RWORK2(:,:,:,2,YDIR)                                 )
+
+         call PROF_rapstart('MP_SDM_tracking', 2)
+         !$acc host_data use_device(RWORK, RWORK2, DENS, TEMP, PRES)
+         call sdm_gpu_motion( RWORK(:,:,:,ZDIR), RWORK(:,:,:,XDIR), RWORK(:,:,:,YDIR),        &
+                              RWORK2(:,:,:,1,ZDIR), RWORK2(:,:,:,2,ZDIR),                     &
+                              RWORK2(:,:,:,1,XDIR), RWORK2(:,:,:,2,XDIR),                     &
+                              RWORK2(:,:,:,1,YDIR), RWORK2(:,:,:,2,YDIR),                     &
+                              DENS, TEMP, PRES, dt, DZ, DX, DY, merge(1, 0, MP_do_precipitation), &
+                                 sdm_gpu_wrap(1), sdm_gpu_wrap(2) )
+         !$acc end host_data
+         call PROF_rapend('MP_SDM_tracking', 2)
+      endif
+
+      !=== 2 : condensation / evaporation ===!
+      if( MP_do_condensation ) then
+         call PROF_rapstart('MP_SDM_condensation', 2)
+         call MP_sdm_gpu_condensation_coefs( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+            QTRC(:,:,:,I_QV), TEMP, PRES, Qdry, dt, gpu_ss, gpu_eq_a, gpu_dtivfdk )
+         !$acc host_data use_device(gpu_ss, gpu_eq_a, gpu_dtivfdk, RWORK)
+         call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR )
+         call sdm_gpu_get_rhow( RWORK(:,:,:,1), RWORK(:,:,:,2) )
+         !$acc end host_data
+         call PROF_rapend('MP_SDM_condensation', 2)
+
+         ! exchange the vapor and heat to fluid variables
+         call MP_sdm_gpu_fluid_update( KA, KS, KE, IA, IS, IE, JA, JS, JE, RWORK(:,:,:,1), RWORK(:,:,:,2), &
+            DENS, RHOT, QTRC(:,:,:,I_QV), CPtot, CVtot, TEMP, PRES )
+         if( MP_do_movement ) then
+            call MP_sdm_gpu_momentum_transfer( KA, KS, KE, IA, IS, IE, JA, JS, JE, RWORK(:,:,:,2), dt, MOMZ )
+         endif
+      endif
+
+      !=== 3 : stochastic coalescence ===!
+      if( MP_do_autoconversion ) then
+         call PROF_rapstart('MP_SDM_autoconversion', 2)
+         !$acc host_data use_device(DENS, TEMP, PRES)
+         call sdm_gpu_coalescence( DENS, TEMP, PRES, dt, aslion(1), aslmw(1), &
+                                   merge(1, 0, SDM_Do_coalescence_noncloudy_grids), 0, d1, d2, d3, d4, nev )
+         !$acc end host_data
+         call PROF_rapend('MP_SDM_autoconversion', 2)
+      endif
+
+      !=== boundaries, precipitation and sort ===!
+      call PROF_rapstart('MP_SDM_data_movement', 2)
+      !$acc host_data use_device(SFLX_rain)
+      call sdm_gpu_boundary( PRC_LOCAL_COMM_WORLD, PRC_next_2D(PRC_W), PRC_next_2D(PRC_E), &
+                             PRC_next_2D(PRC_S), PRC_next_2D(PRC_N), dt, CONST_PI, CONST_DWATR, SFLX_rain )
+      !$acc end host_data
+      call PROF_rapend('MP_SDM_data_movement', 2)
+
+      return
+   end subroutine MP_sdm_adjustment_gpu
+
+   !-----------------------------------------------------------------------------
+   !> Face velocities on the device, as get_velocity (sdm_motion.f90)
+   subroutine MP_sdm_gpu_velocity( KA, KS, KE, IA, IS, IE, JA, JS, JE, DENS, MOMZ, MOMX, MOMY, VELZ, VELX, VELY )
+      integer,  intent(in)  :: KA, KS, KE
+      integer,  intent(in)  :: IA, IS, IE
+      integer,  intent(in)  :: JA, JS, JE
+      real(RP), intent(in)  :: DENS(KA,IA,JA)
+      real(RP), intent(in)  :: MOMZ(KA,IA,JA)
+      real(RP), intent(in)  :: MOMX(KA,IA,JA)
+      real(RP), intent(in)  :: MOMY(KA,IA,JA)
+      real(RP), intent(out) :: VELZ(KA,IA,JA)
+      real(RP), intent(out) :: VELX(KA,IA,JA)
+      real(RP), intent(out) :: VELY(KA,IA,JA)
+
+      integer :: k, i, j, kk
+
+      ! below KS and above KE, VELX and VELY repeat the values at KS and KE
+      !$acc parallel loop async collapse(3) default(present) private(kk)
+      do j = JS, JE
+      do i = IS, IE
+      do k = 1, KA
+         if( k >= KS .and. k <= KE-1 ) then
+            VELZ(k,i,j) = 2.0_RP * MOMZ(k,i,j) / ( DENS(k,i,j)+DENS(k+1,i,j) )
+         else
+            VELZ(k,i,j) = 0.0_RP
+         endif
+         kk = min( max( k, KS ), KE )
+         VELX(k,i,j) = 2.0_RP * MOMX(kk,i,j) / ( DENS(kk,i,j)+DENS(kk,i+1,j) )
+         VELY(k,i,j) = 2.0_RP * MOMY(kk,i,j) / ( DENS(kk,i,j)+DENS(kk,i,j+1) )
+      enddo
+      enddo
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_velocity
+
+   !-----------------------------------------------------------------------------
+   !> Velocity derivatives on the device, as get_derivative_of_velocity (sdm_motion.f90)
+   subroutine MP_sdm_gpu_velocity_derivatives( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+      VELZ, VELX, VELY, DZ, DX, DY, VELZ_DX, VELZ_DY, VELX_DY, VELX_DZ, VELY_DX, VELY_DZ )
+      integer,  intent(in)  :: KA, KS, KE
+      integer,  intent(in)  :: IA, IS, IE
+      integer,  intent(in)  :: JA, JS, JE
+      real(RP), intent(in)  :: VELZ(KA,IA,JA)
+      real(RP), intent(in)  :: VELX(KA,IA,JA)
+      real(RP), intent(in)  :: VELY(KA,IA,JA)
+      real(RP), intent(in)  :: DZ, DX, DY
+      real(RP), intent(out) :: VELZ_DX(KA,IA,JA), VELZ_DY(KA,IA,JA)
+      real(RP), intent(out) :: VELX_DY(KA,IA,JA), VELX_DZ(KA,IA,JA)
+      real(RP), intent(out) :: VELY_DX(KA,IA,JA), VELY_DZ(KA,IA,JA)
+
+      integer :: k, i, j, kk
+
+      !$acc parallel loop async collapse(3) default(present)
+      do j = JS, JE
+      do i = IS, IE
+      do k = 1, KA
+         if( k >= KS .and. k <= KE ) then
+            VELZ_DX(k,i,j) = ( VELZ(k,i+1,j) - VELZ(k,i-1,j) ) / (2.0_RP*DX)
+            VELZ_DY(k,i,j) = ( VELZ(k,i,j+1) - VELZ(k,i,j-1) ) / (2.0_RP*DY)
+         else
+            VELZ_DX(k,i,j) = 0.0_RP
+            VELZ_DY(k,i,j) = 0.0_RP
+         endif
+      enddo
+      enddo
+      enddo
+
+      ! below KS and above KE, the derivatives of VELX and VELY repeat the values at KS and KE
+      !$acc parallel loop async collapse(3) default(present) private(kk)
+      do j = JS, JE
+      do i = IS-1, IE
+      do k = 1, KA
+         kk = min( max( k, KS ), KE )
+         VELX_DY(k,i,j) = ( VELX(kk,i,j+1) - VELX(kk,i,j-1) ) / (2.0_RP*DY)
+         VELX_DZ(k,i,j) = ( VELX(kk+1,i,j) - VELX(kk-1,i,j) ) / (2.0_RP*DZ)
+      enddo
+      enddo
+      enddo
+
+      !$acc parallel loop async collapse(3) default(present) private(kk)
+      do j = JS-1, JE
+      do i = IS, IE
+      do k = 1, KA
+         kk = min( max( k, KS ), KE )
+         VELY_DX(k,i,j) = ( VELY(kk,i+1,j) - VELY(kk,i-1,j) ) / (2.0_RP*DX)
+         VELY_DZ(k,i,j) = ( VELY(kk+1,i,j) - VELY(kk-1,i,j) ) / (2.0_RP*DZ)
+      enddo
+      enddo
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_velocity_derivatives
+
+   !-----------------------------------------------------------------------------
+   !> Per-cell coefficients of the droplet growth equation on the device, as sdm_condevp_calc_coef
+   !! (sdm_condensation_water.f90), with the same precisions
+   subroutine MP_sdm_gpu_condensation_coefs( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+      QV, TEMP, PRES, Qdry, dt, SS, eq_a_grid, dtivfdk_grid )
+      use scale_const, only: &
+         EPSvap => CONST_EPSvap
+      use scale_atmos_saturation, only: &
+         ATMOS_SATURATION_psat_liq
+      use m_sdm_common, only: &
+         RLRv_D, LatGas, L_RL_K, CurveF
+      integer,     intent(in)  :: KA, KS, KE
+      integer,     intent(in)  :: IA, IS, IE
+      integer,     intent(in)  :: JA, JS, JE
+      real(RP),    intent(in)  :: QV(KA,IA,JA)
+      real(RP),    intent(in)  :: TEMP(KA,IA,JA)
+      real(RP),    intent(in)  :: PRES(KA,IA,JA)
+      real(RP),    intent(in)  :: Qdry(KA,IA,JA)
+      real(DP),    intent(in)  :: dt
+      real(RP_MP), intent(out) :: SS(KA,IA,JA)
+      real(RP_MP), intent(out) :: eq_a_grid(KA,IA,JA)
+      real(RP_MP), intent(out) :: dtivfdk_grid(KA,IA,JA)
+
+      real(RP)    :: Es, Qsat
+      real(RP_MP) :: ivt, Fac_dd, Fac_kk
+      integer(DP) :: fac, fac_cubed
+      real(RP_MP) :: RLRv_D_fac, L_RL_K_fac, CurveF_fac
+      integer     :: k, i, j
+
+      ! unit conversion [m to um] factor
+      fac = 10**6
+      fac_cubed = fac**3
+      RLRv_D_fac = RLRv_D * fac / fac_cubed ! [m to um]
+      L_RL_K_fac = L_RL_K * fac / fac_cubed ! [m to um] and 10**(-6) for saturation water vapor pressure
+      CurveF_fac = CurveF * fac             ! [m to um]
+
+      !$acc parallel loop async collapse(3) default(present) private(Es, Qsat, ivt, Fac_dd, Fac_kk)
+      do j = JS, JE
+      do i = IS, IE
+      do k = KS, KE
+         call ATMOS_SATURATION_psat_liq( TEMP(k,i,j), Es )
+         Qsat = EPSvap * Qdry(k,i,j) * Es / ( PRES(k,i,j) - Es )
+         SS(k,i,j) = QV(k,i,j) / Qsat - 1.0_RP
+
+         ivt    = 1.0_RP_MP / TEMP(k,i,j)
+         Fac_dd = RLRv_D_fac * TEMP(k,i,j) / Es
+         Fac_kk = ( LatGas*ivt - 1.0_RP ) * L_RL_K_fac * ivt
+
+         eq_a_grid(k,i,j)    = CurveF_fac * ivt
+         dtivfdk_grid(k,i,j) = dt / ( Fac_dd + Fac_kk )
+      enddo
+      enddo
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_condensation_coefs
+
+   !-----------------------------------------------------------------------------
+   !> Vapour and heat exchange with the fluid on the device, as sdm_condevp_update
+   !! (sdm_condensation_water.f90) evaluated point by point
+   subroutine MP_sdm_gpu_fluid_update( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+      rhowp, rhowc, DENS, RHOT, QV, CPtot, CVtot, TEMP, PRES )
+      use scale_const, only: &
+         P00 => CONST_PRE00
+      use scale_atmos_hydrometeor, only: &
+         CP_VAPOR, &
+         CV_VAPOR, &
+         ATMOS_HYDROMETEOR_LHV
+      use scale_atmos_thermodyn, only: &
+         ATMOS_THERMODYN_rhot2temp_pres
+      integer,  intent(in)    :: KA, KS, KE
+      integer,  intent(in)    :: IA, IS, IE
+      integer,  intent(in)    :: JA, JS, JE
+      real(RP), intent(in)    :: rhowp(KA,IA,JA) ! liquid water density before condensation
+      real(RP), intent(in)    :: rhowc(KA,IA,JA) ! and after
+      real(RP), intent(inout) :: DENS(KA,IA,JA)
+      real(RP), intent(inout) :: RHOT(KA,IA,JA)
+      real(RP), intent(inout) :: QV(KA,IA,JA)
+      real(RP), intent(inout) :: CPtot(KA,IA,JA)
+      real(RP), intent(inout) :: CVtot(KA,IA,JA)
+      real(RP), intent(inout) :: TEMP(KA,IA,JA)
+      real(RP), intent(inout) :: PRES(KA,IA,JA)
+
+      real(RP) :: dens_old, rhov, drhoqv, drhoql, Rtot, CPExnr, LHV
+      integer  :: k, i, j
+
+      !$acc parallel loop async collapse(3) default(present) &
+      !$acc private(dens_old, rhov, drhoqv, drhoql, Rtot, CPExnr, LHV)
+      do j = JS, JE
+      do i = IS, IE
+      do k = KS, KE
+         dens_old = DENS(k,i,j)
+         rhov = DENS(k,i,j)*QV(k,i,j)
+
+         drhoql = rhowc(k,i,j) - rhowp(k,i,j)
+         drhoqv = -drhoql
+
+         DENS(k,i,j) = DENS(k,i,j) + drhoqv
+
+         rhov = rhov + drhoqv
+         QV(k,i,j) = rhov / DENS(k,i,j)
+         RHOT(k,i,j) = RHOT(k,i,j) * (DENS(k,i,j)/dens_old)
+
+         CPtot(k,i,j) = ( dens_old*CPtot(k,i,j) + CP_VAPOR*drhoqv ) / DENS(k,i,j)
+         CVtot(k,i,j) = ( dens_old*CVtot(k,i,j) + CV_VAPOR*drhoqv ) / DENS(k,i,j)
+         Rtot = CPtot(k,i,j) - CVtot(k,i,j)
+
+         call ATMOS_THERMODYN_rhot2temp_pres( DENS(k,i,j), RHOT(k,i,j), Rtot, CVtot(k,i,j), CPtot(k,i,j), &
+                                              TEMP(k,i,j), PRES(k,i,j) )
+
+         CPExnr = CPtot(k,i,j)*(RHOT(k,i,j)*Rtot/P00)**(Rtot/CVtot(k,i,j))
+
+         call ATMOS_HYDROMETEOR_LHV( TEMP(k,i,j), LHV )
+
+         RHOT(k,i,j) = RHOT(k,i,j) + LHV * drhoql / CPExnr
+
+         call ATMOS_THERMODYN_rhot2temp_pres( DENS(k,i,j), RHOT(k,i,j), Rtot, CVtot(k,i,j), CPtot(k,i,j), &
+                                              TEMP(k,i,j), PRES(k,i,j) )
+      enddo
+      enddo
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_fluid_update
+
+   !-----------------------------------------------------------------------------
+   !> Momentum of the condensed water on the device, as sdm_momtrans (sdm_motion.f90)
+   subroutine MP_sdm_gpu_momentum_transfer( KA, KS, KE, IA, IS, IE, JA, JS, JE, rhow, dt, MOMZ )
+      use scale_const, only: &
+         GRAV => CONST_GRAV
+      integer,  intent(in)    :: KA, KS, KE
+      integer,  intent(in)    :: IA, IS, IE
+      integer,  intent(in)    :: JA, JS, JE
+      real(RP), intent(in)    :: rhow(KA,IA,JA)
+      real(DP), intent(in)    :: dt
+      real(RP), intent(inout) :: MOMZ(KA,IA,JA)
+
+      integer :: k, i, j
+
+      !$acc parallel loop async collapse(3) default(present)
+      do j = JS, JE
+      do i = IS, IE
+      do k = KS-1, KE
+         if( k == KS-1 .or. k == KE ) then
+            MOMZ(k,i,j) = 0.0_RP
+         else
+            MOMZ(k,i,j) = MOMZ(k,i,j) - 0.5_RP*( rhow(k,i,j) + rhow(k+1,i,j) )*GRAV*dt
+         endif
+      enddo
+      enddo
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_momentum_transfer
+
+   !-----------------------------------------------------------------------------
+   !> Copy the device SDs back into the CPU block arrays. For history output the block ranges
+   !! are repacked to the current numbers; restart files keep the initial layout, which the
+   !! reader assumes (a block that outgrows its initial range stops the run, as in the CPU version).
+   subroutine MP_sdm_gpu_to_blocks( for_restart )
+      use m_sdm_idutil, only: &
+         get_particle_cell_index
+      logical, intent(in) :: for_restart
+      integer :: n, sst_t, sen_t, sdnum_t
+
+      if( for_restart ) then
+         sst(:) = gpu_sst0(:)
+         sen(:) = gpu_sen0(:)
+      endif
+      call sdm_gpu_store_blocks( nb, nbz, nbx, nby, merge(0, 1, for_restart), sst, sen, KSBA, ISBA, JSBA, &
+                                 KE2-KS2+1, IE2-IS2+1, JE2-JS2+1,               &
+                                 sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, sen2, sdvnum )
+      if( SDM_FLAG_tracking ) &
+         call sdm_gpu_store_tracking( sdtrackid_s2c%id, sdtrackid_s2c%irank, sdtrackid_s2c%prank )
+      do n = 1, nb
+         sst_t = sst(n)
+         sen_t = sen2(n)
+         sdnum_t = sen_t - sst_t + 1
+         if( sdnum_t <= 0 ) cycle
+         call get_particle_cell_index( KA2, KS2, KE2, IA2, IS2, IE2, JA2, JS2, JE2, &
+            sdnum_t, sdrk_s2c(sst_t:sen_t), sdri_s2c(sst_t:sen_t), sdrj_s2c(sst_t:sen_t), &
+            idx(sst_t:sen_t) )
+      enddo
+
+      return
+   end subroutine MP_sdm_gpu_to_blocks
+
+   !> SD history in the resident GPU mode: the SDs to write are selected on the device and come to
+   !> slots 1:nsel of the CPU arrays in the order of the CPU block layout (sdm_gpu_history_sds), so
+   !> sdm_history_write writes the same SDs in the same order as from the CPU block layout. The write
+   !> (NetCDF, compression) is queued to the output worker (MP_sdm_gpu_history_job) and overlaps the
+   !> next steps; the CPU arrays are not changed before the next FILE_aio_wait (next SD history,
+   !> restart, close).
+   subroutine MP_sdm_gpu_history_write
+      use iso_c_binding, only: &
+         c_int8_t, c_funloc
+      use scale_prc, only: &
+         PRC_myrank, &
+         PRC_abort
+      use m_sdm_common, only: &
+         INVALID
+      integer :: counts(nb)
+      integer(c_int8_t), allocatable :: act(:)
+      integer :: nsel, num, n
+      logical :: all
+
+      all = .not. SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED
+      allocate( act(merge(sdnum_s2c, 1, all)) )
+      !$acc host_data use_device(TEMP1)
+      nsel = sdm_gpu_history_sds( TEMP1, aslion(1), aslmw(1), merge(1, 0, all), nb, nbx, nby, KSBA, ISBA, JSBA, &
+                                  KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, sdnum_s2c, counts,                       &
+                                  sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, act,           &
+                                  sdtrackid_s2c%id, sdtrackid_s2c%irank, sdtrackid_s2c%prank,               &
+                                  merge(1, 0, SDM_FLAG_tracking), PRC_myrank )
+      !$acc end host_data
+
+      if( .not. allocated(hist_sst) ) allocate( hist_sst(nb), hist_sen(nb) )
+      num = 0
+      do n = 1, nb
+         hist_sst(n) = num + 1
+         num = num + counts(n)
+         hist_sen(n) = num
+      enddo
+      if( all ) then
+         do n = 1, nsel
+            is_activated(n) = act(n) /= 0
+         enddo
+      else
+         is_activated(1:nsel) = .true.
+      endif
+      ! an empty slot behind them: HISTORY_PARTICLE_write_npb reads the entry after the last one
+      num = nsel
+      if( nsel < sdnum_s2c ) then
+         num = nsel + 1
+         sdrk_s2c(num) = INVALID
+         sdri_s2c(num) = INVALID
+         sdrj_s2c(num) = INVALID
+         sdn_s2c(num) = 0
+         is_activated(num) = .false.
+      endif
+      hist_num = num
+
+      if( file_aio_call_c( c_funloc(MP_sdm_gpu_history_job) ) /= 0 ) then
+         LOG_ERROR("MP_sdm_gpu_history_write",*) 'cannot queue the SD history to the output worker'
+         call PRC_abort
+      endif
+
+      return
+   end subroutine MP_sdm_gpu_history_write
+
+   !> The write of MP_sdm_gpu_history_write, called by the output worker
+   subroutine MP_sdm_gpu_history_job() bind(C)
+      use m_sdm_file, only: &
+         sdm_history_write
+
+      call sdm_history_write( fid, hist_num, sdnumasl_s2c, sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
+                              SDM_FLAG_tracking, sdtrackid_s2c, is_activated, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
+                              nb, hist_sst, hist_sen )
+
+      return
+   end subroutine MP_sdm_gpu_history_job
+#endif
 
    subroutine MP_sdm_adjustment_ipos( &
       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
@@ -3936,6 +4794,7 @@ contains
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_read",*) 'Open restart file (ATMOS PHY MP SDM) '
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_read",*) 'basename: ', trim(SDM_RESTART_IN_BASENAME)
 
+      call FILE_aio_wait
       if( SDM_movement_use_int ) then
          call sdm_restart_read(SDM_RESTART_IN_BASENAME,sdnum_s2c,sdnumasl_s2c,sdqk_s2c,sdqi_s2c,sdqj_s2c,sdn_s2c,sdr_s2c,sdasl_s2c, &
             SDM_FLAG_tracking, sdtrackid_s2c, &
@@ -3967,10 +4826,21 @@ contains
       call TIME_gettimelabel(timelabel)
       basename = trim(SDM_RESTART_OUT_BASENAME)// '_'// trim(timelabel)
 
+#ifdef SCALE_CUDA
+      if( SDM_GPU_run .and. gpu_loaded ) then
+         call FILE_aio_wait  ! the queued SD history may still read the CPU arrays
+         call PROF_rapstart('MP_SDM_restart_blocks', 2)
+         call MP_sdm_gpu_to_blocks( for_restart=.true. )
+         call PROF_rapend  ('MP_SDM_restart_blocks', 2)
+      endif
+#endif
+
       LOG_NEWLINE
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_create",*) 'Create restart file (ATMOS_PHY_MP_SDM) '
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_create",*) 'basename: ', trim(basename)
 
+      call FILE_aio_wait
+      call PROF_rapstart('MP_SDM_restart_file', 2)
       if( SDM_movement_use_int ) then
          call sdm_restart_create(basename, sdnum_s2c, sdnumasl_s2c, &
             sdqk_s2c, sdqi_s2c, sdqj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
@@ -3982,6 +4852,7 @@ contains
             SDM_FLAG_tracking, sdtrackid_s2c, &
             aslmw, aslion, aslrho, nb, DZ, DX, DY, OFFSET_Z, OFFSET_X, OFFSET_Y, sst, sen )
       endif
+      call PROF_rapend  ('MP_SDM_restart_file', 2)
 
       !--- output restart file of Random number
       call RANDOM_restart_write

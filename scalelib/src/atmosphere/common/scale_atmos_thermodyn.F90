@@ -639,7 +639,32 @@ contains
 
     integer :: k, i, j, iqw
     !---------------------------------------------------------------------------
+!$acc data copy(Qdry, Rtot, CVtot, CPtot) copyin(q, Mq, Rq, CVq, CPq) async
 
+#ifdef _OPENACC
+    ! the same sums with k innermost (coalesced on the GPU)
+    !$acc parallel loop async collapse(3) default(present) private(iqw)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       qdry (k,i,j) = 1.0_RP
+       Rtot (k,i,j) = 0.0_RP
+       CVtot(k,i,j) = 0.0_RP
+       CPtot(k,i,j) = 0.0_RP
+       !$acc loop seq
+       do iqw = 1, QA
+          qdry (k,i,j) = qdry (k,i,j) - q(k,i,j,iqw) * Mq(iqw)
+          Rtot (k,i,j) = Rtot (k,i,j) + q(k,i,j,iqw) * Rq(iqw)
+          CVtot(k,i,j) = CVtot(k,i,j) + q(k,i,j,iqw) * CVq(iqw)
+          CPtot(k,i,j) = CPtot(k,i,j) + q(k,i,j,iqw) * CPq(iqw)
+       enddo
+       Rtot (k,i,j) = Rtot (k,i,j) + qdry(k,i,j) * Rdry
+       CVtot(k,i,j) = CVtot(k,i,j) + qdry(k,i,j) * CVdry
+       CPtot(k,i,j) = CPtot(k,i,j) + qdry(k,i,j) * CPdry
+    end do
+    end do
+    end do
+#else
     !$omp parallel do OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k,iqw)
     do j = JS, JE
@@ -665,6 +690,9 @@ contains
        end do
     end do
     end do
+#endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_THERMODYN_specific_heat_3D
@@ -844,6 +872,7 @@ contains
   subroutine ATMOS_THERMODYN_rhot2temp_pres_0D( &
        dens, rhot, Rtot, CVtot, CPtot, &
        temp, pres                      )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: dens  !< density                         [kg/m3]
     real(RP), intent(in)  :: rhot  !< density * potential temperature [kg/m3*K]
@@ -911,11 +940,13 @@ contains
 
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(temp, pres) copyin(dens, rhot, Rtot, CVtot, CPtot) async
 
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k) &
     !$omp shared(KS,KE,IS,IE,JS,JE) &
     !$omp shared(temp,pres,dens,rhot,Rtot,CVtot,CPtot)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -924,6 +955,8 @@ contains
     enddo
     enddo
     enddo
+    !$acc end data
+
     return
   end subroutine ATMOS_THERMODYN_rhot2temp_pres_3D
 

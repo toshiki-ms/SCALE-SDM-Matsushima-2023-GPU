@@ -673,6 +673,7 @@ contains
     use mod_atmos_vars, only: &
        ATMOS_vars_calc_diagnostics, &
        ATMOS_vars_history_setpres,  &
+       ATMOS_vars_host_sync,        &
        ATMOS_vars_history,          &
        ATMOS_vars_monitor,          &
        DENS,                        &
@@ -721,6 +722,7 @@ contains
     if ( ATMOS_do ) then
        ! calc diagnostics
        call ATMOS_vars_calc_diagnostics
+       call ATMOS_vars_host_sync ! the reference state is computed on the host
        call PROF_rapstart('ATM_Refstate', 2)
        call ATMOS_REFSTATE_update( KA, KS, KE, IA, IS, IE, ISB, IEB, JA, JS, JE, JSB, JEB, &
                                    DENS(:,:,:), POTT(:,:,:), TEMP(:,:,:), PRES(:,:,:), QV(:,:,:), & ! [IN]
@@ -731,6 +733,7 @@ contains
        call PROF_rapend('ATM_Refstate', 2)
        call ATMOS_BOUNDARY_driver_set( TIME_NOWDAYSEC )
        call ATMOS_vars_calc_diagnostics
+       call ATMOS_vars_host_sync
        call ATMOS_vars_history_setpres
     endif
 

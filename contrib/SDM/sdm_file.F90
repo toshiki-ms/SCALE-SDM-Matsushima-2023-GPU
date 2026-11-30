@@ -1,3 +1,4 @@
+#include "sdm_shifta.h"
 #include "scalelib.h"
 module m_sdm_file
    !$ use omp_lib
@@ -117,6 +118,48 @@ module m_sdm_file
 
    ! namelist variables
    integer              :: FILE_PARTICLE_DEFLATE_LEVEL = 2
+#ifdef SDM_H5CHUNK
+   logical              :: FILE_PARTICLE_PARALLEL_CHUNKS = .true. !< SD restart: the chunks are compressed and expanded by several threads (sdm_h5chunk.c)
+#else
+   logical              :: FILE_PARTICLE_PARALLEL_CHUNKS = .false. !< SD restart through NetCDF only (built without SCALE_HDF5_LIBS)
+#endif
+
+#ifdef SDM_H5CHUNK
+   ! sdm_h5chunk.c: HDF5 direct chunk writes and reads of the SD restart variables (built when SCALE_HDF5_LIBS is given)
+   interface
+      function sdm_h5_open( fname, write ) result( fid ) bind(C, name='sdm_h5_open')
+         use, intrinsic :: iso_c_binding, only: c_char, c_int64_t, c_int
+         character(kind=c_char), intent(in) :: fname(*)
+         integer(c_int), value :: write
+         integer(c_int64_t) :: fid
+      end function sdm_h5_open
+      function sdm_h5_read_var( fid, name, data, n, elem ) result( err ) bind(C, name='sdm_h5_read_var')
+         use, intrinsic :: iso_c_binding, only: c_char, c_int64_t, c_int, c_ptr
+         integer(c_int64_t), value :: fid
+         character(kind=c_char), intent(in) :: name(*)
+         type(c_ptr), value :: data
+         integer(c_int64_t), value :: n
+         integer(c_int), value :: elem
+         integer(c_int) :: err
+      end function sdm_h5_read_var
+      function sdm_h5_write_var( fid, name, data, n, elem, level, valid, undef ) result( err ) &
+            bind(C, name='sdm_h5_write_var')
+         use, intrinsic :: iso_c_binding, only: c_char, c_int64_t, c_int, c_ptr
+         integer(c_int64_t), value :: fid
+         character(kind=c_char), intent(in) :: name(*)
+         type(c_ptr), value :: data
+         integer(c_int64_t), value :: n
+         integer(c_int), value :: elem, level
+         type(c_ptr), value :: valid, undef
+         integer(c_int) :: err
+      end function sdm_h5_write_var
+      function sdm_h5_close( fid ) result( err ) bind(C, name='sdm_h5_close')
+         use, intrinsic :: iso_c_binding, only: c_int64_t, c_int
+         integer(c_int64_t), value :: fid
+         integer(c_int) :: err
+      end function sdm_h5_close
+   end interface
+#endif
 
    ! half precision (if supported)
 #if defined PGI
@@ -198,7 +241,8 @@ module m_sdm_file
    integer :: varid_prank
 
    NAMELIST / PARAM_FILE_PARTICLE / &
-      FILE_PARTICLE_DEFLATE_LEVEL
+      FILE_PARTICLE_DEFLATE_LEVEL, &
+      FILE_PARTICLE_PARALLEL_CHUNKS
 
 contains
 
@@ -216,7 +260,12 @@ contains
          call PRC_abort
       endif
       LOG_NML(PARAM_FILE_PARTICLE)
-
+#ifndef SDM_H5CHUNK
+      if( FILE_PARTICLE_PARALLEL_CHUNKS ) then
+         LOG_ERROR("FILE_PARTICLE_setup",*) 'FILE_PARTICLE_PARALLEL_CHUNKS = .true. needs a build with SCALE_HDF5_LIBS (HDF5, libdeflate)'
+         call PRC_abort
+      endif
+#endif
 
    end subroutine FILE_PARTICLE_setup
 
@@ -2310,6 +2359,14 @@ contains
 
       call check( nf90_sync(files(fid)%fid) )
 
+#ifdef SDM_H5CHUNK
+      if( FILE_PARTICLE_PARALLEL_CHUNKS .and. FILE_PARTICLE_DEFLATE_LEVEL > 0 ) then
+         call restart_write_chunks( fid, RESTART_PARTICLE_BASENAME, sdnum, sd_rk, sd_ri, sd_rj, sd_n, sd_r, &
+                                    sd_asl(1:sdnum), SDM_FLAG_tracking, sdtrackid )
+         return
+      endif
+#endif
+
       do m=1, sdnum, chunksize
 
          num_of_valid_particles = 0
@@ -2341,6 +2398,98 @@ contains
       call FILE_PARTICLE_close(fid)
 
    end subroutine sdm_restart_create
+
+#ifdef SDM_H5CHUNK
+   !> The SD variables of a restart file (sdm_restart_create) after its definition: the file is closed
+   !> and the variables are written with HDF5 direct chunk writes, the chunks compressed by several
+   !> threads (sdm_h5chunk.c). The values are those FILE_PARTICLE_write gives: empty slots (position
+   !> INVALID) hold the undefined value.
+   subroutine restart_write_chunks( fid, basename, sdnum, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, tracking, sdtrackid )
+      use, intrinsic :: iso_c_binding, only: c_null_char, c_loc, c_int64_t, c_int, c_ptr, c_signed_char
+      use scale_prc, only: &
+         PRC_abort, &
+         PRC_myrank
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         INVALID, &
+         tracking_id
+      integer,        intent(in) :: fid
+      character(len=*), intent(in) :: basename   !< as given to FILE_PARTICLE_create
+      integer,        intent(in) :: sdnum
+      real(RP_MP),    intent(in), target :: sd_rk(sdnum), sd_ri(sdnum), sd_rj(sdnum), sd_r(sdnum), sd_asl(sdnum)
+      integer(IP_ND), intent(in), target :: sd_n(sdnum)
+      logical,        intent(in) :: tracking
+      type(tracking_id), intent(in), target :: sdtrackid
+
+      character(len=H_LONG) :: fname
+      integer(c_signed_char), allocatable, target :: valid(:)
+      real(RP_MP),    target :: undef_r
+      integer(IP_ND), target :: undef_n
+      integer,        target :: undef_i
+      integer(c_int64_t) :: hid
+      integer :: n
+
+      if( IP_ND /= DP ) then
+         LOG_ERROR("restart_write_chunks",*) 'FILE_PARTICLE_PARALLEL_CHUNKS needs INT64 multiplicities'
+         call PRC_abort
+      endif
+      if( RP_MP == SP ) then
+         undef_r = CONST_UNDEF4
+      else
+         undef_r = CONST_UNDEF8
+      endif
+      undef_n = UNDEF_INT64
+      undef_i = UNDEF_INT
+
+      ! the file name as in FILE_PARTICLE_create (files(fid)%basename is cut to its length)
+      call IO_get_fname( fname, trim(basename), rank=PRC_myrank )
+      fname = trim(fname) // ".nc"
+      call FILE_PARTICLE_close(fid)
+      hid = sdm_h5_open( trim(fname)//c_null_char, 1_c_int )
+      if( hid < 0 ) then
+         LOG_ERROR("restart_write_chunks",*) 'cannot open ', trim(fname), ' with HDF5'
+         call PRC_abort
+      endif
+
+      ! the slots in use; the others are written as undefined (the threads of sdm_h5chunk.c fill them)
+      allocate( valid(sdnum) )
+      do n = 1, sdnum
+         valid(n) = merge( 1_c_signed_char, 0_c_signed_char, sd_rk(n) /= INVALID )
+      enddo
+      call put( "Z",     c_loc(sd_rk),  storage_size(sd_rk(1))/8, c_loc(undef_r) )
+      call put( "X",     c_loc(sd_ri),  storage_size(sd_ri(1))/8, c_loc(undef_r) )
+      call put( "Y",     c_loc(sd_rj),  storage_size(sd_rj(1))/8, c_loc(undef_r) )
+      call put( "ND",    c_loc(sd_n),   storage_size(sd_n(1))/8,  c_loc(undef_n) )
+      call put( "Rad",   c_loc(sd_r),   storage_size(sd_r(1))/8,  c_loc(undef_r) )
+      call put( "MAero", c_loc(sd_asl), storage_size(sd_asl(1))/8, c_loc(undef_r) )
+      if( tracking ) then
+         call put( "ID",    c_loc(sdtrackid%id),    storage_size(sdtrackid%id(1))/8,    c_loc(undef_i) )
+         call put( "IRank", c_loc(sdtrackid%irank), storage_size(sdtrackid%irank(1))/8, c_loc(undef_i) )
+         call put( "PRank", c_loc(sdtrackid%prank), storage_size(sdtrackid%prank(1))/8, c_loc(undef_i) )
+      endif
+      deallocate( valid )
+
+      if( sdm_h5_close(hid) /= 0 ) then
+         LOG_ERROR("restart_write_chunks",*) 'cannot close ', trim(fname)
+         call PRC_abort
+      endif
+
+   contains
+
+      subroutine put( name, ptr, elem, undef )
+         character(len=*), intent(in) :: name
+         type(c_ptr),      intent(in) :: ptr, undef
+         integer,          intent(in) :: elem
+         if( sdm_h5_write_var( hid, trim(name)//c_null_char, ptr, int(sdnum,c_int64_t), int(elem,c_int), &
+                               int(FILE_PARTICLE_DEFLATE_LEVEL,c_int), c_loc(valid), undef ) /= 0 ) then
+            LOG_ERROR("restart_write_chunks",*) 'cannot write ', trim(name), ' to ', trim(fname)
+            call PRC_abort
+         endif
+      end subroutine put
+
+   end subroutine restart_write_chunks
+#endif
 
    subroutine sdm_restart_create_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
@@ -2712,6 +2861,12 @@ contains
       name = "AslRho"
       call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslrho)
 
+      if( FILE_PARTICLE_PARALLEL_CHUNKS ) then
+#ifdef SDM_H5CHUNK
+         call restart_read_chunks( fid, RESTART_PARTICLE_BASENAME, sdnum, sd_rk, sd_ri, sd_rj, sd_n, sd_r, &
+                                   sd_asl(1:sdnum), SDM_FLAG_tracking, sdtrackid )
+#endif
+      else
       name = "Z"
       call FILE_PARTICLE_read(fid,name,sdnum,sd_rk)
 
@@ -2720,20 +2875,6 @@ contains
 
       name = "Y"
       call FILE_PARTICLE_read(fid,name,sdnum,sd_rj)
-
-      if( RP_MP == 4 ) then
-         UNDEF = CONST_UNDEF4
-      elseif( RP_MP == 8 ) then
-         UNDEF = CONST_UNDEF8
-      endif
-
-      do n = 1, sdnum
-         if(sd_rk(n) == UNDEF) then
-            sd_rk(n) = INVALID
-            sd_ri(n) = INVALID
-            sd_rj(n) = INVALID
-         endif
-      enddo
 
       name = "ND"
       call FILE_PARTICLE_read(fid,name,sdnum,sd_n)
@@ -2756,9 +2897,92 @@ contains
 
       endif
 
-      call FILE_PARTICLE_close(fid)
+      endif
+
+      if( RP_MP == 4 ) then
+         UNDEF = CONST_UNDEF4
+      elseif( RP_MP == 8 ) then
+         UNDEF = CONST_UNDEF8
+      endif
+
+      do n = 1, sdnum
+         if(sd_rk(n) == UNDEF) then
+            sd_rk(n) = INVALID
+            sd_ri(n) = INVALID
+            sd_rj(n) = INVALID
+         endif
+      enddo
+
+      if( .not. FILE_PARTICLE_PARALLEL_CHUNKS ) call FILE_PARTICLE_close(fid)
 
    end subroutine sdm_restart_read
+
+#ifdef SDM_H5CHUNK
+   !> The SD variables of a restart file (sdm_restart_read) after its axes: the file is closed and
+   !> the variables are read with HDF5 direct chunk reads, the chunks expanded by several threads
+   !> (sdm_h5chunk.c); the values are those FILE_PARTICLE_read gives.
+   subroutine restart_read_chunks( fid, basename, sdnum, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, tracking, sdtrackid )
+      use, intrinsic :: iso_c_binding, only: c_null_char, c_loc, c_int64_t, c_int, c_ptr
+      use scale_prc, only: &
+         PRC_abort, &
+         PRC_myrank
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         tracking_id
+      integer,          intent(in) :: fid
+      character(len=*), intent(in) :: basename   !< as given to FILE_PARTICLE_open
+      integer,          intent(in) :: sdnum
+      real(RP_MP),    intent(out), target :: sd_rk(sdnum), sd_ri(sdnum), sd_rj(sdnum), sd_r(sdnum), sd_asl(sdnum)
+      integer(IP_ND), intent(out), target :: sd_n(sdnum)
+      logical,          intent(in) :: tracking
+      type(tracking_id), intent(inout), target :: sdtrackid
+
+      character(len=H_LONG) :: fname
+      integer(c_int64_t) :: hid
+
+      ! the file name as in FILE_PARTICLE_open
+      call IO_get_fname( fname, trim(basename), rank=PRC_myrank )
+      fname = trim(fname) // ".nc"
+      call FILE_PARTICLE_close(fid)
+      hid = sdm_h5_open( trim(fname)//c_null_char, 0_c_int )
+      if( hid < 0 ) then
+         LOG_ERROR("restart_read_chunks",*) 'cannot open ', trim(fname), ' with HDF5'
+         call PRC_abort
+      endif
+
+      call get( "Z",     c_loc(sd_rk), storage_size(sd_rk(1))/8 )
+      call get( "X",     c_loc(sd_ri), storage_size(sd_ri(1))/8 )
+      call get( "Y",     c_loc(sd_rj), storage_size(sd_rj(1))/8 )
+      call get( "ND",    c_loc(sd_n),  storage_size(sd_n(1))/8 )
+      call get( "Rad",   c_loc(sd_r),  storage_size(sd_r(1))/8 )
+      call get( "MAero", c_loc(sd_asl), storage_size(sd_asl(1))/8 )
+      if( tracking ) then
+         call get( "ID",    c_loc(sdtrackid%id),    storage_size(sdtrackid%id(1))/8 )
+         call get( "IRank", c_loc(sdtrackid%irank), storage_size(sdtrackid%irank(1))/8 )
+         call get( "PRank", c_loc(sdtrackid%prank), storage_size(sdtrackid%prank(1))/8 )
+      endif
+
+      if( sdm_h5_close(hid) /= 0 ) then
+         LOG_ERROR("restart_read_chunks",*) 'cannot close ', trim(fname)
+         call PRC_abort
+      endif
+
+   contains
+
+      subroutine get( name, ptr, elem )
+         character(len=*), intent(in) :: name
+         type(c_ptr),      intent(in) :: ptr
+         integer,          intent(in) :: elem
+         if( sdm_h5_read_var( hid, trim(name)//c_null_char, ptr, int(sdnum,c_int64_t), int(elem,c_int) ) /= 0 ) then
+            LOG_ERROR("restart_read_chunks",*) 'cannot read ', trim(name), ' from ', trim(fname), &
+                                                ' (FILE_PARTICLE_PARALLEL_CHUNKS = .false. reads it through NetCDF)'
+            call PRC_abort
+         endif
+      end subroutine get
+
+   end subroutine restart_read_chunks
+#endif
 
    subroutine sdm_restart_read_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
@@ -3193,11 +3417,13 @@ contains
       integer, intent(in) :: sst(nb)
       integer, intent(in) :: sen(nb)
       integer :: range(2)
-      integer :: ilist(sdnum)
+      integer, allocatable :: ilist(:)  ! on the heap: the writer may run on the output worker (SD history of the GPU version)
       integer :: num_of_valid_particles
       !integer :: step, step_ti
       integer :: n
       integer :: np(nt), anp(nt+1), t, nst, nen
+
+      allocate( ilist(sdnum) )
 
       !$omp parallel &
       !$omp private(t,n,nst,nen)

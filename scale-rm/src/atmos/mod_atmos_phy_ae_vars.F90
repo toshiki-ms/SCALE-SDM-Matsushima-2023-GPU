@@ -145,6 +145,7 @@ contains
 
     allocate( ATMOS_PHY_AE_CCN_t(KA,IA,JA) )
     ATMOS_PHY_AE_CCN_t(:,:,:) = UNDEF
+    !$acc enter data copyin(ATMOS_PHY_AE_CCN_t) ! read by the microphysics driver on the GPU
 
     allocate( ATMOS_PHY_AE_EMIT(KA,IA,JA,QS_AE:QE_AE) )
     ATMOS_PHY_AE_EMIT(:,:,:,:) = 0.0_RP
@@ -225,6 +226,7 @@ contains
 
     deallocate( ATMOS_PHY_AE_RHOQ_t )
     deallocate( ATMOS_PHY_AE_CCN )
+    !$acc exit data delete(ATMOS_PHY_AE_CCN_t)
     deallocate( ATMOS_PHY_AE_CCN_t )
     deallocate( ATMOS_PHY_AE_EMIT )
 

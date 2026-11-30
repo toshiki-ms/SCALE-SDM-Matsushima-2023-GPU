@@ -1,0 +1,221 @@
+!-------------------------------------------------------------------------------
+!> module SDM GPU
+!!
+!! @par Description
+!!          Interface to the CUDA C implementation of the super-droplet method
+!!          (gpu/sdm_gpu.cu; design in gpu/DESIGN.md). Grid fields are passed as device
+!!          addresses (OpenACC host_data use_device) unless noted.
+!!
+!-------------------------------------------------------------------------------
+module m_sdm_gpu
+  use iso_c_binding, only: c_int, c_int8_t, c_float, c_double, c_int64_t, c_intptr_t
+  implicit none
+  private
+
+  public :: sdm_gpu_init
+  public :: sdm_gpu_finalize
+  public :: sdm_gpu_set_grid
+  public :: sdm_gpu_set_stream
+  public :: sdm_gpu_load_blocks
+  public :: sdm_gpu_motion
+  public :: sdm_gpu_compare_positions
+  public :: sdm_gpu_condensation
+  public :: sdm_gpu_hydrometeors
+  public :: sdm_gpu_numbers
+  public :: sdm_gpu_compare_condensation
+  public :: sdm_gpu_coalescence_setup
+  public :: sdm_gpu_coalescence
+  public :: sdm_gpu_get_rhow
+  public :: sdm_gpu_boundary
+  public :: sdm_gpu_store_blocks
+  public :: sdm_gpu_load_tracking
+  public :: sdm_gpu_store_tracking
+  public :: sdm_gpu_history_sds
+
+  interface
+
+     !> Allocate the device arrays for the SDM grid (Fortran index ranges) and SD capacity
+     subroutine sdm_gpu_init( KA, KS, KE, IA, IS, IE, JA, JS, JE, capacity, fit, check ) &
+          bind(C, name='sdm_gpu_init')
+       import :: c_int
+       integer(c_int), value :: KA, KS, KE, IA, IS, IE, JA, JS, JE
+       integer(c_int), value :: capacity  !< SD slots of the CPU arrays
+       integer(c_int), value :: fit       !< 1: no neighbouring process; the device arrays hold the loaded SDs only
+       integer(c_int), value :: check  !< 1: keep the source of every SD for the comparisons with the CPU
+     end subroutine sdm_gpu_init
+
+     subroutine sdm_gpu_finalize() bind(C, name='sdm_gpu_finalize')
+     end subroutine sdm_gpu_finalize
+
+     !> Inverse cell volume and inverse column area (host or device arrays)
+     subroutine sdm_gpu_set_grid( ivolume, iarea ) bind(C, name='sdm_gpu_set_grid')
+       import :: c_double
+       real(c_double), intent(in) :: ivolume(*), iarea(*)
+     end subroutine sdm_gpu_set_grid
+
+     !> Stream of the OpenACC queue: all device work of SDM is queued on it, without waiting
+     subroutine sdm_gpu_set_stream( stream ) bind(C, name='sdm_gpu_set_stream')
+       import :: c_intptr_t
+       integer(c_intptr_t), value :: stream
+     end subroutine sdm_gpu_set_stream
+
+     !> Copy the SDs from the CPU block layout to the device (host arrays)
+     subroutine sdm_gpu_load_blocks( nb, sst, sen2, ksba, isba, jsba, nzb, nxb, nyb, &
+          sdrk, sdri, sdrj, sdn, sdr, sdasl ) bind(C, name='sdm_gpu_load_blocks')
+       import :: c_int, c_float, c_int64_t
+       integer(c_int),     value      :: nb
+       integer(c_int),     intent(in) :: sst(*), sen2(*)
+       integer(c_int),     intent(in) :: ksba(*), isba(*), jsba(*)
+       integer(c_int),     value      :: nzb, nxb, nyb
+       real(c_float),      intent(in) :: sdrk(*), sdri(*), sdrj(*)
+       integer(c_int64_t), intent(in) :: sdn(*)
+       real(c_float),      intent(in) :: sdr(*), sdasl(*)
+     end subroutine sdm_gpu_load_blocks
+
+     !> Tracking numbers (SDM_FLAG_tracking) of the SDs of the last sdm_gpu_load_blocks (CPU block layout)
+     subroutine sdm_gpu_load_tracking( id, irank, prank ) bind(C, name='sdm_gpu_load_tracking')
+       import :: c_int
+       integer(c_int), intent(in) :: id(*), irank(*), prank(*)
+     end subroutine sdm_gpu_load_tracking
+
+     !> Tracking numbers written to the slots of the last sdm_gpu_store_blocks
+     subroutine sdm_gpu_store_tracking( id, irank, prank ) bind(C, name='sdm_gpu_store_tracking')
+       import :: c_int
+       integer(c_int), intent(inout) :: id(*), irank(*), prank(*)
+     end subroutine sdm_gpu_store_tracking
+
+     !> Motion of the SDs on the device for one microphysics step
+     subroutine sdm_gpu_motion( velz, velx, vely, velz_dx, velz_dy, velx_dy, velx_dz, &
+          vely_dx, vely_dz, dens, temp, pres, dt, dz, dx, dy, do_precipitation, wrap_x, wrap_y ) &
+          bind(C, name='sdm_gpu_motion')
+       import :: c_int, c_double
+       real(c_double), intent(in) :: velz(*), velx(*), vely(*)
+       real(c_double), intent(in) :: velz_dx(*), velz_dy(*)
+       real(c_double), intent(in) :: velx_dy(*), velx_dz(*)
+       real(c_double), intent(in) :: vely_dx(*), vely_dz(*)
+       real(c_double), intent(in) :: dens(*), temp(*), pres(*)
+       real(c_double), value      :: dt, dz, dx, dy
+       integer(c_int), value      :: do_precipitation
+       integer(c_int), value      :: wrap_x, wrap_y  !< 1: this process is its own neighbour in x (y)
+     end subroutine sdm_gpu_motion
+
+     !> Compare the device positions with the CPU positions (block layout, host arrays)
+     subroutine sdm_gpu_compare_positions( sdrk, sdri, sdrj, ncompared, ndiffer, maxdiff ) &
+          bind(C, name='sdm_gpu_compare_positions')
+       import :: c_int, c_float, c_int64_t
+       real(c_float),      intent(in)  :: sdrk(*), sdri(*), sdrj(*)
+       integer(c_int),     intent(out) :: ncompared, ndiffer
+       integer(c_int64_t), intent(out) :: maxdiff
+     end subroutine sdm_gpu_compare_positions
+
+     !> Condensation / evaporation on the device for one microphysics step
+     subroutine sdm_gpu_condensation( ss, eq_a, dtivfdk, aslion, aslmw, one_pi, rho_water ) &
+          bind(C, name='sdm_gpu_condensation')
+       import :: c_float, c_double
+       real(c_float),  intent(in) :: ss(*), eq_a(*), dtivfdk(*)
+       real(c_float),  value      :: aslion, aslmw
+       real(c_double), value      :: one_pi, rho_water
+     end subroutine sdm_gpu_condensation
+
+     !> Mass ratios of haze, cloud and rain droplets (history) into q(:,:,:,1:3); device arrays
+     subroutine sdm_gpu_hydrometeors( dens, temp, rqc2qr, aslion, aslmw, one_pi, rho_water, q ) &
+          bind(C, name='sdm_gpu_hydrometeors')
+       import :: c_float, c_double
+       real(c_double), intent(in) :: dens(*), temp(*)
+       real(c_float),  value      :: rqc2qr, aslion, aslmw
+       real(c_double), value      :: one_pi, rho_water
+       real(c_double)             :: q(*)
+     end subroutine sdm_gpu_hydrometeors
+
+     !> Number densities of haze, cloud and rain droplets and of the SDs (history) into
+     !> q(:,:,:,1:4) = NH, NC, NR, SND; device arrays
+     subroutine sdm_gpu_numbers( dens, temp, rqc2qr, aslion, aslmw, q ) bind(C, name='sdm_gpu_numbers')
+       import :: c_float, c_double
+       real(c_double), intent(in) :: dens(*), temp(*)
+       real(c_float),  value      :: rqc2qr, aslion, aslmw
+       real(c_double)             :: q(*)
+     end subroutine sdm_gpu_numbers
+
+     !> Compare the device radii and liquid water densities with the CPU results (host arrays)
+     subroutine sdm_gpu_compare_condensation( sdr, rhow_old, rhow_new, ncompared, ndiffer, &
+          max_rel_r, max_rel_rhow ) bind(C, name='sdm_gpu_compare_condensation')
+       import :: c_int, c_float, c_double
+       real(c_float),  intent(in)  :: sdr(*)
+       real(c_double), intent(in)  :: rhow_old(*), rhow_new(*)
+       integer(c_int), intent(out) :: ncompared, ndiffer
+       real(c_float),  intent(out) :: max_rel_r
+       real(c_double), intent(out) :: max_rel_rhow
+     end subroutine sdm_gpu_compare_condensation
+
+     !> Collision efficiency table (host array), Philox seed and MPI rank for the coalescence
+     subroutine sdm_gpu_coalescence_setup( ecoll_t, seed, rank ) bind(C, name='sdm_gpu_coalescence_setup')
+       import :: c_int, c_float
+       real(c_float),  intent(in) :: ecoll_t(*)
+       integer(c_int), value      :: seed, rank
+     end subroutine sdm_gpu_coalescence_setup
+
+     !> Stochastic coalescence on the device for one microphysics step
+     subroutine sdm_gpu_coalescence( dens, temp, pres, dt, aslion, aslmw, all_cells, with_totals, &
+          n_before, n_after, m_before, m_after, events ) bind(C, name='sdm_gpu_coalescence')
+       import :: c_int, c_float, c_double, c_int64_t
+       real(c_double),     intent(in)  :: dens(*), temp(*), pres(*)
+       real(c_double),     value       :: dt
+       real(c_float),      value       :: aslion, aslmw
+       integer(c_int),     value       :: all_cells, with_totals
+       real(c_double),     intent(out) :: n_before, n_after, m_before, m_after
+       integer(c_int64_t), intent(out) :: events
+     end subroutine sdm_gpu_coalescence
+
+     !> Liquid water density before and after the last condensation step (host or device arrays)
+     subroutine sdm_gpu_get_rhow( rhow_old, rhow_new ) bind(C, name='sdm_gpu_get_rhow')
+       import :: c_double
+       real(c_double), intent(out) :: rhow_old(*), rhow_new(*)
+     end subroutine sdm_gpu_get_rhow
+
+     !> End of the step: lateral exchange, precipitation, removal and sort by cell
+     subroutine sdm_gpu_boundary( comm, west, east, south, north, dt, one_pi, rho_water, &
+          sflx_rain ) bind(C, name='sdm_gpu_boundary')
+       import :: c_int, c_double
+       integer(c_int), value       :: comm, west, east, south, north
+       real(c_double), value       :: dt, one_pi, rho_water
+       real(c_double), intent(out) :: sflx_rain(*)
+     end subroutine sdm_gpu_boundary
+
+     !> Write the device SDs back into the CPU block layout (host arrays)
+     subroutine sdm_gpu_store_blocks( nb, nbz, nbx, nby, repack, sst, sen, ksba, isba, jsba, nzb, nxb, nyb, &
+          sdrk, sdri, sdrj, sdn, sdr, sdasl, sen2, sdvnum ) bind(C, name='sdm_gpu_store_blocks')
+       import :: c_int, c_float, c_int64_t
+       integer(c_int),     value         :: nb, nbz, nbx, nby, repack
+       integer(c_int),     intent(inout) :: sst(*), sen(*)
+       integer(c_int),     intent(in)    :: ksba(*), isba(*), jsba(*)
+       integer(c_int),     value         :: nzb, nxb, nyb
+       real(c_float),      intent(inout) :: sdrk(*), sdri(*), sdrj(*), sdr(*), sdasl(*)
+       integer(c_int64_t), intent(inout) :: sdn(*)
+       integer(c_int),     intent(out)   :: sen2(*), sdvnum(*)
+     end subroutine sdm_gpu_store_blocks
+
+     !> SDs of the SD history selected on the device: the live SDs, only the activated ones unless
+     !> all = 1, in the order of the CPU block layout (counts per block) in slots 1:nsel of the CPU
+     !> arrays (cap slots); act (all = 1) the activation flags; with track = 1 the tracking numbers,
+     !> and the prank of every device SD becomes rank. Returns nsel.
+     function sdm_gpu_history_sds( temp, aslion, aslmw, all, nb, nbx, nby, ksba, isba, jsba, nzb, nxb, nyb, &
+          cap, counts, sdrk, sdri, sdrj, sdn, sdr, sdasl, act, id, irank, prank, track, rank ) &
+          result( nsel ) bind(C, name='sdm_gpu_history_sds')
+       import :: c_int, c_int8_t, c_float, c_double, c_int64_t
+       real(c_double),     intent(in)    :: temp(*)
+       real(c_float),      value         :: aslion, aslmw
+       integer(c_int),     value         :: all, nb, nbx, nby
+       integer(c_int),     intent(in)    :: ksba(*), isba(*), jsba(*)
+       integer(c_int),     value         :: nzb, nxb, nyb, cap
+       integer(c_int),     intent(out)   :: counts(*)
+       real(c_float),      intent(inout) :: sdrk(*), sdri(*), sdrj(*), sdr(*), sdasl(*)
+       integer(c_int64_t), intent(inout) :: sdn(*)
+       integer(c_int8_t),  intent(inout) :: act(*)
+       integer(c_int),     intent(inout) :: id(*), irank(*), prank(*)
+       integer(c_int),     value         :: track, rank
+       integer(c_int)                    :: nsel
+     end function sdm_gpu_history_sds
+
+  end interface
+
+end module m_sdm_gpu

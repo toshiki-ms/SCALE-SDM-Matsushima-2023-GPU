@@ -176,6 +176,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -193,6 +194,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mflx,val,flux,GSQRT,num_diff,EPS,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -215,6 +217,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        if( BND_D ) then
@@ -239,6 +242,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxZ_XYZ_ud1
@@ -269,6 +274,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ) async
 
     KKS = KS
     KKE = KE
@@ -282,6 +288,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,mflx,val,flux,GSQRT,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS-1, IIE
     do k = KKS, KKE
@@ -301,6 +308,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxX_XYZ_ud1
@@ -331,6 +340,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ) async
 
     KKS = KS
     KKE = KE
@@ -344,6 +354,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,mflx,val,flux,GSQRT,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS-1, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -363,6 +374,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxY_XYZ_ud1
@@ -398,6 +411,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ, FDZ) async
 
     ! note than z-index is added by -1
 
@@ -410,6 +424,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mom,val,flux,J33G,GSQRT,num_diff,DENS,FDZ,dtrk,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -435,6 +450,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
 #ifdef DEBUG
@@ -458,6 +474,8 @@ contains
     !$omp end do nowait
 
     !$omp end parallel
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxZ_XYW_ud1
@@ -490,6 +508,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J13G, MAPF, CDZ) async
 
     KKS = KS
     if( BND_D ) KKS = KS+2
@@ -500,6 +519,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mom,val,DENS,flux,J13G,MAPF,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -514,6 +534,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
@@ -545,6 +566,8 @@ contains
 
     !$omp end parallel
 
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_FVM_fluxJ13_XYW_ud1
 
@@ -575,6 +598,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J23G, MAPF, CDZ) async
 
     KKS = KS
     if( BND_D ) KKS = KS+2
@@ -585,6 +609,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mom,val,DENS,flux,J23G,MAPF,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -599,6 +624,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
@@ -629,6 +655,8 @@ contains
     !$omp end do nowait
 
     !$omp end parallel
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxJ23_XYW_ud1
@@ -662,6 +690,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
     KKE = KE
     if( BND_U ) KKE = KE-1
@@ -671,6 +700,7 @@ contains
     !$omp shared(CDZ,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS-1, IIE
     do k = KS, KKE
@@ -702,6 +732,7 @@ contains
 
     if( BND_U ) then
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS-1, IIE
        flux(KE,i,j) = 0.0_RP
@@ -714,6 +745,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxX_XYW_ud1
@@ -746,6 +779,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
     KKE = KE
     if( BND_U ) KKE = KE-1
@@ -755,6 +789,7 @@ contains
     !$omp shared(CDZ,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS-1, JJE
     do i = IIS, IIE
     do k = KS, KKE
@@ -786,6 +821,7 @@ contains
 
     if( BND_U ) then
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS-1, JJE
     do i = IIS, IIE
        flux(KE,i,j) = 0.0_RP
@@ -798,6 +834,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxY_XYW_ud1
@@ -831,6 +869,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -845,6 +884,7 @@ contains
     if ( TwoD ) then
 
     !$omp do OMP_SCHEDULE_
+    !$acc parallel loop async collapse(2) default(present) private(i,vel)
     do j = JJS, JJE
     do k = KKS, KKE
        i = IIS
@@ -870,6 +910,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_
+    !$acc parallel loop async collapse(1) default(present) private(i,k,vel)
     do j = JJS, JJE
        i = IIS
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -890,6 +931,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -917,6 +959,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -944,6 +987,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxZ_UYZ_ud1
@@ -975,6 +1020,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J13G, MAPF, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -988,6 +1034,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -1008,6 +1055,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1028,6 +1076,8 @@ contains
 
 
     !$omp end parallel
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_FVM_fluxJ13_UYZ_ud1
 
@@ -1058,6 +1108,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J23G, MAPF, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -1072,6 +1123,7 @@ contains
     if ( TwoD ) then
 
     !$omp do OMP_SCHEDULE_
+    !$acc parallel loop async collapse(2) default(present) private(i,vel)
     do j = JJS, JJE
     do k = KKS, KKE
        i = IIS
@@ -1090,6 +1142,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_
+    !$acc parallel loop async collapse(1) default(present) private(i,k,vel)
     do j = JJS, JJE
        i = IIS
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1107,6 +1160,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -1127,6 +1181,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1149,6 +1204,8 @@ contains
 
 
     !$omp end parallel
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_FVM_fluxJ23_UYZ_ud1
 
@@ -1179,6 +1236,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
     ! note that x-index is added by -1
 
@@ -1187,6 +1245,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE+1
     do k = KS, KE
@@ -1210,6 +1269,8 @@ contains
 #endif
 
 
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxX_UYZ_ud1
@@ -1241,6 +1302,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
 
 
@@ -1249,6 +1311,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff,TwoD)
+    !$acc parallel loop async collapse(2) default(present) private(i,vel)
     do j = JJS-1, JJE
     do k = KS, KE
        i = IIS
@@ -1275,6 +1338,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS-1, JJE
     do i = IIS, IIE
     do k = KS, KE
@@ -1300,6 +1364,8 @@ contains
 
     end if
 
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxY_UYZ_ud1
@@ -1334,6 +1400,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -1346,6 +1413,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -1373,6 +1441,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1398,6 +1467,8 @@ contains
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxZ_XVZ_ud1
@@ -1429,6 +1500,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J13G, MAPF, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -1442,6 +1514,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -1462,6 +1535,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1482,6 +1556,8 @@ contains
 
 
     !$omp end parallel
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_FVM_fluxJ13_XVZ_ud1
 
@@ -1512,6 +1588,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J23G, MAPF, CDZ) async
 
     KKS = KS-1
     if( BND_D ) KKS = KS
@@ -1525,6 +1602,7 @@ contains
 
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
@@ -1545,6 +1623,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k,vel)
     do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
@@ -1565,6 +1644,8 @@ contains
 
 
     !$omp end parallel
+    !$acc end data
+
     return
   end subroutine ATMOS_DYN_FVM_fluxJ23_XVZ_ud1
 
@@ -1595,12 +1676,14 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
 
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE
     do i = IIS-1, IIE
     do k = KS, KE
@@ -1624,6 +1707,8 @@ contains
 #endif
 
 
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxX_XVZ_ud1
@@ -1655,6 +1740,7 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async
 
     ! note that y-index is added by -1
 
@@ -1663,6 +1749,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff)
+    !$acc parallel loop async collapse(3) default(present) private(vel)
     do j = JJS, JJE+1
     do i = IIS, IIE
     do k = KS, KE
@@ -1686,6 +1773,8 @@ contains
 #endif
 
 
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_FVM_fluxY_XVZ_ud1

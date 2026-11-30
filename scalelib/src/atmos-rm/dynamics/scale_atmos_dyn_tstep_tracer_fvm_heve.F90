@@ -118,14 +118,48 @@ contains
 
 
     ! For tracer advection
-    real(RP) :: qflx_lo  (KA,IA,JA,3)  ! rho * vel(x,y,z) * phi,  monotone flux
-    real(RP) :: qflx_anti(KA,IA,JA,3)  ! anti-diffusive flux
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qflx_lo(:,:,:,:)
+#else
+    real(RP) :: qflx_lo(KA,IA,JA,3)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qflx_anti(:,:,:,:)
+#else
+    real(RP) :: qflx_anti(KA,IA,JA,3)
+#endif
 
     integer  :: IIS, IIE
     integer  :: JJS, JJE
     integer  :: IIS0, JJS0
     integer  :: i, j, k
     !---------------------------------------------------------------------------
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(qflx_lo) ) then
+   if ( lbound(qflx_lo,1) /= 1 .or. ubound(qflx_lo,1) /= KA .or. lbound(qflx_lo,2) /= 1 .or. ubound(qflx_lo,2) /= IA .or. lbound(qflx_lo,3) /= 1 .or. ubound(qflx_lo,3) /= JA .or. lbound(qflx_lo,4) /= 1 .or. ubound(qflx_lo,4) /= 3 ) then
+      !$acc exit data delete(qflx_lo)
+      deallocate( qflx_lo )
+   endif
+endif
+if ( .not. allocated(qflx_lo) ) then
+   allocate( qflx_lo(KA,IA,JA,3) )
+   !$acc enter data create(qflx_lo)
+endif
+if ( allocated(qflx_anti) ) then
+   if ( lbound(qflx_anti,1) /= 1 .or. ubound(qflx_anti,1) /= KA .or. lbound(qflx_anti,2) /= 1 .or. ubound(qflx_anti,2) /= IA .or. lbound(qflx_anti,3) /= 1 .or. ubound(qflx_anti,3) /= JA .or. lbound(qflx_anti,4) /= 1 .or. ubound(qflx_anti,4) /= 3 ) then
+      !$acc exit data delete(qflx_anti)
+      deallocate( qflx_anti )
+   endif
+endif
+if ( .not. allocated(qflx_anti) ) then
+   allocate( qflx_anti(KA,IA,JA,3) )
+   !$acc enter data create(qflx_anti)
+endif
+#endif
+!$acc data copy(QTRCo, qflx_hi) copyin(QTRC, QTRC0, RHOQ_t, DENS0, DENS, mflx_hi, num_diff, GSQRT, MAPF, &
+    !$acc     CDZ, RCDZ, RCDX, RCDY) &
+    !$acc     create(qflx_lo, qflx_anti) async
 
 #ifdef DEBUG
     qflx_hi(:,:,:,:) = UNDEF
@@ -212,6 +246,7 @@ contains
        IIE = IIS+IBLOCK-1
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS-1, KE
@@ -227,6 +262,7 @@ contains
                 IIS0 = IIS
              end if
              !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(3) default(present)
              do j = JJS, JJE
              do i = IIS0, IIE
              do k = KS, KE
@@ -242,6 +278,7 @@ contains
              JJS0 = JJS
           end if
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JJS0, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -253,6 +290,7 @@ contains
 
           if ( TwoD ) then
              !$omp parallel do private(i,j,k) OMP_SCHEDULE_
+             !$acc parallel loop async collapse(2) default(present) private(i)
              do j = JJS, JJE
              do k = KS, KE
                 QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * DENS0(k,IS,j) &
@@ -264,6 +302,7 @@ contains
              enddo
           else
              !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+             !$acc parallel loop async collapse(3) default(present)
              do j = JJS, JJE
              do i = IIS, IIE
              do k = KS, KE
@@ -292,6 +331,7 @@ contains
              !$omp parallel do default(none) private(j,k) OMP_SCHEDULE_ &
              !$omp shared(JJS,JJE,IS,KS,KE,QTRCo,QTRC0,DENS0,dtl,qflx_hi,RCDZ,RCDY,MAPF) &
              !$omp shared(GSQRT,RHOQ_t,DENS,I_XYZ)
+             !$acc parallel loop async collapse(2) default(present)
              do j = JJS, JJE
              do k = KS, KE
                 QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * DENS0(k,IS,j) &
@@ -305,6 +345,7 @@ contains
              !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
              !$omp shared(JJS,JJE,IIS,IIE,KS,KE,QTRCo,QTRC0,DENS0,dtl,qflx_hi,RCDZ,RCDX,RCDY,MAPF) &
              !$omp shared(GSQRT,RHOQ_t,DENS,I_XYZ)
+             !$acc parallel loop async collapse(3) default(present)
              do j = JJS, JJE
              do i = IIS, IIE
              do k = KS, KE
@@ -323,6 +364,8 @@ contains
        enddo
 
     end if
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Tstep_tracer_fvm_heve

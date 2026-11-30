@@ -83,6 +83,7 @@ contains
 
     allocate( QTRC_RK1(KA,IA,JA) )
     allocate( QTRC_RK2(KA,IA,JA) )
+    !$acc enter data create(QTRC_RK1, QTRC_RK2)
     QTRC_RK1(:,:,:) = UNDEF
     QTRC_RK2(:,:,:) = UNDEF
 
@@ -99,6 +100,7 @@ contains
   !> finalize
   subroutine ATMOS_DYN_Tinteg_tracer_rk3_finalize
 
+    !$acc exit data delete(QTRC_RK1, QTRC_RK2)
     deallocate( QTRC_RK1 )
     deallocate( QTRC_RK2 )
 
@@ -157,12 +159,32 @@ contains
     logical,  intent(in)    :: FLAG_FCT_ONLY_LOWER
     integer,  intent(in)    :: I_COMM_QTRC
 
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DENS_RK(:,:,:)
+#else
     real(RP) :: DENS_RK(KA,IA,JA)
+#endif
     real(RP) :: dtrk
     integer :: KKS, KKE
     integer :: k, i, j
 
     !------------------------------------------------------------------------
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(DENS_RK) ) then
+   if ( lbound(DENS_RK,1) /= 1 .or. ubound(DENS_RK,1) /= KA .or. lbound(DENS_RK,2) /= 1 .or. ubound(DENS_RK,2) /= IA .or. lbound(DENS_RK,3) /= 1 .or. ubound(DENS_RK,3) /= JA ) then
+      !$acc exit data delete(DENS_RK)
+      deallocate( DENS_RK )
+   endif
+endif
+if ( .not. allocated(DENS_RK) ) then
+   allocate( DENS_RK(KA,IA,JA) )
+   !$acc enter data create(DENS_RK)
+endif
+#endif
+!$acc data copy(QTRC, qflx) copyin(QTRC0, RHOQ_t, DENS0, DENS, mflx_hi, num_diff, GSQRT, MAPF, CDZ, RCDZ, &
+    !$acc     RCDX, RCDY) &
+    !$acc     create(DENS_RK) async
     ! Start RK
     !------------------------------------------------------------------------
 
@@ -172,6 +194,7 @@ contains
     if( BND_U ) KKE = KE
 
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-1, JE+1
     do i = max(IS-1,1), min(IE+1,IA)
     do k = KKS, KKE
@@ -206,6 +229,7 @@ contains
 
 
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-1, JE+1
     do i = max(IS-1,1), min(IE+1,IA)
     do k = KKS, KKE
@@ -254,6 +278,8 @@ contains
          FLAG_FCT_TRACER, & ! (in)
          FLAG_FCT_ALONG_STREAM, & ! (in)
          FLAG_FCT_ONLY_LOWER ) ! (in)
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_tinteg_tracer_rk3

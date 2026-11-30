@@ -21,6 +21,9 @@ module scale_atmos_dyn_tstep_short_fvm_heve
   use scale_index
   use scale_tracer
   use scale_prc
+#ifdef SCALE_CUDA
+  use iso_c_binding, only: c_intptr_t
+#endif
 #if defined DEBUG || defined QUICKDEBUG
   use scale_debug, only: &
      CHECK
@@ -64,6 +67,46 @@ module scale_atmos_dyn_tstep_short_fvm_heve
   logical :: dir_momx(26)
   logical :: dir_momy(26)
   logical :: dir_rhot(26)
+
+  ! one stage of ATMOS_DYN_Tstep_short_fvm_heve_comp_comm in CUDA C (scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu)
+#ifdef SCALE_CUDA
+  logical :: USE_CUDA   = .true.  !< use the CUDA version (UD5, walls at the bottom and the top, not TwoD)
+#else
+  logical :: USE_CUDA   = .false.
+#endif
+  logical :: CHECK_CUDA = .false. !< compute every stage with both versions and log the differences
+  logical :: OVERLAP_CUDA = .true. !< with other processes: compute the strips the halo exchange sends first, start
+                                   !< the exchange, then compute the inside while it runs
+  logical :: cuda_ready = .false.
+  logical :: cuda_split = .false.  !< OVERLAP_CUDA in use (some neighbour is another process)
+  integer :: cuda_ncheck = 0
+#ifdef SCALE_CUDA
+  integer(c_intptr_t) :: cuda_stream  !< the OpenACC queue (see COMM_setup)
+  real(RP), allocatable :: chk_DENS(:,:,:), chk_MOMZ(:,:,:), chk_MOMX(:,:,:), chk_MOMY(:,:,:)
+  real(RP), allocatable :: chk_RHOT(:,:,:), chk_tflx(:,:,:,:)
+
+  interface
+     subroutine atmos_dyn_heve_stage_cuda( &
+          KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH, dtrk, J33G, GRAV, stream, part, &
+          DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx,                    &
+          DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT,      &
+          DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef,     &
+          CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot ) bind(C)
+       use iso_c_binding, only: c_int, c_double, c_intptr_t
+       integer(c_int),      value :: KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH
+       real(c_double),      value :: dtrk, J33G, GRAV
+       integer(c_intptr_t), value :: stream
+       integer(c_int),      value :: part
+       real(c_double)             :: DENS_RK(*), MOMZ_RK(*), MOMX_RK(*), MOMY_RK(*), RHOT_RK(*), tflx(*)
+       real(c_double), intent(in) :: DENS0(*), MOMZ0(*), MOMX0(*), MOMY0(*), RHOT0(*)
+       real(c_double), intent(in) :: DENS(*), MOMZ(*), MOMX(*), MOMY(*), RHOT(*)
+       real(c_double), intent(in) :: DENS_t(*), MOMZ_t(*), MOMX_t(*), MOMY_t(*), RHOT_t(*)
+       real(c_double), intent(in) :: DPRES0(*), RT2P(*), wdamp_coef(*)
+       real(c_double), intent(in) :: CDZ(*), RCDZ(*), RCDX(*), RCDY(*), RFDZ(*), RFDX(*), RFDY(*)
+       real(c_double), intent(in) :: REF_dens(*), REF_rhot(*)
+     end subroutine atmos_dyn_heve_stage_cuda
+  end interface
+#endif
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -168,8 +211,197 @@ contains
   !-----------------------------------------------------------------------------
   !> Setup
   subroutine ATMOS_DYN_Tstep_short_fvm_heve_setup
+    implicit none
+
+    namelist / ATMOS_DYN_TSTEP_SHORT_FVM_HEVE / &
+       USE_CUDA,   &
+       CHECK_CUDA, &
+       OVERLAP_CUDA
+
+    integer :: ierr
+    !---------------------------------------------------------------------------
+
+    !--- read namelist
+    rewind(IO_FID_CONF)
+    read(IO_FID_CONF,nml=ATMOS_DYN_TSTEP_SHORT_FVM_HEVE,iostat=ierr)
+    if( ierr < 0 ) then !--- missing
+       LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'Not found namelist. Default used.'
+    elseif( ierr > 0 ) then !--- fatal error
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'Not appropriate names in namelist ATMOS_DYN_TSTEP_SHORT_FVM_HEVE. Check!'
+       call PRC_abort
+    endif
+    LOG_NML(ATMOS_DYN_TSTEP_SHORT_FVM_HEVE)
+
+#ifndef SCALE_CUDA
+    if ( USE_CUDA .or. CHECK_CUDA ) then
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'USE_CUDA and CHECK_CUDA need the CUDA build (SCALE_ENABLE_CUDA=T)'
+       call PRC_abort
+    endif
+#endif
+
     return
   end subroutine ATMOS_DYN_Tstep_short_fvm_heve_setup
+
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> Checks of the configuration on the first call of the CUDA version
+  subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_init( BND_D, BND_U, TwoD )
+    use openacc, only: &
+       acc_get_cuda_stream, &
+       acc_async_noval
+    use scale_prc_cartesC, only: &
+       PRC_NUM_X, &
+       PRC_NUM_Y
+    use scale_atmos_dyn_fvm_flux, only: &
+       ATMOS_DYN_FVM_fluxZ_XYW
+    use scale_atmos_dyn_fvm_flux_ud5, only: &
+       ATMOS_DYN_FVM_fluxZ_XYW_ud5
+    implicit none
+    logical, intent(in) :: BND_D, BND_U, TwoD
+    !---------------------------------------------------------------------------
+
+    if ( .not. associated( ATMOS_DYN_FVM_fluxZ_XYW, ATMOS_DYN_FVM_fluxZ_XYW_ud5 ) ) then
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs ATMOS_DYN_FVM_FLUX_TYPE = "UD5"; ', &
+                                                                'set USE_CUDA = .false. in ATMOS_DYN_TSTEP_SHORT_FVM_HEVE'
+       call PRC_abort
+    endif
+    if ( .not. ( BND_D .and. BND_U ) .or. TwoD ) then
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs walls at the bottom and the top ', &
+                                                                'and no TwoD; set USE_CUDA = .false. in ATMOS_DYN_TSTEP_SHORT_FVM_HEVE'
+       call PRC_abort
+    endif
+    if ( RP /= 8 ) then
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs double precision'
+       call PRC_abort
+    endif
+    cuda_stream = acc_get_cuda_stream( acc_async_noval )
+    cuda_split = OVERLAP_CUDA .and. ( PRC_NUM_X > 1 .or. PRC_NUM_Y > 1 ) &
+                 .and. IE - IS + 1 > 2 * ( IS - 1 ) .and. JE - JS + 1 > 2 * ( JS - 1 )
+
+    if ( CHECK_CUDA ) then
+       allocate( chk_DENS(KA,IA,JA), chk_MOMZ(KA,IA,JA), chk_MOMX(KA,IA,JA), chk_MOMY(KA,IA,JA) )
+       allocate( chk_RHOT(KA,IA,JA), chk_tflx(KA,IA,JA,3) )
+       !$acc enter data create(chk_DENS, chk_MOMZ, chk_MOMX, chk_MOMY, chk_RHOT, chk_tflx)
+    endif
+
+    LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'CUDA version of the HEVE short step: USE_CUDA, CHECK_CUDA = ', &
+                                                           USE_CUDA, CHECK_CUDA, ', strips first (overlap) = ', cuda_split
+    cuda_ready = .true.
+
+    return
+  end subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_init
+
+  !-----------------------------------------------------------------------------
+  !> One stage in CUDA C (launched on the OpenACC queue, no wait)
+  subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda( &
+       DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+       DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,            &
+       DENS,    MOMZ,    MOMX,    MOMY,    RHOT,             &
+       DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,           &
+       DPRES0, RT2P, wdamp_coef,                             &
+       CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,              &
+       J33G, REF_dens, REF_rhot, dtrk, part                  )
+    use scale_const, only: &
+       GRAV => CONST_GRAV
+    implicit none
+    real(RP), intent(out) :: DENS_RK(KA,IA,JA), MOMZ_RK(KA,IA,JA), MOMX_RK(KA,IA,JA), MOMY_RK(KA,IA,JA)
+    real(RP), intent(out) :: RHOT_RK(KA,IA,JA), tflx_hi(KA,IA,JA,3)
+    real(RP), intent(in)  :: DENS0(KA,IA,JA), MOMZ0(KA,IA,JA), MOMX0(KA,IA,JA), MOMY0(KA,IA,JA), RHOT0(KA,IA,JA)
+    real(RP), intent(in)  :: DENS (KA,IA,JA), MOMZ (KA,IA,JA), MOMX (KA,IA,JA), MOMY (KA,IA,JA), RHOT (KA,IA,JA)
+    real(RP), intent(in)  :: DENS_t(KA,IA,JA), MOMZ_t(KA,IA,JA), MOMX_t(KA,IA,JA), MOMY_t(KA,IA,JA), RHOT_t(KA,IA,JA)
+    real(RP), intent(in)  :: DPRES0(KA,IA,JA), RT2P(KA,IA,JA), wdamp_coef(KA)
+    real(RP), intent(in)  :: CDZ(KA), RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
+    real(RP), intent(in)  :: J33G
+    real(RP), intent(in)  :: REF_dens(KA,IA,JA), REF_rhot(KA,IA,JA)
+    real(RP), intent(in)  :: dtrk
+    integer,  intent(in)  :: part     !< 0: all points, 1: the strips along the lateral faces, 2: the inside
+    !---------------------------------------------------------------------------
+
+    !$acc host_data use_device(DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+    !$acc     DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT, &
+    !$acc     DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef, &
+    !$acc     CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot)
+    call atmos_dyn_heve_stage_cuda( KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH, dtrk, J33G, GRAV, cuda_stream, &
+                                    part,                                                                      &
+                                    DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi,                      &
+                                    DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT,           &
+                                    DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef,          &
+                                    CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot                )
+    !$acc end host_data
+
+    return
+  end subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda
+
+  !-----------------------------------------------------------------------------
+  !> CHECK_CUDA: compute the stage again with the CUDA version and log the largest differences
+  !> to the OpenACC version (relative to the largest value of each field over the inner domain)
+  subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare( &
+       DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+       DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,            &
+       DENS,    MOMZ,    MOMX,    MOMY,    RHOT,             &
+       DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,           &
+       DPRES0, RT2P, wdamp_coef,                             &
+       CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,              &
+       J33G, REF_dens, REF_rhot, dtrk                        )
+    implicit none
+    real(RP), intent(in) :: DENS_RK(KA,IA,JA), MOMZ_RK(KA,IA,JA), MOMX_RK(KA,IA,JA), MOMY_RK(KA,IA,JA)
+    real(RP), intent(in) :: RHOT_RK(KA,IA,JA), tflx_hi(KA,IA,JA,3)
+    real(RP), intent(in) :: DENS0(KA,IA,JA), MOMZ0(KA,IA,JA), MOMX0(KA,IA,JA), MOMY0(KA,IA,JA), RHOT0(KA,IA,JA)
+    real(RP), intent(in) :: DENS (KA,IA,JA), MOMZ (KA,IA,JA), MOMX (KA,IA,JA), MOMY (KA,IA,JA), RHOT (KA,IA,JA)
+    real(RP), intent(in) :: DENS_t(KA,IA,JA), MOMZ_t(KA,IA,JA), MOMX_t(KA,IA,JA), MOMY_t(KA,IA,JA), RHOT_t(KA,IA,JA)
+    real(RP), intent(in) :: DPRES0(KA,IA,JA), RT2P(KA,IA,JA), wdamp_coef(KA)
+    real(RP), intent(in) :: CDZ(KA), RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
+    real(RP), intent(in) :: J33G
+    real(RP), intent(in) :: REF_dens(KA,IA,JA), REF_rhot(KA,IA,JA)
+    real(RP), intent(in) :: dtrk
+
+    real(RP) :: d1, d2, d3, d4, d5, d6, d7, d8
+    real(RP) :: a1, a2, a3, a4, a5, a6, a7, a8
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    call ATMOS_DYN_Tstep_short_fvm_heve_cuda( chk_DENS, chk_MOMZ, chk_MOMX, chk_MOMY, chk_RHOT, chk_tflx, &
+                                              DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                        &
+                                              DENS, MOMZ, MOMX, MOMY, RHOT,                             &
+                                              DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,                   &
+                                              DPRES0, RT2P, wdamp_coef,                                 &
+                                              CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,                  &
+                                              J33G, REF_dens, REF_rhot, dtrk, 0                         )
+
+    d1 = 0.0_RP; d2 = 0.0_RP; d3 = 0.0_RP; d4 = 0.0_RP; d5 = 0.0_RP; d6 = 0.0_RP; d7 = 0.0_RP; d8 = 0.0_RP
+    a1 = 0.0_RP; a2 = 0.0_RP; a3 = 0.0_RP; a4 = 0.0_RP; a5 = 0.0_RP; a6 = 0.0_RP; a7 = 0.0_RP; a8 = 0.0_RP
+    !$acc parallel loop collapse(3) default(present) &
+    !$acc reduction(max:d1,d2,d3,d4,d5,d6,d7,d8,a1,a2,a3,a4,a5,a6,a7,a8)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       d1 = max( d1, abs( chk_DENS(k,i,j) - DENS_RK(k,i,j) ) ); a1 = max( a1, abs( DENS_RK(k,i,j) ) )
+       d2 = max( d2, abs( chk_MOMZ(k,i,j) - MOMZ_RK(k,i,j) ) ); a2 = max( a2, abs( MOMZ_RK(k,i,j) ) )
+       if ( i <= IEH ) then
+          d3 = max( d3, abs( chk_MOMX(k,i,j) - MOMX_RK(k,i,j) ) ); a3 = max( a3, abs( MOMX_RK(k,i,j) ) )
+       endif
+       if ( j <= JEH ) then
+          d4 = max( d4, abs( chk_MOMY(k,i,j) - MOMY_RK(k,i,j) ) ); a4 = max( a4, abs( MOMY_RK(k,i,j) ) )
+       endif
+       d5 = max( d5, abs( chk_RHOT(k,i,j) - RHOT_RK(k,i,j) ) ); a5 = max( a5, abs( RHOT_RK(k,i,j) ) )
+       d6 = max( d6, abs( chk_tflx(k,i,j,1) - tflx_hi(k,i,j,1) ) ); a6 = max( a6, abs( tflx_hi(k,i,j,1) ) )
+       d7 = max( d7, abs( chk_tflx(k,i,j,2) - tflx_hi(k,i,j,2) ) ); a7 = max( a7, abs( tflx_hi(k,i,j,2) ) )
+       d8 = max( d8, abs( chk_tflx(k,i,j,3) - tflx_hi(k,i,j,3) ) ); a8 = max( a8, abs( tflx_hi(k,i,j,3) ) )
+    enddo
+    enddo
+    enddo
+
+    cuda_ncheck = cuda_ncheck + 1
+    if ( cuda_ncheck <= 12 .or. mod(cuda_ncheck, 400) == 0 ) then
+       LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare",'(a,i8,a,8es10.2)') 'call', cuda_ncheck, &
+          ' max|CUDA-OpenACC|/max|OpenACC| DENS MOMZ MOMX MOMY RHOT tflx(z,x,y):', &
+          d1 / max(a1, tiny(a1)), d2 / max(a2, tiny(a2)), d3 / max(a3, tiny(a3)), d4 / max(a4, tiny(a4)), &
+          d5 / max(a5, tiny(a5)), d6 / max(a6, tiny(a6)), d7 / max(a7, tiny(a7)), d8 / max(a8, tiny(a8))
+    endif
+
+    return
+  end subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare
+#endif
 
   !-----------------------------------------------------------------------------
   subroutine ATMOS_DYN_Tstep_short_fvm_heve( &
@@ -1414,14 +1646,26 @@ contains
     real(RP), intent(in)         :: dtrk
 
     ! diagnostic variables
-    real(RP) :: POTT (KA,IA,JA) ! potential temperature [K]
-    real(RP) :: DPRES(KA,IA,JA) ! pressure - reference pressure
+#ifdef _OPENACC
+    real(RP), allocatable, save :: POTT(:,:,:)
+#else
+    real(RP) :: POTT(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DPRES(:,:,:)
+#else
+    real(RP) :: DPRES(KA,IA,JA)
+#endif
 
     real(RP) :: pgft  ! pressure gradient force
     real(RP) :: buoyt ! buoyancy force
 
     ! flux
-    real(RP) :: qflx_hi  (KA,IA,JA,3)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qflx_hi(:,:,:,:)
+#else
+    real(RP) :: qflx_hi(KA,IA,JA,3)
+#endif
     real(RP) :: advch ! horizontal advection
     real(RP) :: advcv ! vertical advection
     real(RP) :: wdamp ! rayleight damping for W
@@ -1433,6 +1677,41 @@ contains
     integer  :: KKS, KKE
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(POTT) ) then
+       if ( lbound(POTT,1) /= 1 .or. ubound(POTT,1) /= KA .or. lbound(POTT,2) /= 1 .or. ubound(POTT,2) /= IA .or. lbound(POTT,3) /= 1 .or. ubound(POTT,3) /= JA ) then
+          !$acc exit data delete(POTT)
+          deallocate( POTT )
+       endif
+    endif
+    if ( .not. allocated(POTT) ) then
+       allocate( POTT(KA,IA,JA) )
+       !$acc enter data create(POTT)
+    endif
+    if ( allocated(DPRES) ) then
+       if ( lbound(DPRES,1) /= 1 .or. ubound(DPRES,1) /= KA .or. lbound(DPRES,2) /= 1 .or. ubound(DPRES,2) /= IA .or. lbound(DPRES,3) /= 1 .or. ubound(DPRES,3) /= JA ) then
+          !$acc exit data delete(DPRES)
+          deallocate( DPRES )
+       endif
+    endif
+    if ( .not. allocated(DPRES) ) then
+       allocate( DPRES(KA,IA,JA) )
+       !$acc enter data create(DPRES)
+    endif
+    if ( allocated(qflx_hi) ) then
+       if ( lbound(qflx_hi,1) /= 1 .or. ubound(qflx_hi,1) /= KA .or. lbound(qflx_hi,2) /= 1 .or. ubound(qflx_hi,2) /= IA .or. lbound(qflx_hi,3) /= 1 .or. ubound(qflx_hi,3) /= JA .or. lbound(qflx_hi,4) /= 1 .or. ubound(qflx_hi,4) /= 3 ) then
+          !$acc exit data delete(qflx_hi)
+          deallocate( qflx_hi )
+       endif
+    endif
+    if ( .not. allocated(qflx_hi) ) then
+       allocate( qflx_hi(KA,IA,JA,3) )
+       !$acc enter data create(qflx_hi)
+    endif
+#endif
+    !$acc data create(POTT, DPRES, qflx_hi)
 
     IFS_OFF = 1
     JFS_OFF = 1
@@ -1461,6 +1740,7 @@ contains
     !-----< update density >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -1526,6 +1806,7 @@ contains
     if( BND_U ) KKE = KE
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,wdamp,div,pgft,buoyt)
     do j = JJS-1, JJE+1
        do i = max(IIS-1,1), min(IIE+1,IA)
           do k = KKS, KKE
@@ -1538,6 +1819,7 @@ contains
     !-----< update momentum (z) -----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,wdamp,div,pgft,buoyt)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -1567,6 +1849,7 @@ contains
 
     if( BND_D .or. BND_U ) then
        !$omp do OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k,advcv,advch,wdamp,div,pgft,buoyt)
        do j = JJS, JJE
           do i = IIS, IIE
              if( BND_D ) then
@@ -1628,6 +1911,7 @@ contains
     !-----< update momentum (x) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div)
     do j = JJS, JJE
        do i = IIS, min(IIE, IEH)
           !OCL NORECURRENCE
@@ -1696,6 +1980,7 @@ contains
     !-----< update momentum (y) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
     do j = JJS, min(JJE, JEH)
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -1734,6 +2019,7 @@ contains
     if( BND_U ) KKE = KE
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS-JHALO, JJE+JHALO
        do i = IIS-IHALO, IIE+IHALO
           do k = KKS, KKE
@@ -1775,6 +2061,7 @@ contains
     !$omp parallel private(i,j,k,advcv,advch)
 
     !$omp do collapse(2) OMP_SCHEDULE_
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -1795,6 +2082,8 @@ contains
     !$omp end parallel
 
     !call COMM_vars( RHOT_RK(:,:,:), I_COMM_RHOT_RK, recv_dir = dir_rhot, pack=.false. )
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Tstep_short_fvm_heve_comp
@@ -1825,7 +2114,9 @@ contains
        COMM_pack, &
        COMM_vars, &
        COMM_vars8, &
-       COMM_wait
+       COMM_wait, &
+       COMM_vars_multi, &
+       COMM_post_multi
     use scale_atmos_dyn_fvm_fct, only: &
        ATMOS_DYN_FVM_fct
     use scale_atmos_dyn_fvm_flux_ud1, only: &
@@ -1935,14 +2226,26 @@ contains
     integer,  intent(in)         :: I_COMM_RHOT_RK
 
     ! diagnostic variables
-    real(RP) :: POTT (KA,IA,JA) ! potential temperature [K]
-    real(RP) :: DPRES(KA,IA,JA) ! pressure - reference pressure
+#ifdef _OPENACC
+    real(RP), allocatable, save :: POTT(:,:,:)
+#else
+    real(RP) :: POTT(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DPRES(:,:,:)
+#else
+    real(RP) :: DPRES(KA,IA,JA)
+#endif
 
     real(RP) :: pgft  ! pressure gradient force
     real(RP) :: buoyt ! buoyancy force
 
     ! flux
-    real(RP) :: qflx_hi  (KA,IA,JA,3)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qflx_hi(:,:,:,:)
+#else
+    real(RP) :: qflx_hi(KA,IA,JA,3)
+#endif
     real(RP) :: advch ! horizontal advection
     real(RP) :: advcv ! vertical advection
     real(RP) :: wdamp ! rayleight damping for W
@@ -1954,6 +2257,71 @@ contains
     integer  :: KKS, KKE
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+
+#ifdef SCALE_CUDA
+    if ( ( USE_CUDA .or. CHECK_CUDA ) .and. .not. cuda_ready ) &
+       call ATMOS_DYN_Tstep_short_fvm_heve_cuda_init( BND_D, BND_U, TwoD )
+    if ( USE_CUDA .and. .not. CHECK_CUDA ) then
+       ! with other processes, the strips the exchange sends first; the inside after the exchange started
+       call ATMOS_DYN_Tstep_short_fvm_heve_cuda( DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+                                                 DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
+                                                 DENS, MOMZ, MOMX, MOMY, RHOT,                       &
+                                                 DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
+                                                 DPRES0, RT2P, wdamp_coef,                           &
+                                                 CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                 J33G, REF_dens, REF_rhot, dtrk, merge( 1, 0, cuda_split ) )
+       ! split: pack the strips, queue the inside, then start the exchange (it waits for the pack only)
+       call COMM_vars_multi( (/ I_COMM_DENS_RK, I_COMM_MOMZ_RK, I_COMM_MOMX_RK, I_COMM_MOMY_RK, I_COMM_RHOT_RK /), &
+                             reshape( (/ dir_dens, dir_momz, dir_momx, dir_momy, dir_rhot /), (/ 26, 5 /) ),    &
+                             DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, post = .not. cuda_split               )
+       if ( cuda_split ) then
+          call ATMOS_DYN_Tstep_short_fvm_heve_cuda( DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+                                                    DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
+                                                    DENS, MOMZ, MOMX, MOMY, RHOT,                       &
+                                                    DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
+                                                    DPRES0, RT2P, wdamp_coef,                           &
+                                                    CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                    J33G, REF_dens, REF_rhot, dtrk, 2                   )
+          call COMM_post_multi( (/ I_COMM_DENS_RK, I_COMM_MOMZ_RK, I_COMM_MOMX_RK, I_COMM_MOMY_RK, I_COMM_RHOT_RK /) )
+       endif
+       return
+    endif
+#endif
+
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(POTT) ) then
+       if ( lbound(POTT,1) /= 1 .or. ubound(POTT,1) /= KA .or. lbound(POTT,2) /= 1 .or. ubound(POTT,2) /= IA .or. lbound(POTT,3) /= 1 .or. ubound(POTT,3) /= JA ) then
+          !$acc exit data delete(POTT)
+          deallocate( POTT )
+       endif
+    endif
+    if ( .not. allocated(POTT) ) then
+       allocate( POTT(KA,IA,JA) )
+       !$acc enter data create(POTT)
+    endif
+    if ( allocated(DPRES) ) then
+       if ( lbound(DPRES,1) /= 1 .or. ubound(DPRES,1) /= KA .or. lbound(DPRES,2) /= 1 .or. ubound(DPRES,2) /= IA .or. lbound(DPRES,3) /= 1 .or. ubound(DPRES,3) /= JA ) then
+          !$acc exit data delete(DPRES)
+          deallocate( DPRES )
+       endif
+    endif
+    if ( .not. allocated(DPRES) ) then
+       allocate( DPRES(KA,IA,JA) )
+       !$acc enter data create(DPRES)
+    endif
+    if ( allocated(qflx_hi) ) then
+       if ( lbound(qflx_hi,1) /= 1 .or. ubound(qflx_hi,1) /= KA .or. lbound(qflx_hi,2) /= 1 .or. ubound(qflx_hi,2) /= IA .or. lbound(qflx_hi,3) /= 1 .or. ubound(qflx_hi,3) /= JA .or. lbound(qflx_hi,4) /= 1 .or. ubound(qflx_hi,4) /= 3 ) then
+          !$acc exit data delete(qflx_hi)
+          deallocate( qflx_hi )
+       endif
+    endif
+    if ( .not. allocated(qflx_hi) ) then
+       allocate( qflx_hi(KA,IA,JA,3) )
+       !$acc enter data create(qflx_hi)
+    endif
+#endif
+    !$acc data create(POTT, DPRES, qflx_hi)
 
     IFS_OFF = 1
     JFS_OFF = 1
@@ -1982,6 +2350,7 @@ contains
     !-----< update density >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -2047,6 +2416,7 @@ contains
     if( BND_U ) KKE = KE
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,wdamp,div,pgft,buoyt)
     do j = JJS-1, JJE+1
        do i = max(IIS-1,1), min(IIE+1,IA)
           do k = KKS, KKE
@@ -2059,6 +2429,7 @@ contains
     !-----< update momentum (z) -----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,wdamp,div,pgft,buoyt)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -2088,6 +2459,7 @@ contains
 
     if( BND_D .or. BND_U ) then
        !$omp do OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k,advcv,advch,wdamp,div,pgft,buoyt)
        do j = JJS, JJE
           do i = IIS, IIE
              if( BND_D ) then
@@ -2149,6 +2521,7 @@ contains
     !-----< update momentum (x) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
     do j = JJS, JJE
        do i = IIS, min(IIE, IEH)
           !OCL NORECURRENCE
@@ -2217,6 +2590,7 @@ contains
     !-----< update momentum (y) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
     do j = JJS, min(JJE, JEH)
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -2255,6 +2629,7 @@ contains
     if( BND_U ) KKE = KE
 
     !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS-JHALO, JJE+JHALO
        do i = IIS-IHALO, IIE+IHALO
           do k = KKS, KKE
@@ -2296,6 +2671,7 @@ contains
     !$omp parallel private(i,j,k,advcv,advch)
 
     !$omp do collapse(2) OMP_SCHEDULE_
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch)
     do j = JJS, JJE
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -2316,6 +2692,19 @@ contains
     !$omp end parallel
 
     call COMM_vars( RHOT_RK(:,:,:), I_COMM_RHOT_RK, recv_dir = dir_rhot, pack=.false. )
+
+#ifdef SCALE_CUDA
+    if ( CHECK_CUDA ) &
+       call ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare( DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
+                                                         DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
+                                                         DENS, MOMZ, MOMX, MOMY, RHOT,                       &
+                                                         DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
+                                                         DPRES0, RT2P, wdamp_coef,                           &
+                                                         CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                         J33G, REF_dens, REF_rhot, dtrk                      )
+#endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Tstep_short_fvm_heve_comp_comm

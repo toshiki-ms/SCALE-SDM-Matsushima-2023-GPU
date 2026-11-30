@@ -116,13 +116,15 @@ contains
 
   !-----------------------------------------------------------------------------
   !> Calculate tendency
+  !! Surface fluxes of the SCMS case added to the physics tendencies. The horizontal shape of the
+  !! fluxes (del) and the vertical distribution (DZ) depend only on the grid and are computed once.
+  !! All arrays are on the device in the GPU (OpenACC) build: one kernel per call on the default queue.
   subroutine USER_calc_tendency
+    use scale_prc, only: &
+       PRC_abort
     use scale_prc_cartesC, only: &
        PRC_HAS_D, &
-       PRC_LOCAL_COMM_Z, &
        PRC_NUM_Z
-    use scale_comm_cartesC, only: &
-       COMM_datatype
     use scale_atmos_hydrometeor, only: &
        I_QV
     use scale_atmos_grid_cartesC, only: &
@@ -130,97 +132,85 @@ contains
        FZ   => ATMOS_GRID_CARTESC_FZ,   &
        CX   => ATMOS_GRID_CARTESC_CX,   &
        CY   => ATMOS_GRID_CARTESC_CY
-    use scale_file_history, only: &
-       FILE_HISTORY_in
     use mod_admin_time, only: &
        do_phy_sf => TIME_DOATMOS_PHY_SF
     use mod_atmos_vars, only: &
        DENS => DENS_av,    &
-       !MOMZ => MOMZ_av,    &
        MOMX => MOMX_av,    &
        MOMY => MOMY_av,    &
        RHOT => RHOT_av,    &
-       QTRC => QTRC_av,    &
-       QV,      &
        DENS_tp, &
-       !MOMZ_tp, &
        MOMX_tp, &
        MOMY_tp, &
        RHOT_tp, &
        RHOQ_tp
     use scale_time, only: &
-       NOWSEC => TIME_NOWSEC, &
-       DTSEC  => TIME_DTSEC
+       NOWSEC => TIME_NOWSEC
     implicit none
+
+    real(RP), allocatable, save :: DEL(:,:) ! horizontal shape of the localized flux
+    real(RP), allocatable, save :: DZ(:)    ! vertical distribution of the flux [1/m]
 
     real(RP) :: time
     real(RP) :: sigma2
     real(RP) :: Uabs, Cm
-    real(RP) :: rad2,del
+    real(RP) :: rad2
+    real(RP) :: SFLX_VELX, SFLX_VELY, SFLX_POTT, SFLX_QV
+    logical  :: localized
 
-    real(RP) :: SFLX_VELX(IA,JA)
-    real(RP) :: SFLX_VELY(IA,JA)
-    real(RP) :: SFLX_POTT(IA,JA)
-    real(RP) :: SFLX_QV  (IA,JA)
-    real(RP) :: DZ(KA)
-
-    logical :: BND_D
-    integer :: k, i, j, n
-    integer :: ierr
+    integer :: k, i, j
     !---------------------------------------------------------------------------
 
     if( USER_do ) then
        LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Surface flux'
 
-       BND_D = .NOT. PRC_HAS_D
+       if ( PRC_HAS_D .or. PRC_NUM_Z > 1 ) then
+          LOG_ERROR("USER_calc_tendency",*) 'vertical decomposition is not supported'
+          call PRC_abort
+       endif
+
+       if ( .not. allocated(DEL) ) then
+          sigma2 = sigma**2
+          allocate( DEL(IA,JA), DZ(KA) )
+          DEL(:,:) = 0.0_RP
+          DZ(:) = 0.0_RP
+          do j = JS, JE
+             do i = IS, IE
+                rad2 = (CX(i)-FLUX_CX)**2+(CY(j)-FLUX_CY)**2
+                DEL(i,j) = exp(-rad2/sigma2)
+             enddo
+          enddo
+          do k=KS,KE
+             DZ(k)= ( exp(-FZ(k-1)/H_dis) - exp(-FZ(k)/H_dis) ) * RCDZ(k)
+          enddo
+          !$acc enter data copyin(DEL, DZ)
+       endif
 
        if ( do_phy_sf ) then
 
           time = NOWSEC
-          sigma2 = sigma**2
+          localized = time > FORCING_SWITCH
 
-          do k=KS,KE
-             DZ(k)= ( exp(-FZ(k-1)/H_dis) - exp(-FZ(k)/H_dis) ) * RCDZ(k)
-          enddo
-
-          if(time.gt. FORCING_SWITCH) then
-
-             do j = JS, JE
-                do i = IS, IE
-                   rad2=(CX(i)-FLUX_CX)**2+(CY(j)-FLUX_CY)**2
-                   del=exp(-rad2/sigma2)
-                   ! flux
-                   SFLX_POTT(i,j) = 3.0E-1_RP * del
-                   SFLX_QV  (i,j) = 1.2E-4_RP * del
-                enddo
-             enddo
-
-          else
-
-             do j = JS, JE
-                do i = IS, IE
-                   rad2=(CX(i)-FLUX_CX)**2+(CY(j)-FLUX_CY)**2
-                   del=exp(-rad2/sigma2)
-                   ! flux
-                   SFLX_POTT(i,j) = 1.0E-1_RP
-                   SFLX_QV  (i,j) = 0.4E-4_RP
-                enddo
-             enddo
-
-          endif
-
-          if( BND_D ) then
-
-          !$omp parallel do private(i,j,Uabs,Cm) OMP_SCHEDULE_ collapse(2)
+          !$omp parallel do private(i,j,k,Uabs,Cm,SFLX_VELX,SFLX_VELY,SFLX_POTT,SFLX_QV) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop collapse(2) async default(present) &
+          !$acc private(Uabs,Cm,SFLX_VELX,SFLX_VELY,SFLX_POTT,SFLX_QV)
           do j = JS, JE
              do i = IS, IE
+                if ( localized ) then
+                   SFLX_POTT = 3.0E-1_RP * DEL(i,j)
+                   SFLX_QV   = 1.2E-4_RP * DEL(i,j)
+                else
+                   SFLX_POTT = 1.0E-1_RP
+                   SFLX_QV   = 0.4E-4_RP
+                endif
+
                 ! at (u, y, layer)
                 Uabs = sqrt( &
                    + ( 2.0_RP *   MOMX(KS,i,j) )**2 &
                    + ( 0.5_RP * ( MOMY(KS,i,j-1) + MOMY(KS,i,j) + MOMY(KS,i+1,j-1) + MOMY(KS,i+1,j) ) )**2 &
                    ) / ( DENS(KS,i,j) + DENS(KS,i+1,j) )
                 Cm = min( U_star**2 / max(Uabs, U_min)**2, Cm_max )
-                SFLX_VELX(i,j) = - 2 * Cm * Uabs * MOMX(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i+1,j) )
+                SFLX_VELX = - 2 * Cm * Uabs * MOMX(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i+1,j) )
 
                 ! at (x, v, layer)
                 Uabs = sqrt( &
@@ -228,26 +218,15 @@ contains
                    + ( 2.0_RP *   MOMY(KS,i,j) )**2 &
                    ) / ( DENS(KS,i,j) + DENS(KS,i,j+1) )
                 Cm = min( U_star**2 / max(Uabs, U_min)**2, Cm_max )
-                SFLX_VELY(i,j) = - 2 * Cm * Uabs *MOMY(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i,j+1) )
-             enddo
-          enddo
+                SFLX_VELY = - 2 * Cm * Uabs *MOMY(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i,j+1) )
 
-          endif
-
-          if( PRC_NUM_Z > 1 ) then
-             call MPI_Bcast(SFLX_VELX, IA*JA, COMM_datatype, 0, PRC_LOCAL_COMM_Z, ierr)
-             call MPI_Bcast(SFLX_VELY, IA*JA, COMM_datatype, 0, PRC_LOCAL_COMM_Z, ierr)
-          endif
-
-          !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
-          do j = JS, JE
-             do i = IS, IE
+                !$acc loop seq
                 do k = KS, KE
-                   RHOT_tp(k,i,j) = RHOT_tp(k,i,j) + ( DENS(k,i,j)*SFLX_POTT(i,j) + SFLX_QV(i,j)*RHOT(k,i,j) )*DZ(k)
-                   DENS_tp(k,i,j) = DENS_tp(k,i,j) + DENS(k,i,j)*SFLX_QV(i,j) * DZ(k)
-                   MOMX_tp(k,i,j) = MOMX_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i+1,j) )*SFLX_VELX(i,j)*DZ(k)
-                   MOMY_tp(k,i,j) = MOMY_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i,j+1) )*SFLX_VELY(i,j)*DZ(k)
-                   RHOQ_tp(k,i,j,I_QV) = RHOQ_tp(k,i,j,I_QV) + DENS(k,i,j)*SFLX_QV(i,j)*DZ(k)
+                   RHOT_tp(k,i,j) = RHOT_tp(k,i,j) + ( DENS(k,i,j)*SFLX_POTT + SFLX_QV*RHOT(k,i,j) )*DZ(k)
+                   DENS_tp(k,i,j) = DENS_tp(k,i,j) + DENS(k,i,j)*SFLX_QV * DZ(k)
+                   MOMX_tp(k,i,j) = MOMX_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i+1,j) )*SFLX_VELX*DZ(k)
+                   MOMY_tp(k,i,j) = MOMY_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i,j+1) )*SFLX_VELY*DZ(k)
+                   RHOQ_tp(k,i,j,I_QV) = RHOQ_tp(k,i,j,I_QV) + DENS(k,i,j)*SFLX_QV*DZ(k)
                 enddo
 
              enddo

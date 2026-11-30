@@ -17,6 +17,12 @@ module scale_atmos_diagnostic
   use scale_precision
   use scale_io
   use scale_prof
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present,      &
+     acc_get_cuda_stream, &
+     acc_async_noval
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -75,6 +81,7 @@ contains
 
     integer :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(POTT, TEMP, PRES, EXNER) copyin(DENS, RHOT, Rtot, CVtot, CPtot) async
 
     call THERMODYN_rhot2temp_pres( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
                                    DENS(:,:,:), RHOT(:,:,:),                & ! (in)
@@ -87,6 +94,7 @@ contains
     !$omp private(i,j,k) &
     !$omp shared(POTT,EXNER,RHOT,DENS,TEMP) &
     !$omp shared(KS,KE,IS,IE,JS,JE)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -95,6 +103,8 @@ contains
     enddo
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DIAGNOSTIC_get_therm_rhot
@@ -172,13 +182,40 @@ contains
     real(RP) :: diff
 
     integer  :: k, i, j
+#ifdef SCALE_CUDA
+    interface
+       subroutine atmos_diagnostic_get_phyd_cuda( KA, KS, KE, IA, IS, IE, JS, JE, GRAV, EPS, &
+                                                  DENS, PRES, CZ, FZ, PHYD, PHYDH, stream ) bind(C)
+         use iso_c_binding, only: c_int, c_double, c_intptr_t
+         integer(c_int),      value :: KA, KS, KE, IA, IS, IE, JS, JE
+         real(c_double),      value :: GRAV, EPS
+         real(c_double), intent(in) :: DENS(*), PRES(*), CZ(*), FZ(*)
+         real(c_double)             :: PHYD(*), PHYDH(*)
+         integer(c_intptr_t), value :: stream
+       end subroutine atmos_diagnostic_get_phyd_cuda
+    end interface
+#endif
     !---------------------------------------------------------------------------
+
+#ifdef SCALE_CUDA
+    ! on the GPU in CUDA C (one warp per column: the loop below reads memory KA elements apart)
+    if ( RP == 8 .and. acc_is_present(DENS) .and. acc_is_present(PRES) .and. acc_is_present(CZ) &
+         .and. acc_is_present(FZ) .and. acc_is_present(PHYD) .and. acc_is_present(PHYDH) ) then
+       !$acc host_data use_device(DENS, PRES, CZ, FZ, PHYD, PHYDH)
+       call atmos_diagnostic_get_phyd_cuda( KA, KS, KE, IA, IS, IE, JS, JE, GRAV, EPS, &
+                                            DENS, PRES, CZ, FZ, PHYD, PHYDH, acc_get_cuda_stream(acc_async_noval) )
+       !$acc end host_data
+       return
+    endif
+#endif
+!$acc data copy(PHYD, PHYDH) copyin(DENS, PRES, CZ, FZ) async
 
     !$omp parallel do default(none) OMP_SCHEDULE_ &
     !$omp private(i,j,k) &
     !$omp private(diff) &
     !$omp shared(PHYD,PHYDH,DENS,PRES,CZ,FZ,GRAV,EPS) &
     !$omp shared(KS,KE,IS,IE,JS,JE)
+    !$acc parallel loop async collapse(2) default(present) private(k,diff)
     do j = JS, JE
     do i = IS, IE
        PHYDH(KE,i,j) = PRES(KE,i,j) - DENS(KE,i,j) * GRAV * ( FZ(KE,i,j) - CZ(KE,i,j) )
@@ -201,6 +238,8 @@ contains
        end do
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DIAGNOSTIC_get_phyd
@@ -235,10 +274,39 @@ contains
 
     real(RP) :: RPT(KA) !> Rtot * PT (= Rdry * virtual potential temperature)
     real(RP) :: RPT_h(KA)
+    real(RP) :: r0, rup, rdn, hp, hm
 
     integer  :: KKS, KKE
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(N2) copyin(POTT, Rtot, CZ, FZ, F2H) async
+
+#ifdef _OPENACC
+    ! pointwise on the GPU: per-column work arrays would be private arrays, allocated at every launch
+    !$acc parallel loop async collapse(3) default(present) private(r0, rup, rdn, hp, hm)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       r0 = Rtot(k,i,j) * POTT(k,i,j)
+       if ( BND_D .and. k == KS ) then
+          rup = Rtot(k+1,i,j) * POTT(k+1,i,j)
+          hp = f2h(k,1,i,j) * rup + f2h(k,2,i,j) * r0
+          N2(k,i,j) = GRAV * ( hp - r0 ) / ( ( FZ(k,i,j) - CZ(k,i,j) ) * r0 )
+       else if ( BND_U .and. k == KE ) then
+          rdn = Rtot(k-1,i,j) * POTT(k-1,i,j)
+          hm = f2h(k-1,1,i,j) * r0 + f2h(k-1,2,i,j) * rdn
+          N2(k,i,j) = GRAV * ( r0 - hm ) / ( ( CZ(k,i,j) - FZ(k-1,i,j) ) * r0 )
+       else
+          rup = Rtot(k+1,i,j) * POTT(k+1,i,j)
+          rdn = Rtot(k-1,i,j) * POTT(k-1,i,j)
+          hp = f2h(k,1,i,j) * rup + f2h(k,2,i,j) * r0
+          hm = f2h(k-1,1,i,j) * r0 + f2h(k-1,2,i,j) * rdn
+          N2(k,i,j) = GRAV * ( hp - hm ) / ( ( FZ(k,i,j) - FZ(k-1,i,j) ) * r0 )
+       endif
+    end do
+    end do
+    end do
+#else
 
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k) &
@@ -282,6 +350,9 @@ contains
        endif
     end do
     end do
+#endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DIAGNOSTIC_get_n2

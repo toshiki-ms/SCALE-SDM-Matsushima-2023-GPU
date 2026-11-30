@@ -137,12 +137,59 @@ contains
     real(RP), intent(out)   :: RHOE_t   (KA,IA,JA)       ! tendency of rhoe [J/m3/s]
     real(RP), intent(out)   :: EVAPORATE(KA,IA,JA)       ! number of evaporated cloud [#/m3/s]
 
+#ifdef _OPENACC
+    real(RP), allocatable, save :: QTRC_dummy(:,:,:)
+#else
     real(RP) :: QTRC_dummy(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: RHOE_d_sat(:,:,:)
+#else
     real(RP) :: RHOE_d_sat(KA,IA,JA)
-    real(RP) :: QC_t_sat  (KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: QC_t_sat(:,:,:)
+#else
+    real(RP) :: QC_t_sat(KA,IA,JA)
+#endif
 
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(QTRC_dummy) ) then
+   if ( lbound(QTRC_dummy,1) /= 1 .or. ubound(QTRC_dummy,1) /= KA .or. lbound(QTRC_dummy,2) /= 1 .or. ubound(QTRC_dummy,2) /= IA .or. lbound(QTRC_dummy,3) /= 1 .or. ubound(QTRC_dummy,3) /= JA ) then
+      !$acc exit data delete(QTRC_dummy)
+      deallocate( QTRC_dummy )
+   endif
+endif
+if ( .not. allocated(QTRC_dummy) ) then
+   allocate( QTRC_dummy(KA,IA,JA) )
+   !$acc enter data create(QTRC_dummy)
+endif
+if ( allocated(RHOE_d_sat) ) then
+   if ( lbound(RHOE_d_sat,1) /= 1 .or. ubound(RHOE_d_sat,1) /= KA .or. lbound(RHOE_d_sat,2) /= 1 .or. ubound(RHOE_d_sat,2) /= IA .or. lbound(RHOE_d_sat,3) /= 1 .or. ubound(RHOE_d_sat,3) /= JA ) then
+      !$acc exit data delete(RHOE_d_sat)
+      deallocate( RHOE_d_sat )
+   endif
+endif
+if ( .not. allocated(RHOE_d_sat) ) then
+   allocate( RHOE_d_sat(KA,IA,JA) )
+   !$acc enter data create(RHOE_d_sat)
+endif
+if ( allocated(QC_t_sat) ) then
+   if ( lbound(QC_t_sat,1) /= 1 .or. ubound(QC_t_sat,1) /= KA .or. lbound(QC_t_sat,2) /= 1 .or. ubound(QC_t_sat,2) /= IA .or. lbound(QC_t_sat,3) /= 1 .or. ubound(QC_t_sat,3) /= JA ) then
+      !$acc exit data delete(QC_t_sat)
+      deallocate( QC_t_sat )
+   endif
+endif
+if ( .not. allocated(QC_t_sat) ) then
+   allocate( QC_t_sat(KA,IA,JA) )
+   !$acc enter data create(QC_t_sat)
+endif
+#endif
+!$acc data copy(TEMP, QTRC, CPtot, CVtot, RHOE_t, EVAPORATE) copyin(DENS, PRES) &
+    !$acc     create(QTRC_dummy, RHOE_d_sat, QC_t_sat)
 
     LOG_PROGRESS(*) 'atmosphere / physics / microphysics / Kessler'
 
@@ -156,6 +203,7 @@ contains
          RHOE_t(:,:,:)               ) ! [OUT]
 
     ! save value before saturation adjustment
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -165,7 +213,9 @@ contains
     enddo
 
 !OCL XFILL
+    !$acc kernels
     QTRC_dummy(:,:,:) = -1.0_RP
+    !$acc end kernels
 
     call MP_saturation_adjustment( &
          KA, KS, KE, IA, IS, IE, JA, JS, JE,  &
@@ -177,6 +227,7 @@ contains
          CPtot(:,:,:), CVtot(:,:,:),          & ! [INOUT]
          RHOE_d_sat(:,:,:)                    ) ! [OUT]
 
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -184,6 +235,7 @@ contains
     enddo
     enddo
     enddo
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -194,6 +246,7 @@ contains
 
     call FILE_HISTORY_in( QC_t_sat(:,:,:), 'Pcsat', 'QC production term by satadjust', 'kg/kg/s' )
 
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -204,6 +257,8 @@ contains
     enddo
 
     !##### END MP Main #####
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_kessler_adjustment
@@ -263,6 +318,7 @@ contains
 
     integer :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(TEMP0, QTRC0, CPtot0, CVtot0, RHOE_t) copyin(DENS0, PRES0)
 
     call PROF_rapstart('MP_kessler', 3)
 
@@ -277,6 +333,8 @@ contains
     !$omp         QSATL,Sliq, &
     !$omp         dq_evap,dq_auto,dq_accr,vent_factor) &
     !$omp OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async &
+    !$acc     collapse(3) default(present) private(dens,temp,pres,cptot,cvtot,qv,qc,qr,qv_t,qc_t,qr_t,e_t,cp_t,cv_t,QSATL,Sliq,dq_evap,dq_auto,dq_accr,vent_factor)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -341,6 +399,8 @@ contains
     enddo
 
     call PROF_rapend  ('MP_kessler', 3)
+
+    !$acc end data
 
     return
   end subroutine MP_kessler
@@ -468,13 +528,22 @@ contains
 
     real(RP), intent(out) :: Qe(KA,IA,JA,N_HYD)   ! mass ratio of each hydrometeor [kg/kg]
     !---------------------------------------------------------------------------
+!$acc data copy(Qe) copyin(QTRC)
 
 !OCL XFILL
+    !$acc kernels
     Qe(:,:,:,I_HC) = QTRC(:,:,:,I_hyd_QC)
+    !$acc end kernels
 !OCL XFILL
+    !$acc kernels
     Qe(:,:,:,I_HR) = QTRC(:,:,:,I_hyd_QR)
+    !$acc end kernels
 !OCL XFILL
+    !$acc kernels
     Qe(:,:,:,I_HR+1:) = 0.0_RP
+    !$acc end kernels
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_kessler_qtrc2qhyd

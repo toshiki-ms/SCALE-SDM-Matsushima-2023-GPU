@@ -249,7 +249,8 @@ contains
     call ATMOS_SURFACE_GET
 
     !########## calculate tendency ##########
-    ! reset tendencies
+    ! reset tendencies (on the GPU)
+    !$acc kernels async default(present)
 !OCL XFILL
     DENS_tp(:,:,:)   = 0.0_RP
 !OCL XFILL
@@ -268,6 +269,7 @@ contains
     MOMX_tp(:,:,:)   = 0.0_RP
 !OCL XFILL
     MOMY_tp(:,:,:)   = 0.0_RP
+    !$acc end kernels
 
     ! Microphysics
     if ( ATMOS_sw_phy_mp ) then
@@ -387,6 +389,7 @@ contains
        ATMOS_REFSTATE_UPDATE_FLAG, &
        ATMOS_REFSTATE_update
     use mod_atmos_vars, only: &
+       ATMOS_vars_host_sync,       &
        ATMOS_vars_calc_diagnostics,&
        ATMOS_vars_fillhalo,        &
        DENS,                       &
@@ -491,6 +494,7 @@ contains
 
     !########## Reference State ###########
     if ( ATMOS_REFSTATE_UPDATE_FLAG ) then
+       call ATMOS_vars_host_sync ! the reference state is computed on the host
        call PROF_rapstart('ATM_Refstate', 2)
        call ATMOS_REFSTATE_update( KA, KS, KE, IA, IS, IE, ISB, IEB, JA, JS, JE, JSB, JEB, &
                                    DENS(:,:,:), POTT(:,:,:), TEMP(:,:,:), PRES(:,:,:), QV(:,:,:), & ! [IN]
@@ -645,6 +649,12 @@ contains
        ATM_PBL => ATMOS_PHY_BL_Zi
     use mod_cpl_admin, only: &
        CPL_sw
+    use mod_atmos_admin, only: &
+       ATMOS_sw_phy_cp
+#ifdef _OPENACC
+    use openacc, only: &
+       acc_is_present
+#endif
     use mod_cpl_vars, only: &
        CPL_putATM
     implicit none
@@ -661,7 +671,23 @@ contains
 
     call PROF_rapstart('ATM_SfcExch', 2)
 
-    ! sum of rainfall from mp and cp
+    ! sum of rainfall from mp and cp. The microphysics fluxes live on the GPU: without coupling and
+    ! cumulus the sum stays there too (the host users update their copy; no wait here)
+#ifdef _OPENACC
+    if ( ( .not. CPL_sw ) .and. ( .not. ATMOS_sw_phy_cp ) .and. acc_is_present(PREC) &
+         .and. acc_is_present(SFLX_rain_MP) .and. acc_is_present(SFLX_ENGI_MP) ) then
+       !$acc parallel loop async collapse(2) default(present)
+       do j = JS, JE
+       do i = IS, IE
+          PREC     (i,j) = SFLX_rain_MP(i,j) + SFLX_rain_CP(i,j) + SFLX_snow_MP(i,j) + SFLX_snow_CP(i,j)
+          PREC_ENGI(i,j) = SFLX_ENGI_MP(i,j) + SFLX_ENGI_CP(i,j)
+       enddo
+       enddo
+       call PROF_rapend  ('ATM_SfcExch', 2)
+       return
+    endif
+#endif
+    !$acc update host(SFLX_rain_MP, SFLX_snow_MP) if_present
     !$omp parallel do private(i,j) OMP_SCHEDULE_
     do j = JS, JE
     do i = IS, IE
@@ -669,6 +695,9 @@ contains
        PREC_ENGI(i,j) = SFLX_ENGI_MP(i,j) + SFLX_ENGI_CP(i,j)
     enddo
     enddo
+#ifdef _OPENACC
+    !$acc update device(PREC, PREC_ENGI) if_present
+#endif
 
     if ( CPL_sw ) then
 

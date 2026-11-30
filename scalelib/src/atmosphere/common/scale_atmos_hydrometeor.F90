@@ -134,6 +134,8 @@ module scale_atmos_hydrometeor
   real(RP), public           :: CP_WATER !< CP for water [J/kg/K]
   real(RP), public           :: CV_ICE   !< CV for ice   [J/kg/K]
   real(RP), public           :: CP_ICE   !< CP for ice   [J/kg/K]
+  ! device copies, for routines that run on the GPU (set at the end of the setup)
+  !$acc declare create(LHV, LHS, LHF, CV_VAPOR, CP_VAPOR, CV_WATER, CP_WATER, CV_ICE, CP_ICE)
 
   !-----------------------------------------------------------------------------
   !
@@ -144,6 +146,7 @@ module scale_atmos_hydrometeor
   !++ Private parameters & variables
   !
   real(RP), private :: THERMODYN_EMASK = 1.0_RP
+  !$acc declare create(THERMODYN_EMASK)
 
   logical,  private :: initialized = .false.
 
@@ -219,6 +222,9 @@ contains
                      DICE,  & ! HS
                      DICE,  & ! HG
                      DICE  /) ! HH
+
+    !$acc update device(LHV, LHS, LHF, CV_VAPOR, CP_VAPOR, CV_WATER, CP_WATER, CV_ICE, CP_ICE, &
+    !$acc     THERMODYN_EMASK)
 
     return
   end subroutine ATMOS_HYDROMETEOR_setup
@@ -361,6 +367,7 @@ contains
   subroutine ATMOS_HYDROMETEOR_LHV_0D( &
        temp, &
        lhv   )
+    !$acc routine seq
     use scale_const, only: &
        TEM00 => CONST_TEM00, &
        LHV0  => CONST_LHV0
@@ -455,6 +462,7 @@ contains
   subroutine ATMOS_HYDROMETEOR_LHS_0D( &
        temp, &
        lhs   )
+    !$acc routine seq
     use scale_const, only: &
        TEM00 => CONST_TEM00, &
        LHS0  => CONST_LHS0
@@ -549,6 +557,7 @@ contains
   subroutine ATMOS_HYDROMETEOR_LHF_0D( &
        temp, &
        lhf   )
+    !$acc routine seq
     use scale_const, only: &
        TEM00 => CONST_TEM00, &
        LHF0  => CONST_LHF0

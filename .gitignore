@@ -22,3 +22,12 @@ scale-gm/test/data/grid/boundary/gl05rl01*
 scale-gm/test/data/grid/boundary/gl06*
 scale-gm/test/data/grid/llmap/gl05/rl01*
 scale-gm/test/data/grid/llmap/gl06*
+
+# executables built in the test case directories
+scale-rm/test/case/**/scale-rm
+scale-rm/test/case/**/scale-rm_pp
+scale-rm/test/case/**/scale-rm_init
+# copied from contrib/SDM by the build
+scalelib/src/atmosphere/physics/microphysics/scale_atmos_phy_mp_sdm.F90
+# Python caches
+__pycache__/

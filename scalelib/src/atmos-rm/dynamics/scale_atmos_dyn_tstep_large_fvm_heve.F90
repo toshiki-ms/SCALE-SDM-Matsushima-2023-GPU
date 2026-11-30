@@ -437,6 +437,9 @@ contains
     call MONITOR_put( MONIT_qflx_south, zero_y(:,:) )
     call MONITOR_put( MONIT_qflx_north, zero_y(:,:) )
 
+    !$acc enter data create(DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t, DENS_damp) &
+    !$acc            copyin(mflx_av, ZERO)
+
     return
   end subroutine ATMOS_DYN_Tstep_large_fvm_heve_setup
 
@@ -517,7 +520,11 @@ contains
     use scale_comm_cartesC, only: &
        COMM_vars, &
        COMM_vars8, &
-       COMM_wait
+       COMM_wait, &
+       COMM_vars8_multi, &
+       COMM_wait_multi, &
+       COMM_vars8_multi4, &
+       COMM_wait_multi4
     use scale_atmos_dyn_common, only: &
        ATMOS_DYN_prep_pres_linearization, &
        ATMOS_DYN_divergence
@@ -667,23 +674,64 @@ contains
     logical , intent(in)    :: Llast
 
     ! for time integartion
-    real(RP) :: DENS00  (KA,IA,JA) ! saved density before small step loop
-    real(RP) :: qflx    (KA,IA,JA,3)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DENS00(:,:,:)
+#else
+    real(RP) :: DENS00(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: qflx(:,:,:,:)
+#else
+    real(RP) :: qflx(KA,IA,JA,3)
+#endif
 
     ! diagnostic variables
-    real(RP) :: DDIV    (KA,IA,JA) ! 3 dimensional divergence
-    real(RP) :: DPRES0  (KA,IA,JA) ! pressure deviation
-    real(RP) :: RT2P    (KA,IA,JA) ! factor of RHOT to PRES
-    real(RP) :: REF_rhot(KA,IA,JA) ! reference of RHOT
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DDIV(:,:,:)
+#else
+    real(RP) :: DDIV(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DPRES0(:,:,:)
+#else
+    real(RP) :: DPRES0(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: RT2P(:,:,:)
+#else
+    real(RP) :: RT2P(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: REF_rhot(:,:,:)
+#else
+    real(RP) :: REF_rhot(KA,IA,JA)
+#endif
 
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DENS_tq(:,:,:)
+#else
     real(RP) :: DENS_tq(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: diff(:,:,:)
+#else
     real(RP) :: diff(KA,IA,JA)
+#endif
     real(RP) :: damp
+    real(RP) :: mass_iq ! TRACER_MASS(iq)
 
+#ifdef _OPENACC
+    real(RP), allocatable, save :: tflx(:,:,:,:)
+#else
     real(RP) :: tflx(KA,IA,JA,3)
+#endif
 
     ! For tracer advection
-    real(RP) :: mflx(KA,IA,JA,3)  ! rho * vel(x,y,z) @ (u,v,w)-face average
+#ifdef _OPENACC
+    real(RP), allocatable, save :: mflx(:,:,:,:)
+#else
+    real(RP) :: mflx(KA,IA,JA,3)
+#endif
 
     real(RP) :: dtl
     real(RP) :: dts
@@ -707,6 +755,120 @@ contains
 
     !---------------------------------------------------------------------------
 
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(DENS00) ) then
+       if ( lbound(DENS00,1) /= 1 .or. ubound(DENS00,1) /= KA .or. lbound(DENS00,2) /= 1 .or. ubound(DENS00,2) /= IA .or. lbound(DENS00,3) /= 1 .or. ubound(DENS00,3) /= JA ) then
+          !$acc exit data delete(DENS00)
+          deallocate( DENS00 )
+       endif
+    endif
+    if ( .not. allocated(DENS00) ) then
+       allocate( DENS00(KA,IA,JA) )
+       !$acc enter data create(DENS00)
+    endif
+    if ( allocated(qflx) ) then
+       if ( lbound(qflx,1) /= 1 .or. ubound(qflx,1) /= KA .or. lbound(qflx,2) /= 1 .or. ubound(qflx,2) /= IA .or. lbound(qflx,3) /= 1 .or. ubound(qflx,3) /= JA .or. lbound(qflx,4) /= 1 .or. ubound(qflx,4) /= 3 ) then
+          !$acc exit data delete(qflx)
+          deallocate( qflx )
+       endif
+    endif
+    if ( .not. allocated(qflx) ) then
+       allocate( qflx(KA,IA,JA,3) )
+       !$acc enter data create(qflx)
+    endif
+    if ( allocated(DDIV) ) then
+       if ( lbound(DDIV,1) /= 1 .or. ubound(DDIV,1) /= KA .or. lbound(DDIV,2) /= 1 .or. ubound(DDIV,2) /= IA .or. lbound(DDIV,3) /= 1 .or. ubound(DDIV,3) /= JA ) then
+          !$acc exit data delete(DDIV)
+          deallocate( DDIV )
+       endif
+    endif
+    if ( .not. allocated(DDIV) ) then
+       allocate( DDIV(KA,IA,JA) )
+       !$acc enter data create(DDIV)
+    endif
+    if ( allocated(DPRES0) ) then
+       if ( lbound(DPRES0,1) /= 1 .or. ubound(DPRES0,1) /= KA .or. lbound(DPRES0,2) /= 1 .or. ubound(DPRES0,2) /= IA .or. lbound(DPRES0,3) /= 1 .or. ubound(DPRES0,3) /= JA ) then
+          !$acc exit data delete(DPRES0)
+          deallocate( DPRES0 )
+       endif
+    endif
+    if ( .not. allocated(DPRES0) ) then
+       allocate( DPRES0(KA,IA,JA) )
+       !$acc enter data create(DPRES0)
+    endif
+    if ( allocated(RT2P) ) then
+       if ( lbound(RT2P,1) /= 1 .or. ubound(RT2P,1) /= KA .or. lbound(RT2P,2) /= 1 .or. ubound(RT2P,2) /= IA .or. lbound(RT2P,3) /= 1 .or. ubound(RT2P,3) /= JA ) then
+          !$acc exit data delete(RT2P)
+          deallocate( RT2P )
+       endif
+    endif
+    if ( .not. allocated(RT2P) ) then
+       allocate( RT2P(KA,IA,JA) )
+       !$acc enter data create(RT2P)
+    endif
+    if ( allocated(REF_rhot) ) then
+       if ( lbound(REF_rhot,1) /= 1 .or. ubound(REF_rhot,1) /= KA .or. lbound(REF_rhot,2) /= 1 .or. ubound(REF_rhot,2) /= IA .or. lbound(REF_rhot,3) /= 1 .or. ubound(REF_rhot,3) /= JA ) then
+          !$acc exit data delete(REF_rhot)
+          deallocate( REF_rhot )
+       endif
+    endif
+    if ( .not. allocated(REF_rhot) ) then
+       allocate( REF_rhot(KA,IA,JA) )
+       !$acc enter data create(REF_rhot)
+    endif
+    if ( allocated(DENS_tq) ) then
+       if ( lbound(DENS_tq,1) /= 1 .or. ubound(DENS_tq,1) /= KA .or. lbound(DENS_tq,2) /= 1 .or. ubound(DENS_tq,2) /= IA .or. lbound(DENS_tq,3) /= 1 .or. ubound(DENS_tq,3) /= JA ) then
+          !$acc exit data delete(DENS_tq)
+          deallocate( DENS_tq )
+       endif
+    endif
+    if ( .not. allocated(DENS_tq) ) then
+       allocate( DENS_tq(KA,IA,JA) )
+       !$acc enter data create(DENS_tq)
+    endif
+    if ( allocated(diff) ) then
+       if ( lbound(diff,1) /= 1 .or. ubound(diff,1) /= KA .or. lbound(diff,2) /= 1 .or. ubound(diff,2) /= IA .or. lbound(diff,3) /= 1 .or. ubound(diff,3) /= JA ) then
+          !$acc exit data delete(diff)
+          deallocate( diff )
+       endif
+    endif
+    if ( .not. allocated(diff) ) then
+       allocate( diff(KA,IA,JA) )
+       !$acc enter data create(diff)
+    endif
+    if ( allocated(tflx) ) then
+       if ( lbound(tflx,1) /= 1 .or. ubound(tflx,1) /= KA .or. lbound(tflx,2) /= 1 .or. ubound(tflx,2) /= IA .or. lbound(tflx,3) /= 1 .or. ubound(tflx,3) /= JA .or. lbound(tflx,4) /= 1 .or. ubound(tflx,4) /= 3 ) then
+          !$acc exit data delete(tflx)
+          deallocate( tflx )
+       endif
+    endif
+    if ( .not. allocated(tflx) ) then
+       allocate( tflx(KA,IA,JA,3) )
+       !$acc enter data create(tflx)
+    endif
+    if ( allocated(mflx) ) then
+       if ( lbound(mflx,1) /= 1 .or. ubound(mflx,1) /= KA .or. lbound(mflx,2) /= 1 .or. ubound(mflx,2) /= IA .or. lbound(mflx,3) /= 1 .or. ubound(mflx,3) /= JA .or. lbound(mflx,4) /= 1 .or. ubound(mflx,4) /= 3 ) then
+          !$acc exit data delete(mflx)
+          deallocate( mflx )
+       endif
+    endif
+    if ( .not. allocated(mflx) ) then
+       allocate( mflx(KA,IA,JA,3) )
+       !$acc enter data create(mflx)
+    endif
+#endif
+    !$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, PROG, &
+    !$acc           DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, num_diff, num_diff_q) &
+    !$acc      copyin(QTRC0, DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp, CORIOLI, &
+    !$acc             CDZ, CDX, CDY, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
+    !$acc             PHI, GSQRT, J13G, J23G, MAPF, AQ_R, AQ_CV, AQ_CP, AQ_MASS, &
+    !$acc             REF_dens, REF_pott, REF_qv, REF_pres, &
+    !$acc             DAMP_DENS, DAMP_VELZ, DAMP_VELX, DAMP_VELY, DAMP_POTT, DAMP_QTRC, &
+    !$acc             DAMP_alpha_DENS, DAMP_alpha_VELZ, DAMP_alpha_VELX, DAMP_alpha_VELY, DAMP_alpha_POTT, &
+    !$acc             DAMP_alpha_QTRC, MFLUX_OFFSET_X, MFLUX_OFFSET_Y, wdamp_coef) &
+    !$acc      create(DENS00, qflx, DDIV, DPRES0, RT2P, REF_rhot, DENS_tq, diff, tflx, mflx) async
+
     call PROF_rapstart("DYN_Large_Preparation", 2)
 
     dts   = real(DTSS, kind=RP)            ! short time step
@@ -728,6 +890,7 @@ contains
 
 !OCL XFILL
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = 1, JA
     do i = 1, IA
     do k = 1, KA
@@ -755,6 +918,7 @@ contains
 
     !OCL XFILL
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = 1, JA
     do i = 1, IA
     do k = 1, KA
@@ -766,17 +930,19 @@ contains
     do iq = 1, QA
 
        iqb = BND_IQ(iq)
+       mass_iq = TRACER_MASS(iq)
 
        if ( iqb > 0 ) then
 
           !$omp parallel do OMP_SCHEDULE_ collapse(2) &
           !$omp private(i,j,k,damp)
+          !$acc parallel loop async collapse(3) default(present) private(damp)
           do j = JS, JE+1
              do i = IS, IE+1
                 do k = KS, KE+1-KE_OFF
                    damp = - DAMP_alpha_QTRC(k,i,j,iqb) * ( QTRC(k,i,j,iq) - DAMP_QTRC(k,i,j,iqb) ) * DENS00(k,i,j)
                    RHOQ_t(k,i,j,iq) = RHOQ_tp(k,i,j,iq) + damp
-                   DENS_tq(k,i,j) = DENS_tq(k,i,j) + damp * TRACER_MASS(iq) ! only for mass tracer
+                   DENS_tq(k,i,j) = DENS_tq(k,i,j) + damp * mass_iq ! only for mass tracer
                 enddo
              enddo
           enddo
@@ -785,6 +951,7 @@ contains
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
           !OCL XFILL
+          !$acc parallel loop async collapse(3) default(present)
           do j = JS, JE
              do i = IS, IE
                 do k = KS, KE
@@ -807,6 +974,7 @@ contains
 
        !$omp parallel do OMP_SCHEDULE_ collapse(2) &
        !$omp private(i,j,k)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE+1
           do i = IS, IE+1
              do k = KS, KE+1-KE_OFF
@@ -816,8 +984,45 @@ contains
           enddo
        enddo
 
+#ifdef _OPENACC
+       ! the same updates with k innermost (coalesced on the GPU)
+       !$acc parallel loop async collapse(3) default(present) private(damp)
+       do j = JS, JE
+       do i = IS, IE
+       do k = KS, KE
+          DENS_t(k,i,j) = DENS_tp(k,i,j) + DENS_damp(k,i,j)
+
+          if ( k <= KE-KE_OFF ) then
+             damp = - DAMP_alpha_VELZ(k,i,j) * ( MOMZ(k,i,j) - DAMP_VELZ(k,i,j) * ( DENS(k,i,j)+DENS(k+1,i,j) ) * 0.5_RP )
+             MOMZ_t(k,i,j) = MOMZ_tp(k,i,j) &
+                + ( DENS_damp(k,i,j) + DENS_damp(k+1,i,j) ) * MOMZ(k,i,j) / ( DENS(k,i,j) + DENS(k+1,i,j) ) &
+                + damp
+          endif
+          if( BND_U .and. k == KE ) then
+             MOMZ_t(KE  ,i,j) = 0.0_RP
+          endif
+
+          damp = - DAMP_alpha_VELX(k,i,j) * ( MOMX(k,i,j) - DAMP_VELX(k,i,j) * ( DENS(k,i,j)+DENS(k,i+1,j) ) * 0.5_RP )
+          MOMX_t(k,i,j) = MOMX_tp(k,i,j) &
+             + ( DENS_damp(k,i,j) + DENS_damp(k,i+1,j) ) * MOMX(k,i,j) / ( DENS(k,i,j) + DENS(k,i+1,j) ) &
+             + damp
+
+          damp = - DAMP_alpha_VELY(k,i,j) * ( MOMY(k,i,j) - DAMP_VELY(k,i,j) * ( DENS(k,i,j)+DENS(k,i,j+1) ) * 0.5_RP )
+          MOMY_t(k,i,j) = MOMY_tp(k,i,j) &
+             + ( DENS_damp(k,i,j) + DENS_damp(k,i,j+1) ) * MOMY(k,i,j) / ( DENS(k,i,j) + DENS(k,i,j+1) ) &
+             + damp
+
+          damp = - DAMP_alpha_POTT(k,i,j) * ( RHOT(k,i,j) - DAMP_POTT(k,i,j) * DENS(k,i,j) )
+          RHOT_t(k,i,j) = RHOT_tp(k,i,j) &
+             + DENS_damp(k,i,j) * RHOT(k,i,j) / DENS(k,i,j) &
+             + damp
+       enddo
+       enddo
+       enddo
+#else
        !$omp parallel do OMP_SCHEDULE_ collapse(2) &
        !$omp private(i,j,k,damp)
+       !$acc parallel loop async collapse(2) default(present) private(k,damp)
        do j = JS, JE
           do i = IS, IE
 
@@ -858,6 +1063,7 @@ contains
 
           enddo
        enddo
+#endif
 
        call PROF_rapend  ("DYN_Large_Tendency", 2)
 
@@ -897,6 +1103,7 @@ contains
           if( step==1 ) then
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JSB, JEB
           do i = ISB, IEB
           do k = KS, KE
@@ -912,6 +1119,7 @@ contains
           else
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JSB, JEB
           do i = ISB, IEB
           do k = KS, KE
@@ -932,6 +1140,7 @@ contains
        !$omp parallel
        do n = 1, 3
        !$omp do OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JSB, JEB
        do i = ISB, IEB
        do k = KS, KE
@@ -948,6 +1157,7 @@ contains
        !$omp parallel
        do n = 1, 3
        !$omp do OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JSB, JEB
        do i = ISB, IEB
        do k = KS, KE
@@ -969,27 +1179,45 @@ contains
     !###########################################################################
 
     if( BND_D .or. BND_U ) then
-       !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+       !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k)
        do j  = JSB, JEB
        do i  = ISB, IEB
+          ! explicit k loops: an array-section copy within DENS makes the GPU compiler allocate a
+          ! temporary in every thread
           if( BND_D ) then
-             DENS(   1:KS-1,i,j) = DENS(KS,i,j)
+             do k = 1, KS-1
+                DENS(k,i,j) = DENS(KS,i,j)
+             enddo
           endif
           if( BND_U ) then
-             DENS(KE+1:KA,  i,j) = DENS(KE,i,j)
+             do k = KE+1, KA
+                DENS(k,i,j) = DENS(KE,i,j)
+             enddo
           endif
        enddo
        enddo
     endif
 
+#ifdef _OPENACC
+    call COMM_vars8_multi( (/ I_COMM_DENS_LS, I_COMM_mflx(1), I_COMM_mflx(2), I_COMM_mflx(3) /), &
+                           DENS, mflx_av(:,:,:,1), mflx_av(:,:,:,2), mflx_av(:,:,:,3) )
+#else
+    ! mflx_av is registered as one group (one persistent request for the three components)
     call COMM_vars8( DENS(:,:,:), I_COMM_DENS_LS )
     call COMM_vars8( mflx_av(:,:,:,:), I_COMM_mflx )
+#endif
     do iv = 1, VA
        call COMM_vars8( PROG(:,:,:,iv), I_COMM_PROG_LS(iv) )
     end do
 
+#ifdef _OPENACC
+    call COMM_wait_multi( (/ I_COMM_DENS_LS, I_COMM_mflx(1), I_COMM_mflx(2), I_COMM_mflx(3) /), &
+                          DENS, mflx_av(:,:,:,1), mflx_av(:,:,:,2), mflx_av(:,:,:,3), FILL_BND=.false. )
+#else
     call COMM_wait ( DENS(:,:,:), I_COMM_DENS_LS, .false. )
     call COMM_wait ( mflx_av(:,:,:,:), I_COMM_mflx, .false. )
+#endif
     do iv = 1, VA
        call COMM_wait ( PROG(:,:,:,iv), I_COMM_PROG_LS(iv), .false. )
     end do
@@ -1009,6 +1237,7 @@ contains
           if ( FLAG_TRACER_SPLIT_TEND ) then
              !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
              !$omp shared(KS,KE,IS,IE,JS,JE,iq,QTRC,RHOQ_t,DENS,dtl)
+             !$acc parallel loop async collapse(3) default(present)
              do j = JS, JE
              do i = IS, IE
              do k = KS, KE
@@ -1044,6 +1273,7 @@ contains
        else
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -1055,15 +1285,17 @@ contains
 
        end if
 
-       call COMM_vars8( QTRC(:,:,:,iq), I_COMM_QTRC(iq) )
-
     enddo ! scalar quantities loop
 
+    ! all tracers are exchanged together (one pack and one unpack kernel on the GPU)
+    call COMM_vars8_multi4( QTRC(:,:,:,1:QA), I_COMM_QTRC(1:QA) )
+    call COMM_wait_multi4( QTRC(:,:,:,1:QA), I_COMM_QTRC(1:QA), .false. )
+
     do iq = 1, QA
-       call COMM_wait ( QTRC(:,:,:,iq), I_COMM_QTRC(iq), .false. )
 
        if ( USE_AVERAGE ) then
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop async collapse(3) default(present)
           do j = 1, JA
           do i = 1, IA
           do k = 1, KA
@@ -1075,6 +1307,8 @@ contains
 
     enddo
 #endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Tstep_large_fvm_heve

@@ -331,6 +331,7 @@ contains
           BND_IQ(iq) = BND_QA
        end do
     endif
+    !$acc enter data copyin(BND_IQ) ! read by the dynamics on the GPU
 
 
     allocate( ATMOS_BOUNDARY_DENS(KA,IA,JA) )
@@ -1558,6 +1559,7 @@ contains
        call COMM_CARTESC_NEST_recv_cancel( handle )
     endif
 
+    !$acc exit data delete(BND_IQ)
     deallocate( BND_IQ )
     deallocate( ATMOS_BOUNDARY_DENS )
     deallocate( ATMOS_BOUNDARY_VELZ )
@@ -1648,6 +1650,13 @@ contains
        handle = 2
        call COMM_CARTESC_NEST_test( handle )
     endif
+
+    ! keep the copies used by the dynamics on the GPU up to date
+    !$acc update device(ATMOS_BOUNDARY_DENS, ATMOS_BOUNDARY_VELZ, ATMOS_BOUNDARY_VELX, ATMOS_BOUNDARY_VELY, &
+    !$acc               ATMOS_BOUNDARY_POTT, ATMOS_BOUNDARY_QTRC, &
+    !$acc               ATMOS_BOUNDARY_alpha_DENS, ATMOS_BOUNDARY_alpha_VELZ, ATMOS_BOUNDARY_alpha_VELX, &
+    !$acc               ATMOS_BOUNDARY_alpha_VELY, ATMOS_BOUNDARY_alpha_POTT, ATMOS_BOUNDARY_alpha_QTRC, &
+    !$acc               ATMOS_BOUNDARY_MFLUX_OFFSET_X, ATMOS_BOUNDARY_MFLUX_OFFSET_Y) if_present
 
     return
   end subroutine ATMOS_BOUNDARY_driver_update

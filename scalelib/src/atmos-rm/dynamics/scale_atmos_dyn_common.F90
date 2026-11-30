@@ -165,7 +165,8 @@ contains
 
    integer :: i, j, k
    !----------------------------
-
+!$acc data copy(var)
+   !$acc kernels
    if (lateral_halo) then
 !OCL XFILL
       do j = 1, JA
@@ -207,6 +208,9 @@ contains
       enddo
       enddo
    end if
+   !$acc end kernels
+
+    !$acc end data
 
    return
   end subroutine ATMOS_DYN_fill_halo
@@ -236,11 +240,13 @@ contains
 
     integer :: k, i, j, iv
 
+!$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, PROG) copyin(DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, PROG0)
     if ( BND_W .and. (.not. TwoD) ) then
        !$omp parallel do default(none) private(j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp private(i,iv) &
        !$omp shared(JA,IS,KS,KE,DENS,DENS0,MOMZ,MOMZ0,MOMX,MOMX0,MOMY,MOMY0,RHOT,RHOT0,VA,PROG,PROG0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present) private(iv)
        do j = 1, JA
        do i = 1, IS-1
        do k = KS, KE
@@ -261,6 +267,7 @@ contains
        !$omp private(i,iv) &
        !$omp shared(JA,IE,IA,KS,KE,DENS,DENS0,MOMZ,MOMZ0,MOMX,MOMX0,MOMY,MOMY0,RHOT,RHOT0,VA,PROG,PROG0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present) private(iv)
        do j = 1, JA
        do i = IE+1, IA
        do k = KS, KE
@@ -277,6 +284,7 @@ contains
        enddo
        !$omp parallel do private(j,k) OMP_SCHEDULE_ collapse(2)
 !OCL XFILL
+       !$acc parallel loop async collapse(2) default(present)
        do j = 1, JA
        do k = KS, KE
           MOMX(k,IE,j) = MOMX0(k,IE,j)
@@ -288,6 +296,7 @@ contains
        !$omp private(i,iv) &
        !$omp shared(JS,IA,KS,KE,DENS,DENS0,MOMZ,MOMZ0,MOMX,MOMX0,MOMY,MOMY0,RHOT,RHOT0,VA,PROG,PROG0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present) private(iv)
        do j = 1, JS-1
        do i = 1, IA
        do k = KS, KE
@@ -308,6 +317,7 @@ contains
        !$omp private(i,iv) &
        !$omp shared(JA,JE,IA,KS,KE,DENS,DENS0,MOMZ,MOMZ0,MOMX,MOMX0,MOMY,MOMY0,RHOT,RHOT0,VA,PROG,PROG0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present) private(iv)
        do j = JE+1, JA
        do i = 1, IA
        do k = KS, KE
@@ -324,12 +334,15 @@ contains
        enddo
        !$omp parallel do private(i,k) OMP_SCHEDULE_ collapse(2)
 !OCL XFILL
+       !$acc parallel loop async collapse(2) default(present)
        do i = 1, IA
        do k = KS, KE
           MOMY(k,i,JE) = MOMY0(k,i,JE)
        enddo
        enddo
     end if
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Copy_boundary
@@ -349,10 +362,12 @@ contains
 
     integer :: k, i, j
 
+!$acc data copy(QTRC) copyin(QTRC0)
     if ( BND_W .and. (.not. TwoD) ) then
        !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp shared(JA,IS,KS,KE,QTRC,QTRC0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present)
        do j = 1, JA
        do i = 1, IS-1
        do k = KS, KE
@@ -365,6 +380,7 @@ contains
        !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp shared(JA,IE,IA,KS,KE,QTRC,QTRC0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present)
        do j = 1, JA
        do i = IE+1, IA
        do k = KS, KE
@@ -377,6 +393,7 @@ contains
        !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp shared(JS,IA,KS,KE,QTRC,QTRC0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present)
        do j = 1, JS-1
        do i = 1, IA
        do k = KS, KE
@@ -389,6 +406,7 @@ contains
        !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp shared(JA,JE,IA,KS,KE,QTRC,QTRC0)
 !OCL XFILL
+       !$acc parallel loop async collapse(3) default(present)
        do j = JE+1, JA
        do i = 1, IA
        do k = KS, KE
@@ -397,6 +415,8 @@ contains
        enddo
        enddo
     end if
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_Copy_boundary_tracer
@@ -429,12 +449,14 @@ contains
     logical,  intent(in)  :: BND_U
     integer :: k, i, j
 
+!$acc data copy(DDIV) copyin(MOMZ, MOMX, MOMY, GSQRT, J13G, J23G, MAPF, RCDZ, RCDX, RCDY, RFDZ, FDZ)
     call PROF_rapstart("DYN_divercence", 2)
 
     ! 3D divergence
 
     if ( TwoD ) then
        !$omp parallel do private(j,k) OMP_SCHEDULE_
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE+1
        do k = KS-1, KE+1
           DDIV(k,IS,j) = ( MOMZ(k,IS,j) - MOMZ(k-1,IS,j) ) * RCDZ(k) &
@@ -445,6 +467,7 @@ contains
        k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
        !$omp parallel do private(j) OMP_SCHEDULE_
+       !$acc parallel loop async collapse(1) default(present)
        do j = JS, JE+1
           if( BND_D ) then
           DDIV(KS,IS,j) = ( MOMZ(KS,IS,j) ) * RCDZ(KS) &
@@ -460,6 +483,7 @@ contains
 #endif
     else
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE+1
        do i = IS, IE+1
        do k = KS-1, KE+1
@@ -473,6 +497,7 @@ contains
        k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
        !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE+1
        do i = IS, IE+1
           if( BND_D ) then
@@ -492,6 +517,8 @@ contains
 #endif
     end if
     call PROF_rapend  ("DYN_divercence", 2)
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_divergence
@@ -541,6 +568,9 @@ contains
    real(RP) :: Rtot (KA) ! total R
    real(RP) :: CVtot(KA) ! total CV
    real(RP) :: CPtot(KA) ! total CP
+#ifdef _OPENACC
+   real(RP), allocatable, save :: Rtot_w(:,:,:), CVtot_w(:,:,:), CPtot_w(:,:,:), QDRY_w(:,:,:)
+#endif
    real(RP) :: PRES      ! pressure
 
 #ifdef DRY
@@ -548,6 +578,7 @@ contains
 #endif
 
    !--------------------------------------
+!$acc data copy(DPRES, RT2P, REF_rhot) copyin(RHOT, QTRC, REF_pres, AQ_R, AQ_CV, AQ_CP, AQ_MASS) async
 
 #ifdef DRY
    CPovCV = CPdry / CVdry
@@ -567,6 +598,48 @@ contains
 #endif
    !$omp private(i,j,k,iq) &
    !$omp private(PRES,Rtot,CVtot,CPtot,QDRY)
+#ifdef _OPENACC
+   ! the per-column work arrays are kept on the device as 3-D arrays (private arrays would be
+   ! allocated at every launch); same loops and operations as below
+   if ( .not. allocated(Rtot_w) ) then
+      allocate( Rtot_w(KA,IA,JA), CVtot_w(KA,IA,JA), CPtot_w(KA,IA,JA), QDRY_w(KA,IA,JA) )
+      !$acc enter data create(Rtot_w, CVtot_w, CPtot_w, QDRY_w)
+   end if
+   !$acc parallel loop async collapse(2) default(present) private(k,iq,PRES)
+   do j = 1, JA
+   do i = 1, IA
+      do k = KKS, KKE
+         Rtot_w(k,i,j) = 0.0_RP
+         CVtot_w(k,i,j) = 0.0_RP
+         CPtot_w(k,i,j) = 0.0_RP
+         QDRY_w(k,i,j) = 1.0_RP
+      end do
+      do iq = 1, QA
+         do k = KKS, KKE
+            Rtot_w(k,i,j) = Rtot_w(k,i,j) + AQ_R (iq) * QTRC(k,i,j,iq)
+            CVtot_w(k,i,j) = CVtot_w(k,i,j) + AQ_CV(iq) * QTRC(k,i,j,iq)
+            CPtot_w(k,i,j) = CPtot_w(k,i,j) + AQ_CP(iq) * QTRC(k,i,j,iq)
+            QDRY_w(k,i,j) = QDRY_w(k,i,j) - QTRC(k,i,j,iq) * AQ_MASS(iq)
+         enddo
+      end do
+      do k = KKS, KKE
+         Rtot_w(k,i,j) = Rtot_w(k,i,j) + Rdry  * QDRY_w(k,i,j)
+         CVtot_w(k,i,j) = CVtot_w(k,i,j) + CVdry * QDRY_w(k,i,j)
+         CPtot_w(k,i,j) = CPtot_w(k,i,j) + CPdry * QDRY_w(k,i,j)
+      end do
+      do k = KKS, KKE
+        PRES = P0 * ( Rtot_w(k,i,j) * RHOT(k,i,j) / P0 )**( CPtot_w(k,i,j) / CVtot_w(k,i,j) )
+        RT2P(k,i,j) = CPtot_w(k,i,j) / CVtot_w(k,i,j) * PRES / RHOT(k,i,j)
+        DPRES(k,i,j) = PRES - REF_pres(k,i,j)
+        REF_rhot(k,i,j) = RHOT(k,i,j)
+      end do
+      if( BND_D ) &
+      DPRES(KS-1,i,j) = DPRES(KS+1,i,j) + ( REF_pres(KS+1,i,j) - REF_pres(KS-1,i,j) )
+      if( BND_U ) &
+      DPRES(KE+1,i,j) = DPRES(KE-1,i,j) + ( REF_pres(KE-1,i,j) - REF_pres(KE+1,i,j) )
+   end do
+   end do
+#else
    do j = 1, JA
    do i = 1, IA
       do k = KKS, KKE
@@ -600,6 +673,9 @@ contains
       DPRES(KE+1,i,j) = DPRES(KE-1,i,j) + ( REF_pres(KE-1,i,j) - REF_pres(KE+1,i,j) )
    end do
    end do
+#endif
+
+    !$acc end data
 
    return
  end subroutine ATMOS_DYN_prep_pres_linearization

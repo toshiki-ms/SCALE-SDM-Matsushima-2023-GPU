@@ -303,6 +303,11 @@
        integer(c_int)                    :: error
      end function file_detach_buffer_c
 
+     function file_aio_drain_c() result(error) BIND(C)
+       import c_int
+       integer(c_int) :: error
+     end function file_aio_drain_c
+
      function file_flush_c(fid) result(error) BIND(C)
        import c_int
        integer(c_int), VALUE, intent(in) :: fid

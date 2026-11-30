@@ -691,6 +691,8 @@ contains
   !-----------------------------------------------------------------------------
   !> calculate tendency
   subroutine ATMOS_PHY_MP_driver_calc_tendency( update_flag )
+    use scale_prc, only: &
+       PRC_abort
     use scale_const, only: &
        PRE00 => CONST_PRE00
     use scale_time, only: &
@@ -820,13 +822,21 @@ contains
 
     logical, intent(in) :: update_flag
 
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls: arrays created per call would be released only
+    ! after the queue has drained (NVHPC), so the call would end with a wait
+    real(RP), allocatable, save :: RHOE_t(:,:,:), TEMP1(:,:,:), CPtot1(:,:,:), CVtot1(:,:,:), CCN(:,:,:)
+    real(RP), allocatable, save, target :: QTRC1(:,:,:,:)
+    real(RP), allocatable, save :: CPtot_t(:,:,:), CVtot_t(:,:,:), precip(:,:)
+#else
     real(RP) :: RHOE_t(KA,IA,JA)
     real(RP) :: TEMP1 (KA,IA,JA)
     real(RP) :: CPtot1(KA,IA,JA)
     real(RP) :: CVtot1(KA,IA,JA)
     real(RP) :: CCN   (KA,IA,JA)
-    real(RP) :: vterm (KA,QS_MP+1:QE_MP)
     real(RP), target :: QTRC1(KA,IA,JA,QS_MP:QE_MP)
+#endif
+    real(RP) :: vterm (KA,QS_MP+1:QE_MP)
 
     real(RP) :: FLX_hydro(KA)
     real(RP) :: DENS2    (KA)
@@ -847,10 +857,11 @@ contains
     real(RP) :: RFDZ(KA)
     real(RP) :: RCDZ(KA)
 
+#ifndef _OPENACC
     real(RP) :: CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA)
-    real(RP) :: CP_t, CV_t
-
     real(RP) :: precip   (IA,JA)
+#endif
+    real(RP) :: CP_t, CV_t
 
     real(RP) :: Qe(KA,IA,JA,N_HYD)
     logical  :: HIST_sw(N_HYD)
@@ -877,15 +888,41 @@ contains
     real(RP) :: dummy(KA)
     !---------------------------------------------------------------------------
 
+#ifdef _OPENACC
+    ! only Kessler and SDM run on the GPU, without the bulk sedimentation
+    if ( ATMOS_PHY_MP_TYPE /= 'KESSLER' .and. ATMOS_PHY_MP_TYPE /= 'SDM' ) then
+       LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) trim(ATMOS_PHY_MP_TYPE), ' is not available in the GPU build'
+       call PRC_abort
+    end if
+    if ( MP_do_precipitation ) then
+       LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) 'MP_do_precipitation is not available in the GPU build'
+       call PRC_abort
+    end if
+    if ( .not. allocated(RHOE_t) ) then
+       allocate( RHOE_t(KA,IA,JA), TEMP1(KA,IA,JA), CPtot1(KA,IA,JA), CVtot1(KA,IA,JA), CCN(KA,IA,JA) )
+       allocate( QTRC1(KA,IA,JA,QS_MP:QE_MP), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA), precip(IA,JA) )
+       !$acc enter data create(RHOE_t, TEMP1, CPtot1, CVtot1, CCN, QTRC1, CPtot_t, CVtot_t, precip)
+    end if
+#endif
+
+    !$acc data present(DENS, PRES, TEMP, QTRC, CVtot, CPtot, CCN_t, &
+    !$acc      DENS_t, MOMZ_t, RHOU_t, RHOV_t, RHOT_t, RHOQ_t, RHOH, &
+    !$acc      DENS_t_MP, MOMZ_t_MP, RHOU_t_MP, RHOV_t_MP, RHOT_t_MP, RHOQ_t_MP, RHOH_MP, &
+    !$acc      EVAPORATE, SFLX_rain, SFLX_snow, &
+    !$acc      RHOE_t, TEMP1, CPtot1, CVtot1, CCN, QTRC1, CPtot_t, CVtot_t, precip) async
+
     if ( update_flag ) then
 
        BND_D = .NOT. PRC_HAS_D
        BND_U = .NOT. PRC_HAS_U
 
+       !$acc kernels async default(present)
        CCN(:,:,:) = CCN_t(:,:,:) * dt_MP
+       !$acc end kernels
 
        select case ( ATMOS_PHY_MP_TYPE )
        case ( 'KESSLER' )
+          !$acc kernels
 !OCL XFILL
           TEMP1(:,:,:) = TEMP(:,:,:)
 !OCL XFILL
@@ -894,6 +931,7 @@ contains
           CVtot1(:,:,:) = CVtot(:,:,:)
 !OCL XFILL
           CPtot1(:,:,:) = CPtot(:,:,:)
+          !$acc end kernels
 
           call ATMOS_PHY_MP_kessler_adjustment( &
                KA, KS, KE, IA, IS, IE, JA, JS, JE, &
@@ -901,6 +939,7 @@ contains
                TEMP1(:,:,:), QTRC1(:,:,:,QS_MP:QE_MP), CPtot1(:,:,:), CVtot1(:,:,:), & ! [INOUT]
                RHOE_t(:,:,:), EVAPORATE(:,:,:)                                       ) ! [OUT]
 
+          !$acc parallel loop async collapse(3) default(present)
           do iq = QS_MP, QE_MP
           do j = JS, JE
           do i = IS, IE
@@ -911,6 +950,7 @@ contains
           enddo
           enddo
 
+          !$acc parallel loop async collapse(3) default(present)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -1135,6 +1175,7 @@ contains
           endif
        case( 'SDM' )
 
+          ! device-resident arrays; the CPU version of SDM copies them to the host itself
           call ATMOS_PHY_MP_sdm_tendency( &
              KA, KS, KE, IA, IS, IE, JA, JS, JE, &
              KAG,KSG,KEG,IAL,ISL,IEL,JAL,JSL,JEL, &
@@ -1154,6 +1195,7 @@ contains
        select case ( ATMOS_PHY_MP_TYPE )
        case default
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -1449,6 +1491,7 @@ contains
        end if
 
 !OCL XFILL
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE
        do i = IS, IE
           precip(i,j) = SFLX_rain(i,j) + SFLX_snow(i,j)
@@ -1489,6 +1532,7 @@ contains
     !$omp shared(KS,KE,IS,IE,JS,JE, &
     !$omp        DENS_t_MP,MOMZ_t_MP,RHOU_t_MP,RHOV_t_MP, &
     !$omp        DENS_t,MOMZ_t,RHOU_t,RHOV_t)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1509,6 +1553,7 @@ contains
     !$omp shared(KS,KE,IS,IE,JS,JE, &
     !$omp        RHOH_MP, &
     !$omp        RHOH)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1524,6 +1569,7 @@ contains
     !$omp shared(KS,KE,IS,IE,JS,JE, &
     !$omp        RHOT_t_MP, &
     !$omp        RHOT_t)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1537,6 +1583,7 @@ contains
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(3) &
     !$omp private(iq,i,j,k) &
     !$omp shared(QS_MP,QE_MP,JS,JE,IS,IE,KS,KE,RHOQ_t,RHOQ_t_MP)
+    !$acc parallel loop async collapse(3) default(present)
     do iq = QS_MP, QE_MP
     do j = JS, JE
     do i = IS, IE
@@ -1561,6 +1608,7 @@ contains
     endif
 
     if ( STATISTICS_checktotal ) then
+       !$acc update host(DENS_t_MP, MOMZ_t_MP, RHOH_MP, RHOQ_t_MP)
        call STATISTICS_total( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
                               DENS_t_MP(:,:,:), 'DENS_t_MP',       &
                               ATMOS_GRID_CARTESC_REAL_VOL(:,:,:),  &
@@ -1585,6 +1633,8 @@ contains
                                  ATMOS_GRID_CARTESC_REAL_TOTVOL                       )
        enddo
     endif
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_driver_calc_tendency

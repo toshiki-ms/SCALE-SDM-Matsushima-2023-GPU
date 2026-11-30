@@ -47,6 +47,18 @@ ifeq ($(SCALE_ENABLE_OPENACC),T)
    FFLAGS += $(FFLAGS_OPENACC)
 endif
 
+# CUDA C parts (short time step, turbulence, halo packing, value checks, hydrostatic pressure, and the SDM in
+# contrib/SDM/gpu); they take the OpenACC device-resident arrays and run on the OpenACC queue
+ifeq ($(SCALE_ENABLE_CUDA),T)
+   ifneq ($(SCALE_ENABLE_OPENACC),T)
+      $(error SCALE_ENABLE_CUDA=T needs SCALE_ENABLE_OPENACC=T)
+   endif
+   FFLAGS             += -DSCALE_CUDA
+   NVCC               ?= nvcc
+   NVCCFLAGS          ?= -O3 -std=c++17 -arch=sm_90 $(addprefix -I,$(shell mpicc --showme:incdirs))
+   SCALE_MATHLIB_LIBS += -cuda -c++libs
+endif
+
 
 ifeq ($(origin BINDIR),undefined)
    BINDIR = $(INST_DIR)/bin
@@ -97,6 +109,13 @@ ifeq ($(SCALE_ENABLE_SDM),T)
    SDMDIR          = $(TOPDIR)/contrib/SDM
    CONTRIB_LIBS    = $(LIBDIR)/libsdm$(POSTFIX).a $(LIBDIR)/libmt.a
    CONTRIB_INCLUDE = -I$(SDMDIR)/.libs$(POSTFIX) -I$(MTDIR)
+   # SD restart chunks compressed by several threads (contrib/SDM/sdm_h5chunk.c: HDF5 1.10+ direct chunk writes,
+   # libdeflate): built only when SCALE_HDF5_INCLUDE and SCALE_HDF5_LIBS are given; otherwise through NetCDF alone
+   ifneq ($(strip $(SCALE_HDF5_LIBS)),)
+      SDM_H5CHUNK        = T
+      FFLAGS            += -DSDM_H5CHUNK
+      SCALE_NETCDF_LIBS += $(SCALE_HDF5_LIBS)
+   endif
 else
    MTDIR           =
    SDMDIR          =

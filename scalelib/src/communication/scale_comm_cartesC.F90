@@ -14,6 +14,19 @@ module scale_comm_cartesC
   !++ used modules
   !
   use mpi
+  use iso_c_binding, only: c_intptr_t, c_loc
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present, &
+     acc_set_cuda_stream, &
+     acc_get_cuda_stream, &
+     acc_async_noval, &
+     acc_async_sync, &
+     acc_graph_t, &
+     accx_async_begin_capture, &
+     accx_async_end_capture, &
+     accx_graph_launch
+#endif
   use scale_precision
   use scale_io
   use scale_prof
@@ -50,6 +63,14 @@ module scale_comm_cartesC
   public :: COMM_bcast
   public :: COMM_pack
   public :: COMM_unpack
+  public :: COMM_vars_multi
+  public :: COMM_post_multi
+  public :: COMM_vars8_multi
+  public :: COMM_wait_multi
+  public :: COMM_vars8_multi4
+  public :: COMM_wait_multi4
+  public :: COMM_graph_begin
+  public :: COMM_graph_end
 
   interface COMM_vars8_init
      module procedure COMM_vars8_init_single
@@ -167,6 +188,74 @@ module scale_comm_cartesC
 
   logical, private :: initialized = .false.
 
+#ifdef _OPENACC
+  !--- halo exchange of arrays resident on the GPU (OpenACC).
+  !    The 8 horizontal directions, in the order W, E, S, N, SW, SE, NW, NE, name the halo
+  !    that is received; the data for it is sent to the neighbour on the opposite side.
+  !    Periodic lateral boundaries and no vertical decomposition only.
+  !    Each registered grid has its own buffer slots: slot = dev_base(gid) + seqid.
+  !    One kernel packs (unpacks) all directions of a buffer. A direction whose neighbour on
+  !    both sides is this process is not sent: the unpack reads it from the send buffer.
+  integer,  private, parameter :: DEV_NDIR = 8
+  integer,  private, parameter :: DEV_TAG0 = 50000
+  integer,  private            :: dev_dir(DEV_NDIR)   !< PRC_* direction of each received halo
+  integer,  private            :: dev_opp(DEV_NDIR)   !< PRC_* direction the data for it is sent to
+  integer,  private            :: dev_off(DEV_NDIR+1,COMM_gid_max) !< offsets of the direction segments in a buffer of grid gid
+  integer,  private            :: dev_reg(5,DEV_NDIR,COMM_gid_max) !< first i, j of the sent strip, first i, j of the halo, width in i
+  integer,  private            :: dev_self(COMM_gid_max) = 0      !< bit d-1: direction d is exchanged with this process
+  integer,  private            :: dev_null(COMM_gid_max) = 0      !< bit d-1: direction d has no neighbour
+  integer,  private            :: dev_base(COMM_gid_max) = -1     !< slots of grid gid follow slot dev_base(gid)
+  integer,  private            :: dev_nslot = 0
+  !$acc declare create(dev_off, dev_reg)
+  real(RP), private, allocatable :: dev_send(:,:)     !< (longest buffer, slot)
+  real(RP), private, allocatable :: dev_recv(:,:)
+  integer,  private, allocatable :: dev_bits(:)       !< (slot) bit d-1: direction d is in the current exchange
+  integer,  private, allocatable :: dev_req(:,:)      !< (2*DEV_NDIR, slot) MPI requests
+  integer,  private, allocatable :: dev_nreq(:)
+  ! an exchange only with this process copies the strips into the halo at the pack, in one kernel,
+  ! and the unpack does nothing (dev_done); only where the strips that are sent lie in the inner
+  ! domain, so that the copy cannot overwrite them (dev_copy_ok)
+  logical,  private, allocatable :: dev_done(:)       !< (slot)
+  logical,  private, allocatable :: dev_deferred(:)   !< (slot) packed, MPI not yet posted (COMM_post_multi)
+  logical,  private            :: dev_copy_ok(COMM_gid_max) = .false.
+  integer(c_intptr_t), private :: dev_stream = 0     !< stream of the OpenACC queue (COMM_setup)
+
+  !--- CUDA graphs of code regions that only queue GPU work (COMM_graph_begin/end)
+  integer,  private, parameter :: GRAPH_MAX    = 4
+  integer,  private, parameter :: GRAPH_WARMUP = 2       !< calls run directly before the capture (first-call setups)
+  integer,  private            :: graph_calls(GRAPH_MAX) = 0
+  logical,  private            :: graph_ready(GRAPH_MAX) = .false.
+  integer,  private            :: graph_capturing = 0    !< id of the region being captured
+  type(acc_graph_t), private   :: graph(GRAPH_MAX)
+
+#ifdef SCALE_CUDA
+  interface
+     subroutine comm_dev_multi_cuda( unpack, nv, addr, slot, bits, KA, IA, KS, nk, n, sbits, off, reg, &
+                                     send, recv, ld, stream ) bind(C)
+       use iso_c_binding, only: c_int, c_intptr_t, c_double, c_long_long
+       integer(c_int),      value :: unpack, nv, KA, IA, KS, nk, n, sbits
+       integer(c_intptr_t)        :: addr(*)
+       integer(c_int)             :: slot(*), bits(*), off(*), reg(*)
+       real(c_double)             :: send(*), recv(*)
+       integer(c_long_long), value :: ld
+       integer(c_intptr_t), value :: stream
+     end subroutine comm_dev_multi_cuda
+     !> op 0: record the pack event on stream; 1: wait for it on the host
+     subroutine comm_dev_pack_event( op, stream ) bind(C)
+       use iso_c_binding, only: c_int, c_intptr_t
+       integer(c_int),      value :: op
+       integer(c_intptr_t), value :: stream
+     end subroutine comm_dev_pack_event
+  end interface
+#endif
+#endif
+
+  ! several 3-D variables of one exchange (COMM_vars_multi and friends)
+  integer, private, parameter :: COMM_MULTI_MAX = 12
+  type :: comm_ptr3
+     real(RP), pointer :: p(:,:,:) => null()
+  end type comm_ptr3
+
   !-----------------------------------------------------------------------------
 contains
 
@@ -223,6 +312,17 @@ contains
     LOG_INFO_CONT(*)         'Maximum number of vars for one communication: ', COMM_vsize_max
 
     COMM_gid = 0
+
+#ifdef _OPENACC
+    ! Compute constructs on device-resident data are launched with `async`. Their queue is put on
+    ! the stream of the synchronous operations, so the order on the GPU is that of the program and
+    ! every synchronous construct, update or data transfer waits for them; only the host does not
+    ! wait after each kernel. CUDA-aware MPI on device buffers needs an explicit wait (dev_post).
+    call acc_set_cuda_stream( acc_async_noval, acc_get_cuda_stream(acc_async_sync) )
+    dev_stream = acc_get_cuda_stream( acc_async_noval )
+    LOG_INFO_CONT(*)         'OpenACC async queue on the stream of synchronous operations: ', &
+                             acc_get_cuda_stream(acc_async_noval) == acc_get_cuda_stream(acc_async_sync)
+#endif
 
     initialized = .true.
 
@@ -447,6 +547,10 @@ contains
     LOG_INFO_CONT(*)          'Data size of var (3D,including halo) [byte] : ', svar
     LOG_INFO_CONT(*)          'Data size of halo                    [byte] : ', shalo
     LOG_INFO_CONT(*)          'Ratio of halo against the whole 3D grid     : ', real(shalo) / real(svar)
+
+#ifdef _OPENACC
+    call dev_setup( gid )
+#endif
 
     return
   end subroutine COMM_regist
@@ -733,6 +837,14 @@ contains
        seqid = vid_
     endif
 
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call dev_set_mask( gid_, seqid, recv_dir )
+       call dev_pack( var, gid_, seqid )
+       return
+    endif
+#endif
+
     call pack_3D(var(:,:,:), gid_, seqid, recv_dir )
 
     return
@@ -761,6 +873,13 @@ contains
        vid_ = vid
        seqid = vid_
     endif
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call dev_unpack( var, gid_, seqid )
+       return
+    endif
+#endif
 
     call unpack_3D(var(:,:,:), gid_, seqid, recv_dir )
 
@@ -817,6 +936,17 @@ contains
        vid_ = vid
        seqid = vid_
     endif
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       pack_ = .true.
+       if( present(pack) ) pack_ = pack
+       call dev_set_mask( gid_, seqid, recv_dir_ )
+       if ( pack_ ) call dev_pack( var, gid_, seqid )
+       call dev_post( gid_, seqid )
+       return
+    endif
+#endif
 
 
     pack_ = .true.
@@ -879,6 +1009,15 @@ contains
        vid_ = vid
        seqid = vid_
     endif
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call dev_set_mask( gid_, seqid )
+       call dev_pack( var, gid_, seqid )
+       call dev_post( gid_, seqid )
+       return
+    endif
+#endif
 
     recv_dir_ = .true.
 
@@ -947,6 +1086,13 @@ contains
 #endif
 
     recv_dir_ = .true.
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call COMM_vars8_multi4( var, vids, gid_ )
+       return
+    endif
+#endif
 
     call PROF_rapstart('COMM_pack', 3)
     !$omp parallel private(v,vid,vid_,seqid)
@@ -1024,6 +1170,16 @@ contains
        seqid = vid_
     endif
 
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call dev_wait( gid_, seqid )
+       unpack_ = .true.
+       if( present(unpack) ) unpack_ = unpack
+       if ( unpack_ ) call dev_unpack( var, gid_, seqid )
+       return
+    endif
+#endif
+
     if ( vid > ginfo(gid_)%COMM_vsize_max ) then
        call PROF_rapstart('COMM_wait_pers', 3)
        call wait_3D_mpi_pc(gid_, vid_)
@@ -1069,6 +1225,295 @@ contains
   end subroutine COMM_wait_3D
 
   !-----------------------------------------------------------------------------
+  !> Halo exchange of several 3-D variables of one grid at once: pack and post (1 to 12 variables,
+  !> v1, v2, ... in the order of vids). recv_dir(:,m) is the recv_dir of variable m as in COMM_vars.
+  !> GPU-resident arrays are packed by one kernel; otherwise COMM_vars is called for each variable.
+  !> post = .false. (device path): pack only; the MPI exchange is started by COMM_post_multi, so that
+  !> work queued in between (e.g. the inside of a stage) runs while the host posts it
+  subroutine COMM_vars_multi( vids, recv_dir, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, gid, post )
+    implicit none
+    integer,  intent(in) :: vids(:)
+    logical,  intent(in) :: recv_dir(:,:)
+    real(RP), intent(inout), target :: v1(:,:,:)
+    real(RP), intent(inout), target, optional :: v2(:,:,:)
+    real(RP), intent(inout), target, optional :: v3(:,:,:)
+    real(RP), intent(inout), target, optional :: v4(:,:,:)
+    real(RP), intent(inout), target, optional :: v5(:,:,:)
+    real(RP), intent(inout), target, optional :: v6(:,:,:)
+    real(RP), intent(inout), target, optional :: v7(:,:,:)
+    real(RP), intent(inout), target, optional :: v8(:,:,:)
+    real(RP), intent(inout), target, optional :: v9(:,:,:)
+    real(RP), intent(inout), target, optional :: v10(:,:,:)
+    real(RP), intent(inout), target, optional :: v11(:,:,:)
+    real(RP), intent(inout), target, optional :: v12(:,:,:)
+    integer,  intent(in), optional :: gid
+    logical,  intent(in), optional :: post
+
+    type(comm_ptr3) :: f(COMM_MULTI_MAX)
+    integer :: gid_, m, nv
+    logical :: post_
+    !---------------------------------------------------------------------------
+
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    post_ = .true.
+    if ( present(post) ) post_ = post
+    call comm_collect( f, nv, size(vids), v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12 )
+#ifdef _OPENACC
+    if ( all_present( f, nv ) ) then
+       call dev_vars_multi( f, nv, vids, gid_, recv_dir, post_ )
+       return
+    endif
+#endif
+    do m = 1, nv
+       call COMM_vars_3D( f(m)%p, vids(m), gid_, recv_dir(:,m) )
+    enddo
+
+    return
+  end subroutine COMM_vars_multi
+
+  !-----------------------------------------------------------------------------
+  !> Start the MPI exchange of variables packed by COMM_vars_multi( ..., post=.false. ): waits for the
+  !> pack kernel only (not for the work queued after it)
+  subroutine COMM_post_multi( vids, gid )
+    implicit none
+    integer, intent(in)           :: vids(:)
+    integer, intent(in), optional :: gid
+    integer :: gid_, m, slot
+    logical :: waited
+    !---------------------------------------------------------------------------
+#ifdef _OPENACC
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    waited = .false.
+    do m = 1, size(vids)
+       slot = dev_base(gid_) + dev_seqid( vids(m), gid_ )
+       if ( .not. dev_deferred(slot) ) cycle
+#ifdef SCALE_CUDA
+       if ( .not. waited ) then
+          call comm_dev_pack_event( 1, dev_stream )
+          waited = .true.
+       endif
+       call dev_post( gid_, slot - dev_base(gid_), packed=.true. )
+#else
+       call dev_post( gid_, slot - dev_base(gid_) ) ! waits for the queue
+#endif
+       dev_deferred(slot) = .false.
+    enddo
+#endif
+    return
+  end subroutine COMM_post_multi
+
+  !-----------------------------------------------------------------------------
+  !> As COMM_vars_multi with the 8 horizontal directions (COMM_vars8)
+  subroutine COMM_vars8_multi( vids, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, gid )
+    implicit none
+    integer,  intent(in) :: vids(:)
+    real(RP), intent(inout), target :: v1(:,:,:)
+    real(RP), intent(inout), target, optional :: v2(:,:,:)
+    real(RP), intent(inout), target, optional :: v3(:,:,:)
+    real(RP), intent(inout), target, optional :: v4(:,:,:)
+    real(RP), intent(inout), target, optional :: v5(:,:,:)
+    real(RP), intent(inout), target, optional :: v6(:,:,:)
+    real(RP), intent(inout), target, optional :: v7(:,:,:)
+    real(RP), intent(inout), target, optional :: v8(:,:,:)
+    real(RP), intent(inout), target, optional :: v9(:,:,:)
+    real(RP), intent(inout), target, optional :: v10(:,:,:)
+    real(RP), intent(inout), target, optional :: v11(:,:,:)
+    real(RP), intent(inout), target, optional :: v12(:,:,:)
+    integer,  intent(in), optional :: gid
+
+    type(comm_ptr3) :: f(COMM_MULTI_MAX)
+    integer :: gid_, m, nv
+    !---------------------------------------------------------------------------
+
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    call comm_collect( f, nv, size(vids), v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12 )
+#ifdef _OPENACC
+    if ( all_present( f, nv ) ) then
+       call dev_vars_multi( f, nv, vids, gid_ )
+       return
+    endif
+#endif
+    do m = 1, nv
+       call COMM_vars8_3D( f(m)%p, vids(m), gid_ )
+    enddo
+
+    return
+  end subroutine COMM_vars8_multi
+
+  !-----------------------------------------------------------------------------
+  !> Wait for and unpack the exchange of COMM_vars_multi / COMM_vars8_multi (or of single calls
+  !> with the same vids). recv_dir as in the posting call (as in COMM_wait; used on the CPU only).
+  subroutine COMM_wait_multi( vids, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, FILL_BND, gid, recv_dir )
+    implicit none
+    integer,  intent(in) :: vids(:)
+    real(RP), intent(inout), target :: v1(:,:,:)
+    real(RP), intent(inout), target, optional :: v2(:,:,:)
+    real(RP), intent(inout), target, optional :: v3(:,:,:)
+    real(RP), intent(inout), target, optional :: v4(:,:,:)
+    real(RP), intent(inout), target, optional :: v5(:,:,:)
+    real(RP), intent(inout), target, optional :: v6(:,:,:)
+    real(RP), intent(inout), target, optional :: v7(:,:,:)
+    real(RP), intent(inout), target, optional :: v8(:,:,:)
+    real(RP), intent(inout), target, optional :: v9(:,:,:)
+    real(RP), intent(inout), target, optional :: v10(:,:,:)
+    real(RP), intent(inout), target, optional :: v11(:,:,:)
+    real(RP), intent(inout), target, optional :: v12(:,:,:)
+    logical,  intent(in), optional :: FILL_BND
+    integer,  intent(in), optional :: gid
+    logical,  intent(in), optional :: recv_dir(:,:)
+
+    type(comm_ptr3) :: f(COMM_MULTI_MAX)
+    integer :: gid_, m, nv
+    logical :: FILL_BND_
+    !---------------------------------------------------------------------------
+
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    FILL_BND_ = .true.
+    if ( present(FILL_BND) ) FILL_BND_ = FILL_BND
+    call comm_collect( f, nv, size(vids), v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12 )
+#ifdef _OPENACC
+    if ( all_present( f, nv ) ) then
+       call dev_wait_multi( f, nv, vids, gid_ )
+       return
+    endif
+#endif
+    do m = 1, nv
+       if ( present(recv_dir) ) then
+          call COMM_wait_3D( f(m)%p, vids(m), FILL_BND_, gid_, recv_dir(:,m) )
+       else
+          call COMM_wait_3D( f(m)%p, vids(m), FILL_BND_, gid_ )
+       endif
+    enddo
+
+    return
+  end subroutine COMM_wait_multi
+
+  !-----------------------------------------------------------------------------
+  !> COMM_vars8_multi for the components var(:,:,:,m) of a 4-D array (e.g. the tracers)
+  subroutine COMM_vars8_multi4( var, vids, gid )
+    implicit none
+    real(RP), intent(inout), target :: var(:,:,:,:)
+    integer,  intent(in) :: vids(:)
+    integer,  intent(in), optional :: gid
+
+    integer :: gid_, m, nv
+#ifdef _OPENACC
+    type(comm_ptr3), allocatable :: f(:)
+#endif
+    !---------------------------------------------------------------------------
+
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    nv = size(vids)
+    if ( nv < 1 ) return
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       allocate( f(nv) )
+       do m = 1, nv
+          f(m)%p => var(:,:,:,m)
+       enddo
+       call dev_vars_multi( f, nv, vids, gid_ )
+       return
+    endif
+#endif
+    do m = 1, nv
+       call COMM_vars8_3D( var(:,:,:,m), vids(m), gid_ )
+    enddo
+
+    return
+  end subroutine COMM_vars8_multi4
+
+  !-----------------------------------------------------------------------------
+  !> COMM_wait_multi for the components var(:,:,:,m) of a 4-D array
+  subroutine COMM_wait_multi4( var, vids, FILL_BND, gid )
+    implicit none
+    real(RP), intent(inout), target :: var(:,:,:,:)
+    integer,  intent(in) :: vids(:)
+    logical,  intent(in), optional :: FILL_BND
+    integer,  intent(in), optional :: gid
+
+    integer :: gid_, m, nv
+    logical :: FILL_BND_
+#ifdef _OPENACC
+    type(comm_ptr3), allocatable :: f(:)
+#endif
+    !---------------------------------------------------------------------------
+
+    gid_ = 1
+    if ( present(gid) ) gid_ = gid
+    FILL_BND_ = .true.
+    if ( present(FILL_BND) ) FILL_BND_ = FILL_BND
+    nv = size(vids)
+    if ( nv < 1 ) return
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       allocate( f(nv) )
+       do m = 1, nv
+          f(m)%p => var(:,:,:,m)
+       enddo
+       call dev_wait_multi( f, nv, vids, gid_ )
+       return
+    endif
+#endif
+    do m = 1, nv
+       call COMM_wait_3D( var(:,:,:,m), vids(m), FILL_BND_, gid_ )
+    enddo
+
+    return
+  end subroutine COMM_wait_multi4
+
+  !-----------------------------------------------------------------------------
+  !> Pointers to the variables passed to COMM_vars_multi and friends
+  subroutine comm_collect( f, nv, nvids, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12 )
+    implicit none
+    type(comm_ptr3), intent(inout) :: f(COMM_MULTI_MAX)
+    integer,  intent(out) :: nv
+    integer,  intent(in)  :: nvids
+    real(RP), intent(inout), target :: v1(:,:,:)
+    real(RP), intent(inout), target, optional :: v2(:,:,:)
+    real(RP), intent(inout), target, optional :: v3(:,:,:)
+    real(RP), intent(inout), target, optional :: v4(:,:,:)
+    real(RP), intent(inout), target, optional :: v5(:,:,:)
+    real(RP), intent(inout), target, optional :: v6(:,:,:)
+    real(RP), intent(inout), target, optional :: v7(:,:,:)
+    real(RP), intent(inout), target, optional :: v8(:,:,:)
+    real(RP), intent(inout), target, optional :: v9(:,:,:)
+    real(RP), intent(inout), target, optional :: v10(:,:,:)
+    real(RP), intent(inout), target, optional :: v11(:,:,:)
+    real(RP), intent(inout), target, optional :: v12(:,:,:)
+    integer :: m
+    !---------------------------------------------------------------------------
+
+    f(1)%p => v1
+    if ( present(v2) ) f(2)%p => v2
+    if ( present(v3) ) f(3)%p => v3
+    if ( present(v4) ) f(4)%p => v4
+    if ( present(v5) ) f(5)%p => v5
+    if ( present(v6) ) f(6)%p => v6
+    if ( present(v7) ) f(7)%p => v7
+    if ( present(v8) ) f(8)%p => v8
+    if ( present(v9) ) f(9)%p => v9
+    if ( present(v10) ) f(10)%p => v10
+    if ( present(v11) ) f(11)%p => v11
+    if ( present(v12) ) f(12)%p => v12
+    nv = 0
+    do m = 1, COMM_MULTI_MAX
+       if ( .not. associated(f(m)%p) ) exit
+       nv = m
+    enddo
+    if ( nv /= nvids ) then
+       LOG_ERROR("COMM_multi",*) 'the number of variables and of vids differ: ', nv, nvids
+       call PRC_abort
+    endif
+
+    return
+  end subroutine comm_collect
+
+  !-----------------------------------------------------------------------------
   subroutine COMM_wait_3D_multiple(var, vids, FILL_BND, gid)
     implicit none
 
@@ -1095,6 +1540,13 @@ contains
     end if
 
     recv_dir_ = .true.
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       call COMM_wait_multi4( var, vids, FILL_BND, gid_ )
+       return
+    endif
+#endif
 
     vid = vids(1)
     if ( vid > ginfo(gid_)%COMM_vsize_max ) then
@@ -1175,6 +1627,13 @@ contains
     integer :: gid_
     !---------------------------------------------------------------------------
 
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       LOG_ERROR("COMM_dev",*) '2-D halo exchange of GPU-resident arrays is not implemented'
+       call PRC_abort
+    endif
+#endif
+
     gid_ = 1
     if ( present(gid) ) gid_ = gid
     if ( gid_ > COMM_gid_max ) then
@@ -1199,6 +1658,13 @@ contains
 
     integer :: gid_
     !---------------------------------------------------------------------------
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       LOG_ERROR("COMM_dev",*) '2-D halo exchange of GPU-resident arrays is not implemented'
+       call PRC_abort
+    endif
+#endif
 
     gid_ = 1
     if ( present(gid) ) gid_ = gid
@@ -1227,6 +1693,13 @@ contains
     logical :: FILL_BND_
     integer :: gid_
     !---------------------------------------------------------------------------
+
+#ifdef _OPENACC
+    if ( acc_is_present(var) ) then
+       LOG_ERROR("COMM_dev",*) '2-D halo exchange of GPU-resident arrays is not implemented'
+       call PRC_abort
+    endif
+#endif
 
     FILL_BND_ = .true.
     if ( present(FILL_BND) ) FILL_BND_ = FILL_BND
@@ -8163,5 +8636,562 @@ contains
 
     return
   end subroutine copy_boundary_2D
+
+  !-----------------------------------------------------------------------------
+  !> Start of a code region whose GPU work runs as a CUDA graph (NVHPC accx_* API; the run needs
+  !> NVCOMPILER_ACC_USE_GRAPH=1). The first GRAPH_WARMUP calls run the region directly, the next
+  !> call captures it, and later calls launch the graph: skip is then .true. and the caller skips
+  !> the region. The region must only queue GPU work on the OpenACC queue with the same arrays and
+  !> arguments on every call: no wait, no host use of device results, no host-side state that later
+  !> code needs, no halo exchange with other processes (stopped in dev_post).
+  subroutine COMM_graph_begin( id, skip )
+    implicit none
+    integer, intent(in)  :: id   !< region (1 to GRAPH_MAX)
+    logical, intent(out) :: skip !< the graph was launched: skip the region
+
+    character(len=16) :: env
+    integer           :: stat
+    !---------------------------------------------------------------------------
+
+    skip = .false.
+#ifdef _OPENACC
+    if ( id < 1 .or. id > GRAPH_MAX .or. graph_capturing /= 0 ) then
+       LOG_ERROR("COMM_graph_begin",*) 'invalid or nested graph region: ', id, graph_capturing
+       call PRC_abort
+    endif
+    if ( graph_ready(id) ) then
+       call accx_graph_launch( graph(id), acc_async_noval )
+       skip = .true.
+       return
+    endif
+    graph_calls(id) = graph_calls(id) + 1
+    if ( graph_calls(id) > GRAPH_WARMUP ) then
+       call get_environment_variable( 'NVCOMPILER_ACC_USE_GRAPH', env, status=stat )
+       if ( stat /= 0 .or. trim(env) /= '1' ) then
+          LOG_ERROR("COMM_graph_begin",*) 'CUDA graphs need NVCOMPILER_ACC_USE_GRAPH=1 in the environment'
+          call PRC_abort
+       endif
+       call accx_async_begin_capture( acc_async_noval )
+       graph_capturing = id
+    endif
+#else
+    LOG_ERROR("COMM_graph_begin",*) 'CUDA graphs need the OpenACC build'
+    call PRC_abort
+#endif
+
+    return
+  end subroutine COMM_graph_begin
+
+  !-----------------------------------------------------------------------------
+  !> End of a region started by COMM_graph_begin. After the capture the graph is launched once
+  !> (the captured work has not run yet).
+  subroutine COMM_graph_end( id )
+    implicit none
+    integer, intent(in) :: id
+    !---------------------------------------------------------------------------
+
+#ifdef _OPENACC
+    if ( graph_capturing == id ) then
+       call accx_async_end_capture( acc_async_noval, graph(id) )
+       graph_capturing = 0
+       graph_ready(id) = .true.
+       call accx_graph_launch( graph(id), acc_async_noval )
+       LOG_INFO("COMM_graph_end",*) 'captured the GPU work of graph region ', id, ' on call ', graph_calls(id)
+    endif
+#endif
+
+    return
+  end subroutine COMM_graph_end
+
+#ifdef _OPENACC
+  !-----------------------------------------------------------------------------
+  !> Device buffers for the halo exchange of GPU-resident arrays (grid gid)
+  subroutine dev_setup( gid )
+    implicit none
+    integer, intent(in) :: gid
+
+    integer :: nk, imax, jmax, d, len, me, ierr
+    integer :: i0, i1, j0, j1
+    !---------------------------------------------------------------------------
+
+    dev_dir = (/ PRC_W, PRC_E, PRC_S, PRC_N, PRC_SW, PRC_SE, PRC_NW, PRC_NE /)
+    dev_opp = (/ PRC_E, PRC_W, PRC_N, PRC_S, PRC_NE, PRC_NW, PRC_SE, PRC_SW /)
+
+    nk   = ginfo(gid)%KE - ginfo(gid)%KS + 1
+    imax = ginfo(gid)%IE - ginfo(gid)%IS + 1
+    jmax = ginfo(gid)%JE - ginfo(gid)%JS + 1
+    dev_off(1,gid) = 0
+    do d = 1, DEV_NDIR
+       select case( d )
+       case( 1, 2 )
+          dev_off(d+1,gid) = dev_off(d,gid) + nk * ginfo(gid)%IHALO * jmax
+       case( 3, 4 )
+          dev_off(d+1,gid) = dev_off(d,gid) + nk * imax * ginfo(gid)%JHALO
+       case default
+          dev_off(d+1,gid) = dev_off(d,gid) + nk * ginfo(gid)%IHALO * ginfo(gid)%JHALO
+       end select
+    enddo
+
+    call MPI_Comm_rank( ginfo(gid)%COMM_world, me, ierr )
+    dev_self(gid) = 0
+    dev_null(gid) = 0
+    do d = 1, DEV_NDIR
+       call dev_region( gid, d, .false., i0, i1, j0, j1 )
+       dev_reg(1,d,gid) = i0
+       dev_reg(2,d,gid) = j0
+       dev_reg(5,d,gid) = i1 - i0 + 1
+       call dev_region( gid, d, .true., i0, i1, j0, j1 )
+       dev_reg(3,d,gid) = i0
+       dev_reg(4,d,gid) = j0
+       if (       ginfo(gid)%PRC_next(dev_dir(d)) == me &
+            .and. ginfo(gid)%PRC_next(dev_opp(d)) == me ) dev_self(gid) = ibset( dev_self(gid), d-1 )
+       if ( ginfo(gid)%PRC_next(dev_dir(d)) == MPI_PROC_NULL ) dev_null(gid) = ibset( dev_null(gid), d-1 )
+    enddo
+    !$acc update device(dev_off(:,gid), dev_reg(:,:,gid))
+
+    dev_base(gid) = dev_nslot
+    dev_nslot = dev_nslot + ginfo(gid)%COMM_vsize_max
+
+    ! grids are registered before any exchange: the buffers are reallocated for all slots
+    if ( allocated(dev_send) ) then
+       if ( any( dev_nreq(:) > 0 ) ) then
+          LOG_ERROR("COMM_dev",*) 'grid registered while a GPU-resident exchange is in progress'
+          call PRC_abort
+       endif
+       !$acc exit data delete(dev_send, dev_recv)
+       deallocate( dev_send, dev_recv, dev_bits, dev_req, dev_nreq, dev_done, dev_deferred )
+    endif
+    len = maxval( dev_off(DEV_NDIR+1,1:gid), mask = dev_base(1:gid) >= 0 )
+    allocate( dev_send(len, dev_nslot) )
+    allocate( dev_recv(len, dev_nslot) )
+    allocate( dev_bits(dev_nslot) )
+    allocate( dev_req(2*DEV_NDIR, dev_nslot) )
+    allocate( dev_nreq(dev_nslot) )
+    allocate( dev_done(dev_nslot) )
+    allocate( dev_deferred(dev_nslot) )
+    dev_deferred(:) = .false.
+    dev_bits(:) = 0
+    dev_nreq(:) = 0
+    dev_done(:) = .false.
+    !$acc enter data create(dev_send, dev_recv)
+
+    dev_copy_ok(gid) = .true.
+    do d = 1, DEV_NDIR
+       nk = ginfo(gid)%KE - ginfo(gid)%KS + 1
+       if ( dev_reg(5,d,gid) <= 0 ) cycle
+       len = ( dev_off(d+1,gid) - dev_off(d,gid) ) / ( nk * dev_reg(5,d,gid) ) ! rows of the strip
+       if (      dev_reg(1,d,gid) < ginfo(gid)%IS .or. dev_reg(1,d,gid) + dev_reg(5,d,gid) - 1 > ginfo(gid)%IE &
+            .or. dev_reg(2,d,gid) < ginfo(gid)%JS .or. dev_reg(2,d,gid) + len - 1 > ginfo(gid)%JE ) then
+          dev_copy_ok(gid) = .false.
+       endif
+    enddo
+
+    return
+  end subroutine dev_setup
+
+  !-----------------------------------------------------------------------------
+  !> The current exchange of buffer slot is only with this process and can be a copy within the array
+  logical function dev_selfonly( gid, slot )
+    implicit none
+    integer, intent(in) :: gid, slot
+    dev_selfonly = dev_copy_ok(gid) .and. dev_bits(slot) /= 0 &
+                   .and. iand( dev_bits(slot), not( dev_self(gid) ) ) == 0
+  end function dev_selfonly
+
+  !-----------------------------------------------------------------------------
+  function dev_seqid( vid, gid ) result(seqid)
+    implicit none
+    integer, intent(in) :: vid, gid
+    integer :: seqid
+
+    if ( vid > ginfo(gid)%COMM_vsize_max ) then
+       seqid = ginfo(gid)%pseqid(vid-ginfo(gid)%COMM_vsize_max)
+    else
+       seqid = vid
+    endif
+  end function dev_seqid
+
+  !-----------------------------------------------------------------------------
+  !> Directions of the next exchange of buffer seqid: recv_dir if given, else all 8
+  subroutine dev_set_mask( gid, seqid, recv_dir )
+    implicit none
+    integer, intent(in)           :: gid, seqid
+    logical, intent(in), optional :: recv_dir(26)
+
+    integer :: d, slot
+    !---------------------------------------------------------------------------
+
+    if ( dev_base(gid) < 0 ) then
+       LOG_ERROR("COMM_dev",*) 'GPU-resident halo exchange: grid is not registered: gid = ', gid
+       call PRC_abort
+    endif
+    slot = dev_base(gid) + seqid
+    if ( ginfo(gid)%PRC_next(PRC_D) /= MPI_PROC_NULL .or. ginfo(gid)%PRC_next(PRC_U) /= MPI_PROC_NULL ) then
+       LOG_ERROR("COMM_dev",*) 'GPU-resident halo exchange does not support the vertical decomposition'
+       call PRC_abort
+    endif
+    dev_bits(slot) = 0
+    do d = 1, DEV_NDIR
+       if ( present(recv_dir) ) then
+          if ( .not. recv_dir(dev_dir(d)) ) cycle
+       endif
+       dev_bits(slot) = ibset( dev_bits(slot), d-1 )
+    enddo
+    if ( iand( dev_bits(slot), dev_null(gid) ) /= 0 ) then
+       LOG_ERROR("COMM_dev",*) 'GPU-resident halo exchange supports periodic lateral boundaries only'
+       call PRC_abort
+    endif
+
+    return
+  end subroutine dev_set_mask
+
+  !-----------------------------------------------------------------------------
+  !> Index range of the halo of direction d (recv) or of the interior strip sent for it
+  subroutine dev_region( gid, d, recv, i0, i1, j0, j1 )
+    implicit none
+    integer, intent(in)  :: gid, d
+    logical, intent(in)  :: recv
+    integer, intent(out) :: i0, i1, j0, j1
+
+    select case( d )
+    case( 1, 5, 7 ) ! W, SW, NW
+       if ( recv ) then
+          i0 = ginfo(gid)%IS - ginfo(gid)%IHALO; i1 = ginfo(gid)%IS - 1
+       else
+          i0 = ginfo(gid)%IE - ginfo(gid)%IHALO + 1; i1 = ginfo(gid)%IE
+       endif
+    case( 2, 6, 8 ) ! E, SE, NE
+       if ( recv ) then
+          i0 = ginfo(gid)%IE + 1; i1 = ginfo(gid)%IE + ginfo(gid)%IHALO
+       else
+          i0 = ginfo(gid)%IS; i1 = ginfo(gid)%IS + ginfo(gid)%IHALO - 1
+       endif
+    case default    ! S, N
+       i0 = ginfo(gid)%IS; i1 = ginfo(gid)%IE
+    end select
+
+    select case( d )
+    case( 3, 5, 6 ) ! S, SW, SE
+       if ( recv ) then
+          j0 = ginfo(gid)%JS - ginfo(gid)%JHALO; j1 = ginfo(gid)%JS - 1
+       else
+          j0 = ginfo(gid)%JE - ginfo(gid)%JHALO + 1; j1 = ginfo(gid)%JE
+       endif
+    case( 4, 7, 8 ) ! N, NW, NE
+       if ( recv ) then
+          j0 = ginfo(gid)%JE + 1; j1 = ginfo(gid)%JE + ginfo(gid)%JHALO
+       else
+          j0 = ginfo(gid)%JS; j1 = ginfo(gid)%JS + ginfo(gid)%JHALO - 1
+       endif
+    case default    ! W, E
+       j0 = ginfo(gid)%JS; j1 = ginfo(gid)%JE
+    end select
+
+    return
+  end subroutine dev_region
+
+  !-----------------------------------------------------------------------------
+  !> Pack the strips of all directions of the exchange into the send buffer (one kernel).
+  !> Element p of the buffer lies in segment d (dev_off(d) <= p < dev_off(d+1)), ordered (k, i, j).
+  subroutine dev_pack( var, gid, seqid, direct )
+    implicit none
+    real(RP), intent(inout) :: var(:,:,:)
+    integer,  intent(in) :: gid, seqid
+    logical,  intent(in), optional :: direct !< .false.: always into the send buffer
+
+    integer :: KS, nk, n, bits, slot
+    integer :: p, q, r, d, dd, ni, k, i, j
+    logical :: direct_
+    !---------------------------------------------------------------------------
+
+    KS   = ginfo(gid)%KS
+    nk   = ginfo(gid)%KE - KS + 1
+    slot = dev_base(gid) + seqid
+    bits = dev_bits(slot)
+    n    = dev_off(DEV_NDIR+1,gid)
+    direct_ = .true.
+    if ( present(direct) ) direct_ = direct
+    if ( direct_ .and. dev_selfonly( gid, slot ) ) then ! the strips straight into the halo (see dev_done)
+       !$acc parallel loop async present(var, dev_off, dev_reg) private(q, r, d, ni, k)
+       do p = 0, n-1
+          d = 1
+          !$acc loop seq
+          do dd = 2, DEV_NDIR
+             if ( p >= dev_off(dd,gid) ) d = dd
+          enddo
+          if ( btest( bits, d-1 ) ) then
+             q  = p - dev_off(d,gid)
+             ni = dev_reg(5,d,gid)
+             k  = KS + mod( q, nk )
+             r  = q / nk
+             var(k,dev_reg(3,d,gid)+mod(r,ni),dev_reg(4,d,gid)+r/ni) = var(k,dev_reg(1,d,gid)+mod(r,ni),dev_reg(2,d,gid)+r/ni)
+          endif
+       enddo
+       dev_done(slot) = .true.
+       return
+    endif
+    !$acc parallel loop async present(var, dev_send, dev_off, dev_reg) private(q, r, d, ni, k, i, j)
+    do p = 0, n-1
+       d = 1
+       !$acc loop seq
+       do dd = 2, DEV_NDIR
+          if ( p >= dev_off(dd,gid) ) d = dd
+       enddo
+       if ( btest( bits, d-1 ) ) then
+          q  = p - dev_off(d,gid)
+          ni = dev_reg(5,d,gid)
+          k  = KS + mod( q, nk )
+          r  = q / nk
+          i  = dev_reg(1,d,gid) + mod( r, ni )
+          j  = dev_reg(2,d,gid) + r / ni
+          dev_send(p+1,slot) = var(k,i,j)
+       endif
+    enddo
+
+    return
+  end subroutine dev_pack
+
+  !-----------------------------------------------------------------------------
+  !> Post the receives and sends of buffer seqid (CUDA-aware MPI on the device buffers);
+  !> directions exchanged with this process are skipped
+  subroutine dev_post( gid, seqid, packed )
+    implicit none
+    integer, intent(in) :: gid, seqid
+    logical, intent(in), optional :: packed  !< the pack kernel is known to be finished (COMM_post_multi)
+
+    integer :: d, n, cnt, rank, ierr, slot, bits
+    !---------------------------------------------------------------------------
+
+    slot = dev_base(gid) + seqid
+    bits = iand( dev_bits(slot), not( dev_self(gid) ) )
+    n = 0
+    if ( bits /= 0 .and. graph_capturing /= 0 ) then
+       LOG_ERROR("dev_post",*) 'halo exchange with another process inside the CUDA graph region ', graph_capturing, &
+                               '; switch the graph off (e.g. ATMOS_DYN_USE_GRAPH = .false. in PARAM_ATMOS_DYN)'
+       call PRC_abort
+    endif
+    if ( bits /= 0 ) then
+       if ( .not. present(packed) ) then
+          !$acc wait ! the pack kernel is asynchronous; MPI reads the buffer on another stream
+       endif
+       !$acc host_data use_device(dev_send, dev_recv)
+       do d = 1, DEV_NDIR
+          if ( .not. btest( bits, d-1 ) ) cycle
+          rank = ginfo(gid)%PRC_next(dev_dir(d))
+          cnt = dev_off(d+1,gid) - dev_off(d,gid)
+          n = n + 1
+          call MPI_Irecv( dev_recv(dev_off(d,gid)+1,slot), cnt, COMM_datatype, rank, &
+                          DEV_TAG0 + (slot-1)*DEV_NDIR + d, ginfo(gid)%COMM_world, dev_req(n,slot), ierr )
+       enddo
+       do d = 1, DEV_NDIR
+          if ( .not. btest( bits, d-1 ) ) cycle
+          rank = ginfo(gid)%PRC_next(dev_opp(d))
+          cnt = dev_off(d+1,gid) - dev_off(d,gid)
+          n = n + 1
+          call MPI_Isend( dev_send(dev_off(d,gid)+1,slot), cnt, COMM_datatype, rank, &
+                          DEV_TAG0 + (slot-1)*DEV_NDIR + d, ginfo(gid)%COMM_world, dev_req(n,slot), ierr )
+       enddo
+       !$acc end host_data
+    endif
+    dev_nreq(slot) = n
+
+    return
+  end subroutine dev_post
+
+  !-----------------------------------------------------------------------------
+  subroutine dev_wait( gid, seqid )
+    implicit none
+    integer, intent(in) :: gid, seqid
+
+    integer :: ierr, slot
+    !---------------------------------------------------------------------------
+
+    slot = dev_base(gid) + seqid
+    if ( dev_nreq(slot) > 0 ) then
+       call MPI_Waitall( dev_nreq(slot), dev_req(1:dev_nreq(slot),slot), MPI_STATUSES_IGNORE, ierr )
+    endif
+    dev_nreq(slot) = 0
+
+    return
+  end subroutine dev_wait
+
+  !-----------------------------------------------------------------------------
+  !> Unpack all directions of the exchange into the halo (one kernel); a direction exchanged
+  !> with this process is read from the send buffer
+  subroutine dev_unpack( var, gid, seqid )
+    implicit none
+    real(RP), intent(inout) :: var(:,:,:)
+    integer,  intent(in)    :: gid, seqid
+
+    integer :: KS, nk, n, bits, sbits, slot
+    integer :: p, q, r, d, dd, ni, k, i, j
+    !---------------------------------------------------------------------------
+
+    KS    = ginfo(gid)%KS
+    nk    = ginfo(gid)%KE - KS + 1
+    slot  = dev_base(gid) + seqid
+    if ( dev_done(slot) ) then ! copied at the pack
+       dev_done(slot) = .false.
+       return
+    endif
+    bits  = dev_bits(slot)
+    sbits = dev_self(gid)
+    n     = dev_off(DEV_NDIR+1,gid)
+    !$acc parallel loop async present(var, dev_send, dev_recv, dev_off, dev_reg) private(q, r, d, ni, k, i, j)
+    do p = 0, n-1
+       d = 1
+       !$acc loop seq
+       do dd = 2, DEV_NDIR
+          if ( p >= dev_off(dd,gid) ) d = dd
+       enddo
+       if ( btest( bits, d-1 ) ) then
+          q  = p - dev_off(d,gid)
+          ni = dev_reg(5,d,gid)
+          k  = KS + mod( q, nk )
+          r  = q / nk
+          i  = dev_reg(3,d,gid) + mod( r, ni )
+          j  = dev_reg(4,d,gid) + r / ni
+          if ( btest( sbits, d-1 ) ) then
+             var(k,i,j) = dev_send(p+1,slot)
+          else
+             var(k,i,j) = dev_recv(p+1,slot)
+          endif
+       endif
+    enddo
+
+    return
+  end subroutine dev_unpack
+
+
+  !-----------------------------------------------------------------------------
+  logical function all_present( f, nv )
+    implicit none
+    type(comm_ptr3), intent(in) :: f(:)
+    integer,         intent(in) :: nv
+    integer :: m
+    all_present = .true.
+    do m = 1, nv
+       if ( .not. acc_is_present(f(m)%p) ) all_present = .false.
+    enddo
+  end function all_present
+
+  !-----------------------------------------------------------------------------
+  !> Device address of a full GPU-resident 3-D variable of grid gid
+  function dev_addr( v, gid ) result( a )
+    implicit none
+    real(RP), intent(in), target :: v(:,:,:)
+    integer,  intent(in) :: gid
+    integer(c_intptr_t) :: a
+    if ( size(v,1) /= ginfo(gid)%KA .or. size(v,2) /= ginfo(gid)%IA .or. size(v,3) /= ginfo(gid)%JA &
+         .or. .not. is_contiguous(v) ) then
+       LOG_ERROR("COMM_multi",*) 'the GPU-resident exchange of several variables needs full contiguous arrays of grid ', gid
+       call PRC_abort
+    endif
+    !$acc host_data use_device(v)
+    a = transfer( c_loc(v(1,1,1)), a )
+    !$acc end host_data
+  end function dev_addr
+
+  !-----------------------------------------------------------------------------
+  !> Pack (one kernel) and post the exchange of nv GPU-resident variables
+  subroutine dev_vars_multi( f, nv, vids, gid, recv_dir, post )
+    implicit none
+    type(comm_ptr3), intent(in) :: f(:)
+    integer,         intent(in) :: nv, vids(:), gid
+    logical,         intent(in), optional :: recv_dir(:,:)
+    logical,         intent(in), optional :: post
+    integer :: seqids(nv), m
+    !---------------------------------------------------------------------------
+    do m = 1, nv
+       seqids(m) = dev_seqid( vids(m), gid )
+       if ( present(recv_dir) ) then
+          call dev_set_mask( gid, seqids(m), recv_dir(:,m) )
+       else
+          call dev_set_mask( gid, seqids(m) )
+       endif
+    enddo
+    if ( all( (/ ( dev_selfonly( gid, dev_base(gid) + seqids(m) ), m = 1, nv ) /) ) ) then
+       call dev_multi( 2, f, nv, seqids, gid ) ! the strips straight into the halo (see dev_done)
+       do m = 1, nv
+          dev_done(dev_base(gid) + seqids(m)) = .true.
+       enddo
+    else
+       call dev_multi( 0, f, nv, seqids, gid )
+       if ( present(post) ) then
+          if ( .not. post ) then  ! COMM_post_multi starts the exchange
+#ifdef SCALE_CUDA
+             call comm_dev_pack_event( 0, dev_stream )
+#endif
+             do m = 1, nv
+                dev_deferred(dev_base(gid) + seqids(m)) = .true.
+             enddo
+             return
+          endif
+       endif
+    endif
+    do m = 1, nv
+       call dev_post( gid, seqids(m) )
+    enddo
+  end subroutine dev_vars_multi
+
+  !-----------------------------------------------------------------------------
+  !> Wait for and unpack (one kernel) the exchange of nv GPU-resident variables
+  subroutine dev_wait_multi( f, nv, vids, gid )
+    implicit none
+    type(comm_ptr3), intent(in) :: f(:)
+    integer,         intent(in) :: nv, vids(:), gid
+    integer :: seqids(nv), m
+    logical :: done
+    !---------------------------------------------------------------------------
+    done = .true.
+    do m = 1, nv
+       seqids(m) = dev_seqid( vids(m), gid )
+       call dev_wait( gid, seqids(m) )
+       done = done .and. dev_done(dev_base(gid) + seqids(m))
+       dev_done(dev_base(gid) + seqids(m)) = .false.
+    enddo
+    if ( .not. done ) call dev_multi( 1, f, nv, seqids, gid )
+  end subroutine dev_wait_multi
+
+  !-----------------------------------------------------------------------------
+  !> One pack (unpack = 0), unpack (1) or copy into the halo (2) kernel for nv variables (CUDA, on the
+  !> OpenACC queue); without CUDA, the OpenACC kernels of each variable
+  subroutine dev_multi( unpack, f, nv, seqids, gid )
+    implicit none
+    integer,         intent(in) :: unpack, nv, seqids(:), gid
+    type(comm_ptr3), intent(in) :: f(:)
+#ifdef SCALE_CUDA
+    integer(c_intptr_t) :: addr(nv)
+    integer :: slots(nv), bits(nv)
+#endif
+    integer :: m
+    !---------------------------------------------------------------------------
+#ifndef SCALE_CUDA
+    do m = 1, nv
+       select case( unpack )
+       case( 0 )
+          call dev_pack( f(m)%p, gid, seqids(m), direct=.false. ) ! into the buffer (dev_wait_multi unpacks all)
+       case( 1 )
+          call dev_unpack( f(m)%p, gid, seqids(m) )
+       case( 2 )
+          call dev_pack( f(m)%p, gid, seqids(m) )                 ! straight into the halo
+       end select
+    enddo
+    return
+#else
+    do m = 1, nv
+       addr(m)  = dev_addr( f(m)%p, gid )
+       slots(m) = dev_base(gid) + seqids(m)
+       bits(m)  = dev_bits(slots(m))
+    enddo
+    !$acc host_data use_device(dev_send, dev_recv)
+    call comm_dev_multi_cuda( unpack, nv, addr, slots, bits, ginfo(gid)%KA, ginfo(gid)%IA, ginfo(gid)%KS, &
+                              ginfo(gid)%KE - ginfo(gid)%KS + 1, dev_off(DEV_NDIR+1,gid), dev_self(gid),  &
+                              dev_off(:,gid), dev_reg(:,:,gid), dev_send, dev_recv,                       &
+                              int(size(dev_send,1), 8), dev_stream )
+    !$acc end host_data
+#endif
+  end subroutine dev_multi
+#endif
 
 end module scale_comm_cartesC

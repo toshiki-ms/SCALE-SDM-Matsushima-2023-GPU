@@ -1,3 +1,4 @@
+#include "sdm_shifta.h"
 !-------------------------------------------------------------------------------
 !> module ATMOSPHERE / Physics Cloud Microphysics / SDM
 !!
@@ -147,8 +148,8 @@ contains
 
     integer :: n
     integer :: i, j, k, s, t
+    integer :: p, q, r
     real(RP_MP) :: fac_shift
-    real(RP_MP) :: p, q, r
 
     fac_shift = 1.0_RP_MP / 2.0_RP_MP ** SHIFT
 
@@ -166,9 +167,13 @@ contains
 
        if( ik(n) /= INVALID ) then
 
-          i = int(ii(n)*fac_shift + p)
-          j = int(ij(n)*fac_shift + q)
-          k = int(ik(n)*fac_shift + r)
+          ! the floor of the scaled position (exact: an integer number of 2^-SHIFT cells times
+          ! 2^-SHIFT), then the half block width as an integer. Adding the width in floating point
+          ! first rounds a position one unit below a cell boundary up to the next cell once the sum
+          ! reaches 8 (blocks of more than 8 cells).
+          i = int(floor(ii(n)*fac_shift)) + p
+          j = int(floor(ij(n)*fac_shift)) + q
+          k = int(floor(ik(n)*fac_shift)) + r
 
           index(n) = s*j + t*i + k + 1
           !index(n) = (JE-JS+1)*(IE-IS+1)*k + (IE-IS+1)*j + i + 1

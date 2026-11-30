@@ -99,6 +99,7 @@ typedef struct {
   int defmode;
 #endif
   int shared_mode;
+  int async;        // writes go to the output worker (option "async")
   char fname[256];  // used for debugging, to be deleted
 } fileinfo_t;
 
@@ -131,6 +132,162 @@ static int nvar = 0;
 static tdim_t *tdims[VAR_MAX];
 static int nt = 0;
 
+
+
+/*
+ * Output worker. For a file with the option "async=1" (not in the shared mode), file_write_data_c
+ * and file_flush_c copy their data, queue the NetCDF calls and return; one worker thread makes the
+ * calls (and the compression in HDF5) while the model goes on. NetCDF and HDF5 are used by one
+ * thread at a time: every other entry of this file first waits until the queue is empty
+ * (AIO_DRAIN), and so must other users of NetCDF (file_aio_drain_c). The calls reach NetCDF in the
+ * same order as without the worker. An error of the worker is reported by the next wait.
+ * file_aio_call_c queues a call of a function (a writer that uses NetCDF directly, as the SD history)
+ * that the worker makes in the same order; its data must stay unchanged until the next wait.
+ */
+#include <pthread.h>
+#include <string.h>
+
+#define AIO_MAX_BYTES ((size_t)1 << 30)  /* queued data beyond this: wait for the worker */
+#define AIO_STACK_BYTES ((size_t)256 << 20) /* stack of the worker (Fortran automatic arrays of a queued call) */
+
+enum { AIO_PUT_VAR1_DOUBLE, AIO_PUT_VARA, AIO_SYNC, AIO_CALL };
+
+typedef struct aio_op {
+  int kind, ncid, varid, precision;
+  size_t index[2];          /* AIO_PUT_VAR1_DOUBLE */
+  double value;
+  size_t ndims;             /* AIO_PUT_VARA */
+  size_t start[NC_MAX_VAR_DIMS], count[NC_MAX_VAR_DIMS];
+  void *data;
+  size_t bytes;
+  void (*fn)( void );       /* AIO_CALL */
+  struct aio_op *next;
+} aio_op_t;
+
+static pthread_mutex_t aio_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t aio_work = PTHREAD_COND_INITIALIZER;   /* an operation was queued */
+static pthread_cond_t aio_done = PTHREAD_COND_INITIALIZER;   /* an operation finished */
+static aio_op_t *aio_head = NULL, *aio_tail = NULL;
+static int aio_running = 0;     /* the worker is making a call */
+static int aio_started = 0;
+static size_t aio_bytes = 0;
+static int aio_status = NC_NOERR;  /* first error of the worker */
+static pthread_t aio_thread;
+
+static void *aio_worker( void *arg )
+{
+  (void)arg;
+  for (;;) {
+    aio_op_t *op;
+    int status = NC_NOERR;
+    pthread_mutex_lock(&aio_mutex);
+    while ( aio_head == NULL ) pthread_cond_wait(&aio_work, &aio_mutex);
+    op = aio_head;
+    aio_head = op->next;
+    if ( aio_head == NULL ) aio_tail = NULL;
+    aio_running = 1;
+    pthread_mutex_unlock(&aio_mutex);
+
+    switch ( op->kind ) {
+    case AIO_PUT_VAR1_DOUBLE:
+      status = nc_put_var1_double(op->ncid, op->varid, op->index, &op->value);
+      break;
+    case AIO_PUT_VARA:
+      if ( op->precision == 8 )
+        status = nc_put_vara_double(op->ncid, op->varid, op->start, op->count, (const double*)op->data);
+      else
+        status = nc_put_vara_float(op->ncid, op->varid, op->start, op->count, (const float*)op->data);
+      break;
+    case AIO_SYNC:
+      status = nc_sync(op->ncid);
+      break;
+    case AIO_CALL:
+      op->fn();
+      break;
+    }
+
+    pthread_mutex_lock(&aio_mutex);
+    if ( status != NC_NOERR && aio_status == NC_NOERR ) aio_status = status;
+    aio_running = 0;
+    aio_bytes -= op->bytes;
+    pthread_cond_broadcast(&aio_done);
+    pthread_mutex_unlock(&aio_mutex);
+    free(op->data);
+    free(op);
+  }
+  return NULL;
+}
+
+static int aio_push( aio_op_t *op )
+{
+  op->next = NULL;
+  pthread_mutex_lock(&aio_mutex);
+  if ( ! aio_started ) {
+    pthread_attr_t attr;
+    int ok = pthread_attr_init(&attr) == 0
+          && pthread_attr_setstacksize(&attr, AIO_STACK_BYTES) == 0
+          && pthread_create(&aio_thread, &attr, aio_worker, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if ( ! ok ) {
+      pthread_mutex_unlock(&aio_mutex);
+      fprintf(stderr, "Error: cannot start the output worker thread\n");
+      return ERROR_CODE;
+    }
+    aio_started = 1;
+  }
+  while ( aio_bytes + op->bytes > AIO_MAX_BYTES && ( aio_head != NULL || aio_running ) )
+    pthread_cond_wait(&aio_done, &aio_mutex);
+  if ( aio_tail ) aio_tail->next = op; else aio_head = op;
+  aio_tail = op;
+  aio_bytes += op->bytes;
+  pthread_cond_signal(&aio_work);
+  pthread_mutex_unlock(&aio_mutex);
+  return SUCCESS_CODE;
+}
+
+/* Wait until the worker has made every queued call; the first error of the worker, if any. */
+int file_aio_drain_c( void )
+{
+  int status;
+  if ( ! aio_started ) return SUCCESS_CODE;
+  pthread_mutex_lock(&aio_mutex);
+  while ( aio_head != NULL || aio_running ) pthread_cond_wait(&aio_done, &aio_mutex);
+  status = aio_status;
+  aio_status = NC_NOERR;
+  pthread_mutex_unlock(&aio_mutex);
+  if ( status != NC_NOERR ) {
+    fprintf(stderr, "Error: in the output worker: %s\n", nc_strerror(status));
+    return ERROR_CODE;
+  }
+  return SUCCESS_CODE;
+}
+
+#define AIO_DRAIN { int aio_ret_ = file_aio_drain_c(); if ( aio_ret_ != SUCCESS_CODE ) return aio_ret_; }
+
+static aio_op_t *aio_new( int kind, int ncid, int varid )
+{
+  aio_op_t *op = (aio_op_t*) calloc(1, sizeof(aio_op_t));
+  op->kind = kind;
+  op->ncid = ncid;
+  op->varid = varid;
+  return op;
+}
+
+int file_aio_call_c( void (*fn)( void ) )
+{
+  aio_op_t *op = aio_new(AIO_CALL, 0, 0);
+  op->fn = fn;
+  return aio_push(op);
+}
+
+static int aio_put_var1_double( int ncid, int varid, const size_t *index, size_t n, double value )
+{
+  aio_op_t *op = aio_new(AIO_PUT_VAR1_DOUBLE, ncid, varid);
+  size_t i;
+  for (i=0; i<n; i++) op->index[i] = index[i];
+  op->value = value;
+  return aio_push(op);
+}
 
 static inline int file_enddef( const int fid, const int ncid ) // (in)
 {
@@ -172,6 +329,7 @@ int file_open_c(       int  *fid,      // (out)
 		 const int   mode,     // (in)
 		 const int   icomm )   // (in)
 {
+  AIO_DRAIN
   int ncid;
   int len;
   int shared_mode;
@@ -239,6 +397,7 @@ int file_open_c(       int  *fid,      // (out)
   files[nfile] = (fileinfo_t*) malloc(sizeof(fileinfo_t));
   files[nfile]->ncid = ncid;
   files[nfile]->deflate_level = DEFAULT_DEFLATE_LEVEL;
+  files[nfile]->async = 0;
 #if defined(NETCDF3) || defined(PNETCDF)
   if ( mode == File_FWRITE )
     files[nfile]->defmode = 1;
@@ -260,6 +419,7 @@ int file_get_dim_length_c(       int  *len,     // (out)
 			   const char *dimname) // (in)
 			       
 {
+  AIO_DRAIN
   int ncid, dimid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -291,6 +451,10 @@ int file_set_option_c( const int   fid,      // (in)
     if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
     files[fid]->deflate_level = atoi(val);
     return SUCCESS_CODE;
+  } else if ( strcmp(key, "async") == 0 ) {
+    if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
+    files[fid]->async = atoi(val) != 0 && ! files[fid]->shared_mode;
+    return SUCCESS_CODE;
   } else {
     return ERROR_CODE;
   }
@@ -299,6 +463,7 @@ int file_set_option_c( const int   fid,      // (in)
 int file_get_nvars_c(       int *nvars, // (out)
 		      const int  fid)   // (in)
 {
+  AIO_DRAIN
   int ncid;
   int ndims, ngatts, unlimdim;
 
@@ -318,6 +483,7 @@ int file_get_varname_c(       char *name, // (out)
 			const int   vid,  // (in)
 			const int   len ) // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   char buf[MAX_NC_NAME+1];
   int i;
@@ -344,6 +510,7 @@ int file_get_datainfo_c(       datainfo_t *dinfo,   // (out)
 			 const int         step,    // (in)
 			 const bool        suppress)// (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   nc_type xtype;
   int rank;
@@ -637,6 +804,7 @@ int file_get_step_size_c( int        *len,     // (out)
 			  const int   fid,     // (in)
 			  const char *varname) // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
 
   int dimids[RANK_MAX], uldims[NC_MAX_DIMS], tdim;
@@ -695,6 +863,7 @@ int file_read_data_c(       void       *var,       // (out)
 		      const int        *start,    // (in)
 		      const int        *count )   // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   int rank;
   int i;
@@ -861,6 +1030,7 @@ int file_get_attribute_text_c(       char *value,    // (out)
 			       const bool  suppress, // (in)
 			       const int   len)      // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
 
@@ -908,6 +1078,7 @@ int file_get_attribute_int_c(       int  *value,    // (out)
 			      const bool  suppress, // (in)
 			      const int   len)      // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
 
@@ -951,6 +1122,7 @@ int file_get_attribute_float_c(       float *value,    // (out)
 				const bool   suppress, // (in)
 				const int    len)      // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
 
@@ -994,6 +1166,7 @@ int file_get_attribute_double_c(       double *value,    // (out)
 				 const bool    suppress, // (in)
 				 const int     len)      // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
 
@@ -1035,6 +1208,7 @@ int file_set_attribute_text_c( const int   fid,   // (in)
 			       const char *key,   // (in)
 			       const char *val)   // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
   int attid;
@@ -1077,6 +1251,7 @@ int file_set_attribute_int_c( const int   fid,   // (in)
 			      const int  *value, // (in)
 			      const int   len )  // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
   int attid;
@@ -1120,6 +1295,7 @@ int file_set_attribute_float_c( const int    fid,   // (in)
 				const float *value, // (in)
 				const int    len )  // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
   int attid;
@@ -1162,6 +1338,7 @@ int file_set_attribute_double_c( const int     fid,   // (in)
 				 const double *value, // (in)
 				 const int     len )  // (in)
 {
+  AIO_DRAIN
   int ncid;
   int varid;
   int attid;
@@ -1197,6 +1374,7 @@ int file_set_attribute_double_c( const int     fid,   // (in)
 int file_add_associatedvariable_c( const int   fid,   // (in)
 				   const char *vname) // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   int ret;
 
@@ -1221,6 +1399,7 @@ int file_set_tunits_c( const int   fid,         // (in)
 		       const char *time_units, // (in)
 		       const char *calendar)   // (in)
 {
+  AIO_DRAIN
   strcpy(files[fid]->time_units, time_units);
   strcpy(files[fid]->calendar, calendar);
 
@@ -1237,6 +1416,7 @@ int file_put_axis_c( const int  fid,        // (in)
 		     const int   size,       // (in)
 		     const int   precision)  // (in)
 {
+  AIO_DRAIN
   int ncid, dimid, varid;
   nc_type xtype = -1;
   int ret;
@@ -1285,6 +1465,7 @@ int file_def_axis_c( const int   fid,      // (in)
 		     const int   dim_size, // (in)
 		     const int   bounds)   // (in)
 {
+  AIO_DRAIN
   int ncid, dimid, varid;
   nc_type xtype = -1;
   int dimids[2];
@@ -1348,6 +1529,7 @@ int file_write_axis_c( const int     fid,       // (in)
 		       const int *start,     // (in)
 		       const int *count)     // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   int ret;
   MPI_Offset start_[1], count_[1];
@@ -1397,6 +1579,7 @@ int file_put_associatedcoordinate_c( const int    fid,       // (in)
 				     const void  *val,       // (in)
 				     const int    precision) // (in)
 {
+  AIO_DRAIN
   int ncid, *dimids, varid;
   nc_type xtype = -1;
   int i;
@@ -1448,6 +1631,7 @@ int file_def_associatedcoordinate_c( const int    fid,       // (in)
 				     const int    ndims,     // (in)
 				     const int    dtype)     // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   nc_type xtype = -1;
   int i;
@@ -1498,6 +1682,7 @@ int file_write_associatedcoordinate_c( const int   fid,       // (in)
 				       const int  *start,     // (in)
 				       const int  *count)     // (in)
 {
+  AIO_DRAIN
   int ncid, varid;
   int ret;
   MPI_Offset start_[ndims], count_[ndims];
@@ -1552,6 +1737,7 @@ int file_add_variable_c(       int    *vid,     // (out)
 			 const double  tint,    // (in)
 			 const bool    tavg)    // (in)
 {
+  AIO_DRAIN
   int ncid, varid, acid, *acdimids;
   int dimids[NC_MAX_DIMS], dimid;
   char tname[File_HSHORT+1];
@@ -1810,6 +1996,7 @@ int file_add_variable_c(       int    *vid,     // (out)
 
 int file_enddef_c( const int fid ) // (in)
 {
+  AIO_DRAIN
   int ncid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -1821,6 +2008,7 @@ int file_enddef_c( const int fid ) // (in)
 
 int file_redef_c( const int fid ) // (in)
 {
+  AIO_DRAIN
   int ncid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -1833,6 +2021,7 @@ int file_redef_c( const int fid ) // (in)
 int file_attach_buffer_c( const int     fid,         // (in)
 			  const int64_t buf_amount ) // (in)
 {
+  AIO_DRAIN
   int ncid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -1846,6 +2035,7 @@ int file_attach_buffer_c( const int     fid,         // (in)
 
 int file_detach_buffer_c( const int fid ) // (in)
 {
+  AIO_DRAIN
   int ncid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -1863,6 +2053,9 @@ int file_flush_c( const int fid ) // (in)
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
   ncid = files[fid]->ncid;
+
+  if ( files[fid]->async ) return aio_push(aio_new(AIO_SYNC, ncid, 0));
+  AIO_DRAIN
 
   if ( files[fid]->shared_mode )
     CHECK_PNC_ERROR( ncmpi_wait_all(ncid, NC_REQ_ALL, NULL, NULL) )
@@ -1888,6 +2081,7 @@ int file_write_data_c( const int     fid,       // (in)
 
   if ( vars[vid] == NULL ) return ALREADY_CLOSED_CODE;
   ncid = vars[vid]->ncid;
+  if ( ! files[fid]->async ) AIO_DRAIN
 
   if ( ndims != vars[vid]->ndims ) {
     fprintf(stderr, "Error: at line %d in %s\n", __LINE__, __FILE__);
@@ -1895,6 +2089,9 @@ int file_write_data_c( const int     fid,       // (in)
     return ERROR_CODE;
   }
 
+#if defined(NETCDF3) || defined(PNETCDF)
+  if ( files[fid]->defmode == 1 ) AIO_DRAIN
+#endif
   ret = file_enddef(fid, ncid);
   if ( ret != SUCCESS_CODE ) return ret;
 
@@ -1917,6 +2114,17 @@ int file_write_data_c( const int     fid,       // (in)
         CHECK_PNC_ERROR( ncmpi_put_var1_double_all(ncid, vars[vid]->t->bndsid, index, &t_start ) )
         index[1] = 1;
         CHECK_PNC_ERROR( ncmpi_put_var1_double_all(ncid, vars[vid]->t->bndsid, index, &t_end ) )
+      } else if ( files[fid]->async ) {
+        size_t index[2];
+        index[0] = vars[vid]->t->count;
+        ret = aio_put_var1_double(ncid, vars[vid]->t->varid, index, 1, t_end);
+        if ( ret != SUCCESS_CODE ) return ret;
+        index[1] = 0;
+        ret = aio_put_var1_double(ncid, vars[vid]->t->bndsid, index, 2, t_start);
+        if ( ret != SUCCESS_CODE ) return ret;
+        index[1] = 1;
+        ret = aio_put_var1_double(ncid, vars[vid]->t->bndsid, index, 2, t_end);
+        if ( ret != SUCCESS_CODE ) return ret;
       } else {
         size_t index[2];
         index[0] = vars[vid]->t->count;
@@ -1970,6 +2178,28 @@ int file_write_data_c( const int     fid,       // (in)
     }
   }
 
+  if ( files[fid]->async ) {  // copy the data and queue the write
+    aio_op_t *op;
+    size_t i, n = 1;
+    if ( precision != 8 && precision != 4 ) {
+      fprintf(stderr, "unsupported data precision: %d\n", precision);
+      return ERROR_CODE;
+    }
+    if ( vars[vid]->ndims_t > NC_MAX_VAR_DIMS ) return ERROR_CODE;
+    op = aio_new(AIO_PUT_VARA, ncid, varid);
+    op->precision = precision;
+    op->ndims = vars[vid]->ndims_t;
+    for (i=0; i<op->ndims; i++) {
+      op->start[i] = vars[vid]->start[i];
+      op->count[i] = vars[vid]->count[i];
+      n *= op->count[i];
+    }
+    op->bytes = n * (size_t)precision;
+    op->data = malloc(op->bytes > 0 ? op->bytes : 1);
+    memcpy(op->data, var, op->bytes);
+    return aio_push(op);
+  }
+
   switch (precision) {
   case 8:
     if ( files[fid]->shared_mode )
@@ -1999,6 +2229,7 @@ int file_write_data_c( const int     fid,       // (in)
 int file_close_c( const int  fid,    // (in)
 		  const bool abort ) // (in)
 {
+  AIO_DRAIN
   int ncid;
   int i;
 
