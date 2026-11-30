@@ -243,6 +243,27 @@ For grid conversion, IMAX, JMAX should be a multiple of PRC_NUM_XL and PRC_NUM_Y
 
 For simplicity, we nullified terrain-following coordinates and explicit numerical diffusion. As a result, there is currently no guarantee that this model will run for other cases. Additionally, due to modifications made for 3D domain decomposition, the history item for certain variables might not be computed. Variables such as RHOT and QV are output as perturbations from the reference state.
 
+## GPU version
+
+The model also runs on NVIDIA GPUs. It was tested on Miyabi-G, the GPU nodes of the Miyabi supercomputer at JCAHPC (University of Tsukuba and the University of Tokyo; one NVIDIA GH200 per node), with the NVIDIA HPC SDK 25.9 and CUDA-aware MPI.
+The dynamics and physics use OpenACC, with CUDA C for the most expensive parts, and the SDM is rewritten in CUDA C (contrib/SDM/gpu).
+The numerical methods are unchanged, and the CPU version can still be built from the same source.
+Requirements, build and run instructions, namelist options, verification and performance are described in doc/GPU_PORT.md.
+
+```
+export SCALE_SYS=Linux64-nvidia
+export SCALE_ENABLE_OPENACC=T  # dynamics and physics in OpenACC
+export SCALE_ENABLE_CUDA=T     # CUDA C parts, including the SDM on the GPU
+cd ~/scale-rm/test/case/matsu2023-sdm/SCMS/50m_sdm
+make -j 16
+```
+
+| Case | Config files used on Miyabi-G (CPU / GPU version) |
+|---|---|
+| warm bubble | warmbubble/{init,run}.miyabi-{cpu,gpu}.conf |
+| SCMS 50 m | SCMS/50m_sdm/{init,run}.miyabi-{cpu,gpu}.conf |
+| BOMEX 50 m | shallowcloud/bomex-50m/{init,run}.miyabi-{cpu,gpu}.conf |
+
 ## Adiabatic parcel model
 
 To run the adiabatic parcel model, copy the directory ~/parcel from from supplement-matsu2022/Adiabatic_parcel_model to ~/scalelib/test/analysis.

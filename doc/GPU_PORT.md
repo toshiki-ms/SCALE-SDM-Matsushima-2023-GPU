@@ -1,0 +1,236 @@
+# GPU version of SCALE-SDM
+
+This version of the SCALE-SDM of Matsushima et al. (2023, GMD 16, 6211–6245; Zenodo 8103369) runs on NVIDIA GPUs.
+The numerical methods are those of the paper.
+During the time integration, all computation is done on the GPU; the CPU only launches GPU work, calls MPI and writes files.
+The CPU version (OpenMP, including A64FX) can still be built from the same source.
+
+The GPU version was developed and tested on Miyabi-G, the GPU nodes of the Miyabi supercomputer operated by JCAHPC
+(Joint Center for Advanced High Performance Computing, University of Tsukuba and the University of Tokyo).
+Each Miyabi-G node has one NVIDIA GH200 Grace Hopper Superchip.
+
+## 1. Overview
+
+### What runs on the GPU
+
+The GPU version covers the schemes used by the three cases of the paper (warm bubble, SCMS, BOMEX):
+
+- dynamics: HEVE with RK4 short time steps and UD5;
+- tracer advection: RK3WS2002 with FCT;
+- turbulence: Smagorinsky;
+- microphysics: SDM with real-number positions (Kessler is also available, for testing);
+- the user modules of these cases (surface fluxes, large-scale forcing, radiation).
+
+Other schemes have not been ported (see Limitations).
+
+### Design
+
+- The dynamics and physics are the original Fortran code with OpenACC directives.
+- The most expensive parts are written in CUDA C and work directly on the arrays that OpenACC keeps on the GPU:
+  - one RK4 stage of the short time step;
+  - Smagorinsky turbulence and its tendencies;
+  - packing and unpacking of halos;
+  - hydrostatic pressure;
+  - the reductions of the value checks.
+- The SDM is rewritten in CUDA C (`contrib/SDM/gpu/sdm_gpu.cu`). It follows the steps and formulas of the CPU version, with a data layout suited to the GPU.
+- The model state stays in GPU memory. Data are copied to the CPU only when the CPU needs them: for output, or when a value check finds an invalid value.
+- GPU work is queued asynchronously, so the CPU does not wait for the GPU within a time step.
+
+### Builds
+
+The CUDA C parts work on the arrays that OpenACC placed on the GPU, and run on the same stream as OpenACC.
+Therefore CUDA cannot be used without OpenACC; for example, there is no build with the dynamics on the CPU and the SDM on the GPU.
+
+| Build | Settings | Dynamics and physics | SDM |
+|---|---|---|---|
+| CPU | `SCALE_ENABLE_OPENMP=T` | CPU | CPU |
+| OpenACC | `SCALE_ENABLE_OPENACC=T` | GPU (OpenACC only) | CPU |
+| GPU | `SCALE_ENABLE_OPENACC=T`, `SCALE_ENABLE_CUDA=T` | GPU (OpenACC and CUDA C) | GPU with `SDM_GPU_run = .true.`, otherwise CPU |
+
+Use the GPU build for production runs.
+The OpenACC build is meant for comparisons and debugging.
+It is slower, because for example the CPU waits for the value checks in every step.
+When the SDM runs on the CPU in a GPU-enabled build, the fluid fields are copied to the CPU before the SDM, and the tendencies are copied back after it.
+
+## 2. Requirements
+
+| Item | Tested with |
+|---|---|
+| NVIDIA GPU of compute capability 9.0 (Hopper) | GH200 (Miyabi-G) |
+| NVIDIA HPC SDK (`nvfortran`, `nvcc`) | 25.9 (CUDA 13.0) |
+| CUDA-aware MPI | HPC-X 2.24 (Open MPI 4.1) bundled with the HPC SDK |
+| netCDF-C, netCDF-Fortran | 4.9.2, 4.6.1 |
+| Optional: HDF5 1.10 or later and libdeflate (multithreaded compression of SD restart files) | HDF5 1.14.6 |
+
+The target GPU is set by `-gpu=cc90` in `FFLAGS_OPENACC` (`sysdep/Makedef.Linux64-nvidia`) and by `-arch=sm_90` in `NVCCFLAGS` (`Mkinclude`; can be overridden from the environment).
+Other GPUs have not been tested.
+
+## 3. Build
+
+```
+export SCALE_SYS=Linux64-nvidia
+export SCALE_ENABLE_OPENACC=T          # OpenACC (the OpenACC and GPU builds do not use OpenMP)
+export SCALE_ENABLE_CUDA=T             # CUDA C parts, including the SDM on the GPU
+export SCALE_NETCDF_INCLUDE="-I$(nc-config --includedir) -I$(nf-config --includedir)"
+export SCALE_NETCDF_LIBS="$(nf-config --flibs) $(nc-config --libs)"
+# optional, for the multithreaded compression of SD restart files
+# export SCALE_HDF5_INCLUDE="-I<hdf5>/include"
+# export SCALE_HDF5_LIBS="-L<hdf5>/lib -lhdf5 -ldeflate -lpthread"
+cd scale-rm/test/case/matsu2023-sdm/SCMS/50m_sdm
+make -j 16
+```
+
+- On Miyabi-G, the modules are `nvidia/25.9 nv-hpcx/25.9 netcdf/4.9.2 netcdf-fortran/4.6.1`.
+- For the CPU version, set `SCALE_ENABLE_OPENMP=T` instead of `SCALE_ENABLE_OPENACC` and `SCALE_ENABLE_CUDA`. For the OpenACC version, leave out `SCALE_ENABLE_CUDA`.
+- All builds install into the same `lib/` and `include/`, so build each version in its own copy of the source tree.
+- Build each case in its directory: `warmbubble`, `SCMS/50m_sdm`, `shallowcloud/bomex-50m`.
+
+## 4. Run
+
+- Run one MPI process per GPU.
+- Each case directory has the configuration files of the paper (`init.conf`, `run.conf`, written for A64FX) and the files used on Miyabi-G:
+  `init.miyabi-cpu.conf`, `run.miyabi-cpu.conf` (CPU version on the Grace CPU), `init.miyabi-gpu.conf`, `run.miyabi-gpu.conf` (GPU version).
+  The header of each of these files lists its differences from the A64FX file (process layout, no Fujitsu-specific settings, GPU options); use them as a starting point on other systems.
+- The GPU files run the SDM on the GPU (`SDM_GPU_run = .true.`) and write the history with an output thread (`netcdf:async=1`).
+  `SCMS/50m_sdm/run.miyabi-gpu.conf` runs on 4 GPUs (2×2 processes).
+- SDM blocks (`nbx`, `nby`) may span at most 16 cells in each horizontal direction.
+  The SD history stores positions as 16-bit integers relative to the block centre (4096 per cell), so larger blocks overflow.
+  This holds for the CPU version as well.
+  For example, SCMS 50 m on one GPU (one process, `IMAX = JMAX = 200`) needs `nbx = 20`, `nby = 40`.
+
+## 5. Namelist items added for the GPU
+
+| Namelist | Item | Default | Meaning |
+|---|---|---|---|
+| `PARAM_ATMOS_PHY_MP_SDM_gpu` | `SDM_GPU_run` | `.false.` | Run the SDM on the GPU, with the super-droplets kept in GPU memory |
+| | `SDM_GPU_check` | `.false.` | Check mode: each SDM process of the CPU version is also computed on the GPU from the same input, and the differences are written to the LOG |
+| | `SDM_GPU_seed` | | Seed of the Philox random numbers of the GPU SDM |
+| `ATMOS_DYN_TSTEP_SHORT_FVM_HEVE` | `USE_CUDA` | `.true.` in the GPU build | CUDA C version of the short time step |
+| | `CHECK_CUDA` | `.false.` | Compute every stage with the OpenACC version as well, and write the differences to the LOG |
+| | `OVERLAP_CUDA` | `.true.` | With MPI neighbours, compute the halo strips first and overlap their exchange with the rest of the stage |
+| `PARAM_ATMOS_PHY_TB_SMG` | `ATMOS_PHY_TB_SMG_use_cuda` | `.true.` in the GPU build | CUDA C version of the Smagorinsky scheme |
+| | `ATMOS_PHY_TB_SMG_check_cuda` | `.false.` | Write the differences to the OpenACC version to the LOG |
+| `PARAM_ATMOS_DYN` | `ATMOS_DYN_USE_GRAPH` | `.false.` | Run each call of the dynamics as a CUDA graph. Needs the environment variable `NVCOMPILER_ACC_USE_GRAPH=1` and one process in each horizontal direction |
+| `PARAM_FILE_HISTORY` | `netcdf:async=1` in `FILE_HISTORY_OPTIONS` | not set | Write the history with an output thread, overlapped with the computation |
+| `PARAM_FILE_PARTICLE` | `FILE_PARTICLE_PARALLEL_CHUNKS` | `.true.` when built with HDF5 | Compress and decompress SD restart files with several threads |
+
+The items that need CUDA C (`SDM_GPU_run`, `SDM_GPU_check`, `USE_CUDA`, `CHECK_CUDA`, `ATMOS_PHY_TB_SMG_use_cuda`, `ATMOS_PHY_TB_SMG_check_cuda`) stop the model with a message when they are set to `.true.` in a build without `SCALE_ENABLE_CUDA`.
+
+## 6. Implementation
+
+| Part | Method | Main files |
+|---|---|---|
+| Data on the GPU | Prognostic and diagnostic variables, tendencies, grid, metrics and constants are placed on the GPU with `enter data`. Local work arrays are kept on the GPU between calls (`allocatable, save`), because allocating and freeing them on every call makes NVHPC wait for the asynchronous kernels | `mod_atmos_vars.F90`, the other `*_vars.F90`, grid and constant modules |
+| Asynchronous execution | Compute and data constructs that use only GPU data have `async`. The OpenACC queue is placed on the stream of the synchronous operations, so the GPU executes the work in program order. The CUDA kernels are launched on the same stream | all ported routines; `scale_comm_cartesC.F90` (`COMM_setup`) |
+| Halo exchange | Halos of arrays on the GPU are packed on the GPU, sent with CUDA-aware MPI and unpacked on the GPU. All directions are handled by one kernel; directions whose neighbour is the same process are copied directly. In the GPU build, up to 32 variables are packed by one CUDA kernel; the OpenACC build handles one variable per kernel | `scale_comm_cartesC.F90`, `scale_comm_cartesC_cuda.cu` |
+| Dynamics | The large time step, tracer advection, FCT, UD1 and UD5 use OpenACC. One RK4 stage of the short time step is one CUDA kernel (one thread per grid point and variable; face fluxes are computed where they are used) | `scalelib/src/atmos-rm/dynamics/*`, `scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu` |
+| Turbulence and diagnostics | The Smagorinsky scheme and its tendencies are four CUDA kernels. Hydrostatic pressure (`get_phyd`) is a CUDA kernel with one warp per column. Other diagnostics, saturation and thermodynamics use OpenACC | `scale_atmos_phy_tb_smg_cuda.cu`, `scale_atmos_diagnostic_cuda.cu`, `scalelib/src/atmosphere/common/*` |
+| Checks without waiting | Range checks, CFL check and the statistics of W, U, V are computed by two-stage CUDA reductions, copied asynchronously to pinned host memory and evaluated at the end of the step. The OpenACC build evaluates them at once with OpenACC reductions. Surface precipitation and time-averaged 2-D history items are computed on the GPU | `mod_atmos_vars.F90`, `scale_statistics.F90`, `scale_statistics_cuda.cu`, `scale_file_history.F90` |
+| SDM | Super-droplet attributes are kept on the GPU as a structure of arrays. Motion (RK2, terminal velocity), condensation (Newton iteration per super-droplet), coalescence (list of cloudy cells, one warp per cell, Philox random numbers), boundary conditions, exchange with neighbouring processes (CUDA-aware MPI) and a stable radix sort by cell (cub). The coupling with the fluid (velocities, condensation coefficients, tendencies) is an OpenACC version of the formulas of the CPU version | `contrib/SDM/gpu/sdm_gpu.cu`, `contrib/SDM/sdm_gpu.F90`, `contrib/SDM/scale_atmos_phy_mp_sdm.F90` |
+| SDM output | Grid quantities (QC, QR, NC, SND, ...) are summed per cell on the GPU. For the SD history, the super-droplets to be written are selected on the GPU and copied in the block order of the CPU version. All super-droplets are copied to the CPU layout only for restart files | `sdm_gpu.cu`, `scale_atmos_phy_mp_sdm.F90`, `sdm_file.F90` |
+| File output | netCDF writes are queued to an output thread (`netcdf:async=1`). The SD history is written by the same thread | `scale_file_netcdf.c`, `scale_file.F90` |
+| SD restart files | Optional multithreaded compression with direct HDF5 chunk I/O | `contrib/SDM/sdm_h5chunk.c`, `sdm_file.F90` |
+| Build | `SCALE_ENABLE_CUDA=T` compiles the `.cu` files with `nvcc` into the same libraries and defines the macro `SCALE_CUDA` for the Fortran code | `Mkinclude`, `scalelib/src/Makefile`, `contrib/SDM/Makefile` |
+
+Changes to the original code that also concern the CPU version:
+
+- `sdm_idutil.f90`: with SDM blocks of more than 8 cells, single-precision rounding put a super-droplet just below a cell boundary into the next cell, which led to a NaN radius. The cell index is now computed exactly.
+- `sdm_shifta.h`: a replacement for `SHIFTA`, which nvfortran does not provide.
+- `scale_prof.F90`: a Fortran interface to the Fujitsu Power API (`module pwrf`), for systems that provide only the C library `libpwr`.
+- `shallowcloud/bomex-50m/Makefile`: a build directory for BOMEX (the relative paths of `shallowcloud/bomex-2m/Makefile` do not match its location).
+
+## 7. Verification
+
+| Compared | Result | Test |
+|---|---|---|
+| GPU version and CPU version | Equal within rounding and random-number differences; compared statistically | Check mode; warm bubble ensembles with 4 random seeds; BOMEX with 8 SDs per cell for 1 h (cloud statistics) |
+| OpenACC version and CPU version (SDM on the CPU in both) | Differences of about 1e-7 of the maximum after 50 s | Warm bubble, CPU version with one thread (same SDM random numbers) |
+| CPU version: original and modified code | Bitwise identical with nvfortran. With the Fujitsu compiler (`-Kfast`), differences of about 1e-8 of the maximum after 50 s (RHOT and QHYD_sd identical) | Warm bubble, same number of threads; SCMS and BOMEX also run on A64FX |
+| GPU version: repeated runs, number of processes per GPU, SD tracking on or off, `COMM_USE_MPI_PC` on or off | Bitwise identical | Warm bubble, BOMEX, SCMS |
+
+Reasons why the GPU and CPU versions are not bitwise identical:
+
+- fused multiply-adds (FMA) are used in different places;
+- random numbers: the CPU version uses Mersenne Twister streams per OpenMP thread, the GPU version a counter-based Philox generator;
+- the Newton iteration of condensation stops on the largest residual of a block in the CPU version and per super-droplet in the GPU version;
+- with periodic boundaries inside one process, the GPU version moves super-droplets in place, so their order within a cell differs.
+
+Results of the check mode (warm bubble, 128 SDs per cell):
+
+- motion: more than 99.9% of the positions are identical; the others differ by 1 or 2 units of 2^-21 cell;
+- condensation: the relative difference of the radii is below 1e-4;
+- the warm bubble ensembles of the two versions overlap in cloud water and rain water.
+
+The CPU version has random-number streams per process and OpenMP thread, so, as in the original code, its results depend on the domain decomposition and the number of threads.
+The results of the GPU version also depend on the domain decomposition, but not on how the processes are distributed over GPUs.
+
+## 8. Comparison with the figures of the paper
+
+The figures below compare results of the GPU version with figures of the paper (A64FX).
+The two versions use different random numbers and round differently, so the comparison is statistical, not bitwise.
+The images from the paper are from Matsushima et al. (2023) and its supplement (https://doi.org/10.5281/zenodo.8103378), both CC BY 4.0.
+The scripts are in `doc/figs` (Python with NumPy, netCDF4, xarray, dask and Matplotlib).
+In Figs. 6 and 9 the GPU panels are drawn with the panel sizes and positions of the published figure (`--layout paper`), so that both line up.
+
+### Warm bubble: liquid water content (Fig. 7 of the paper)
+
+![Warm bubble LWC](figs/fig7_warmbubble_lwc.png)
+
+Horizontally averaged LWC.
+Left: the SDM-new128 run of the paper on A64FX (history files of the supplement).
+Right: the GPU version with the same settings (`warmbubble/run.miyabi-gpu.conf`, 1×4 processes).
+`plot_fig7.py` computes the LWC as `plot-qhyd.py` of the supplement does.
+
+### Warm bubble: super-droplet tracking (Fig. 6 of the paper, CVI-2)
+
+![Warm bubble tracking](figs/fig6_warmbubble_tracking.png)
+
+Positions of the super-droplets at 600 s and 1200 s, coloured by their initial y coordinate in bands of 250 m.
+Top: the CVI-2 row of Fig. 6 (image `Tracking/label-Y.png` of the supplement).
+Bottom: the GPU version with `warmbubble/tracking/run.conf`, `SDM_DCI_Order = 2` and `SDM_GPU_run = .true.` (the GPU version supports CVI-2 only), drawn by `plot_fig6.py`.
+
+### SCMS: CFADs (Fig. 9 of the paper, top row)
+
+![SCMS CFAD](figs/fig9_scms_cfad.png)
+
+Contoured frequency by altitude diagrams of the cloud droplet number concentration, the LWC, and the mean and standard deviation of the radius.
+Top: the top row of Fig. 9 (SDM128, α = 1.0, t = 6600 s).
+Bottom: the 4-node GPU run of Performance at t = 6360 s.
+The paper takes the snapshot when the cloud top first almost reaches its local maximum; in the GPU run this happens at 6360 s (5.2 km; `cloud_top.py`).
+The script of the paper was not published, so `plot_fig9.py` follows the definitions in the text of the paper:
+- the variables of a cell are statistics of the super-droplets in that cell;
+- white lines are the quartiles at each height;
+- black lines are the adiabatic CDNC and LWC (Eq. 6 of Eytan et al., 2021, ACP 21, 16203).
+The choices that the paper does not state (most undiluted cells, cloud base) are given in the script; the adiabatic lines may therefore differ slightly from those of the paper.
+
+## 9. Performance
+
+SCMS 50 m with the size of the paper: 200×200×160 grid points, 128 SDs per cell (7.17×10⁸ SDs), 10800 s (54000 steps), history every 60 s.
+
+| System | Node hours | Elapsed time | Energy |
+|---|---|---|---|
+| A64FX (FX1000), 2 nodes, from the paper | 12.4 (boost) – 13.0 | 6.2 – 6.5 h | 1.5 – 1.8 kWh |
+| GH200, 1 GPU | 1.16 (10.7 – 11.2 times less) | 4163 s (5.4 – 5.6 times shorter) | about 0.8 kWh |
+| GH200, 4 nodes | 1.43 (8.7 – 9.1 times less) | 1285 s (17 – 18 times shorter) | about 0.9 kWh |
+
+Conditions:
+
+- Miyabi-G nodes: one GH200 per node (72-core Grace CPU, H100 GPU with 96 GB HBM3), InfiniBand between nodes; software as in Requirements.
+- 4 nodes: `SCMS/50m_sdm/run.miyabi-gpu.conf` (2×2 processes, one per node), with the UCX settings
+  `UCX_IB_GPU_DIRECT_RDMA=yes UCX_RNDV_THRESH=8192 UCX_RNDV_SCHEME=get_zcopy UCX_PROTO_ENABLE=n UCX_CUDA_IPC_ENABLE_MNNVL=no`
+  (they avoid staging GPU buffers through host memory; the elapsed time was about the same without them).
+- 1 GPU: the same file with `PRC_NUM_X = PRC_NUM_Y = 1`, `IMAX = JMAX = 200`, `nbx = 20`, `nby = 40`.
+- A64FX: node hours and energy read from Fig. 8 of the paper; elapsed time = node hours / 2 nodes.
+- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory) times elapsed time.
+
+## 10. Limitations
+
+- Only the schemes listed in Overview run on the GPU.
+  Other schemes (other microphysics, radiation, land and surface models, ...) have no OpenACC version; in the OpenACC and GPU builds they would work on outdated data on the CPU and must not be used.
+- CUDA short time step: UD5, walls at the bottom and top, 3-D, double precision.
+- CUDA Smagorinsky: no backscatter, implicit or horizontal option, double precision.
+- If a condition is not met, the model stops with a message. Setting `USE_CUDA = .false.` or `ATMOS_PHY_TB_SMG_use_cuda = .false.` selects the OpenACC version instead.
+- Halo exchange on the GPU: horizontally periodic boundaries, no vertical domain decomposition.
+- SDM on the GPU: real-number positions only (`SDM_Movement_Use_int = .false.`, `SDM_DCI_Order = 2`). Restart files use the block layout of the CPU version.
+- The OpenACC and GPU builds do not use OpenMP.
+- The halo exchange on the GPU does not use MPI persistent communication.
