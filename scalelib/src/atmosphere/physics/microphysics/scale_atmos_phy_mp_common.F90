@@ -316,6 +316,7 @@ contains
 
     integer :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(TEMP, QV, QC, QI, CPtot, CVtot, RHOE_d) copyin(DENS)
 
     call PROF_rapstart('MP_Saturation_adjustment', 2)
 
@@ -330,6 +331,7 @@ contains
        !$omp         DENS,QV,QC,TEMP,CPtot,CVtot,RHOE_d,error) &
        !$omp private(i,j,k, &
        !$omp         QV1,QC1,Emoist,converged)
+       !$acc parallel loop collapse(3) default(present) private(QV1,QC1,Emoist,converged) reduction(.or.:error)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -346,9 +348,13 @@ contains
                                                            converged                   ) ! [OUT]
 
           if ( .NOT. converged ) then
+#ifdef _OPENACC
+             error = .true.
+#else
              LOG_ERROR("ATMOS_PHY_MP_saturation_adjustment_3D",*) 'moist_conversion not converged! ', k,i,j
              error = .true.
              exit
+#endif
           endif
 
           RHOE_d(k,i,j) = - LHV * ( QV1 - QV(k,i,j) ) * DENS(k,i,j)
@@ -360,7 +366,12 @@ contains
        end do
        end do
 
-       if ( error ) call PRC_abort
+       if ( error ) then
+#ifdef _OPENACC
+          LOG_ERROR("ATMOS_PHY_MP_saturation_adjustment_3D",*) 'moist_conversion not converged!'
+#endif
+          call PRC_abort
+       end if
 
     else ! cold rain
 
@@ -371,6 +382,7 @@ contains
        !$omp         DENS,QV,QC,QI,TEMP,CPtot,CVtot,RHOE_d,error) &
        !$omp private(i,j,k, &
        !$omp         QV1,QC1,QI1,Emoist,converged)
+       !$acc parallel loop collapse(3) default(present) private(QV1,QC1,QI1,Emoist,converged) reduction(.or.:error)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -388,9 +400,13 @@ contains
                                                            converged                   ) ! [OUT]
 
           if ( .NOT. converged ) then
+#ifdef _OPENACC
+             error = .true.
+#else
              LOG_ERROR("ATMOS_PHY_MP_saturation_adjustment_3D",*) 'moist_conversion not converged! ', k,i,j
              error = .true.
              exit
+#endif
           endif
 
           RHOE_d(k,i,j) = ( - LHV * ( QV1 - QV(k,i,j) ) &
@@ -404,10 +420,17 @@ contains
        end do
        end do
 
-       if ( error ) call PRC_abort
+       if ( error ) then
+#ifdef _OPENACC
+          LOG_ERROR("ATMOS_PHY_MP_saturation_adjustment_3D",*) 'moist_conversion not converged!'
+#endif
+          call PRC_abort
+       end if
     endif
 
     call PROF_rapend  ('MP_Saturation_adjustment', 2)
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_saturation_adjustment_3D

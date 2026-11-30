@@ -83,10 +83,12 @@ contains
 
     integer :: k, i, j
     !---------------------------------------------------------------------------
+!$acc data copy(W, U, V) copyin(DENS, MOMZ, MOMX, MOMY) async
 
     ! Note: W(KS,:,:) is filled because the values at i=1 or j=1 are not calculated below.
 !OCL XFILL
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -99,6 +101,7 @@ contains
 !OCL XFILL
        !$omp parallel do OMP_SCHEDULE_ &
        !$omp private(j,momws)
+       !$acc parallel loop async collapse(1) default(present) private(momws)
        do j = max(2,JS), JE
           ! at KS+1/2
           momws = MOMZ(KS,IS,j) &
@@ -115,6 +118,7 @@ contains
 !OCL XFILL
        !$omp parallel do OMP_SCHEDULE_ collapse(2) &
        !$omp private(i,j,momws)
+       !$acc parallel loop async collapse(2) default(present) private(momws)
        do j = max(2,JS), JE
        do i = max(2,IS), IE
           ! at KS+1/2
@@ -136,6 +140,7 @@ contains
     if( .NOT. PRC_HAS_U ) then
 !OCL XFILL
     !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present)
     do j = JS, JE
     do i = IS, IE
        W(KE,i,j) = 0.5_RP * ( MOMZ(KE-1,i,j) ) / DENS(KE,i,j)
@@ -145,6 +150,7 @@ contains
     if ( PRC_TwoD ) then
 !OCL XFILL
        !$omp parallel do private(j,k) OMP_SCHEDULE_
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE
        do k = KS, KE
           U(k,IS,j) = MOMX(k,IS,j) / DENS(k,IS,j)
@@ -153,6 +159,7 @@ contains
     else
 !OCL XFILL
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = max(2,IS), IE
        do k = KS, KE
@@ -162,6 +169,7 @@ contains
        enddo
 !OCL XFILL
        !$omp parallel do private(j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE
        do k = KS, KE
           U(k,1,j) = MOMX(k,1,j) / DENS(k,1,j)
@@ -171,6 +179,7 @@ contains
 
    !OCL XFILL
     !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = max(2,JS), JE
     do i = IS, IE
     do k = KS, KE
@@ -180,6 +189,7 @@ contains
     enddo
 !OCL XFILL
     !$omp parallel do private(i,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present)
     do i = IS, IE
     do k = KS, KE
        V(k,i,1) = MOMY(k,i,1) / DENS(k,i,1)
@@ -187,16 +197,31 @@ contains
     enddo
 
     !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k)
     do j  = JS, JE
     do i  = IS, IE
-       W(   1:KS-1,i,j) = W(KS,i,j)
-       U(   1:KS-1,i,j) = U(KS,i,j)
-       V(   1:KS-1,i,j) = V(KS,i,j)
-       W(KE+1:KA,  i,j) = W(KE,i,j)
-       U(KE+1:KA,  i,j) = U(KE,i,j)
-       V(KE+1:KA,  i,j) = V(KE,i,j)
+       do k = 1, KS-1
+          W(k,i,j) = W(KS,i,j)
+       enddo
+       do k = 1, KS-1
+          U(k,i,j) = U(KS,i,j)
+       enddo
+       do k = 1, KS-1
+          V(k,i,j) = V(KS,i,j)
+       enddo
+       do k = KE+1, KA
+          W(k,  i,j) = W(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          U(k,  i,j) = U(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          V(k,  i,j) = V(KE,i,j)
+       enddo
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DIAGNOSTIC_CARTESC_get_vel

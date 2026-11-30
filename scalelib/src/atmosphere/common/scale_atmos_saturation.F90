@@ -206,6 +206,10 @@ module scale_atmos_saturation
   real(RP), private :: CVovR_ice
   real(RP), private :: LovR_liq
   real(RP), private :: LovR_ice
+  ! device copies, for routines that run on the GPU (set at the end of the setup)
+  !$acc declare create(ATMOS_SATURATION_ULIMIT_TEMP, ATMOS_SATURATION_LLIMIT_TEMP, RTEM00, dalphadT_const)
+  !$acc declare create(psat_min_liq, psat_min_ice, CPovR_liq, CPovR_ice, CVovR_liq, CVovR_ice, LovR_liq, &
+  !$acc     LovR_ice)
 
   !-----------------------------------------------------------------------------
 contains
@@ -285,6 +289,10 @@ contains
     call ATMOS_SATURATION_psat_liq( TEM_MIN, psat_min_liq ) ! [IN], [OUT]
     call ATMOS_SATURATION_psat_ice( TEM_MIN, psat_min_ice ) ! [IN], [OUT]
 
+    !$acc update device(ATMOS_SATURATION_ULIMIT_TEMP, ATMOS_SATURATION_LLIMIT_TEMP, RTEM00, dalphadT_const)
+    !$acc update device(psat_min_liq, psat_min_ice, CPovR_liq, CPovR_ice, CVovR_liq, CVovR_ice, LovR_liq, &
+    !$acc     LovR_ice)
+
     return
   end subroutine ATMOS_SATURATION_setup
 
@@ -293,6 +301,7 @@ contains
   subroutine ATMOS_SATURATION_alpha_0D( &
        temp, &
        alpha )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp  !< temperature [K]
@@ -368,6 +377,7 @@ contains
   subroutine ATMOS_SATURATION_psat_all_0D( &
        temp, &
        psat  )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp !< temperature               [K]
@@ -500,6 +510,7 @@ contains
   subroutine ATMOS_SATURATION_psat_liq_0D( &
        temp, &
        psat  )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp !< temperature               [K]
@@ -605,6 +616,7 @@ contains
   subroutine ATMOS_SATURATION_psat_ice_0D( &
        temp, &
        psat  )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp !< temperature               [K]
@@ -712,6 +724,7 @@ contains
   subroutine ATMOS_SATURATION_psat2qsat_pres_0D( &
        psat, pres, qdry, &
        qsat              )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: psat !< saturation pressure [Pa]
@@ -846,6 +859,7 @@ contains
   subroutine ATMOS_SATURATION_pres2qsat_liq_0D( &
        temp, pres, qdry, &
        qsat              )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp !< temperature           [K]
@@ -1012,6 +1026,7 @@ contains
   subroutine ATMOS_SATURATION_psat2qsat_dens_0D( &
        psat, temp, dens, &
        qsat              )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: psat
     real(RP), intent(in)  :: temp
@@ -1030,6 +1045,7 @@ contains
        temp, &
        dens, &
        qsat  )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: temp
     real(RP), intent(in)  :: dens
@@ -1113,6 +1129,7 @@ contains
        temp, &
        dens, &
        qsat  )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: temp
     real(RP), intent(in)  :: dens
@@ -1193,6 +1210,7 @@ contains
        temp, &
        dens, &
        qsat  )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: temp
     real(RP), intent(in)  :: dens
@@ -1271,6 +1289,7 @@ contains
   subroutine ATMOS_SATURATION_dalphadT_0D( &
        temp,     &
        dalpha_dT )
+    !$acc routine seq
     implicit none
     real(RP), intent(in)  :: temp
 
@@ -1348,6 +1367,7 @@ contains
   subroutine ATMOS_SATURATION_dqs_dtem_dens_liq_0D( &
        temp, dens, &
        dqsdtem, qsat )
+    !$acc routine seq
     use scale_atmos_hydrometeor, only: &
        HYDROMETEOR_LHV => ATMOS_HYDROMETEOR_LHV
     implicit none
@@ -1437,6 +1457,7 @@ contains
   subroutine ATMOS_SATURATION_dqs_dtem_dens_ice_0D( &
        temp, dens,   &
        dqsdtem, qsat )
+    !$acc routine seq
     use scale_atmos_hydrometeor, only: &
        HYDROMETEOR_LHS => ATMOS_HYDROMETEOR_LHS
     implicit none
@@ -1528,6 +1549,7 @@ contains
        dqsat_dT,                 &
        qsat, qsat_liq, qsat_ice, &
        alpha                     )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp
@@ -2053,6 +2075,7 @@ contains
        DENS, Emoist0,              &
        TEMP, QV, QC, CPtot, CVtot, &
        converged                   )
+    !$acc routine seq
     use scale_prc, only: &
        PRC_abort
     use scale_atmos_hydrometeor, only: &
@@ -2169,6 +2192,7 @@ contains
        DENS, Emoist0,                  &
        TEMP, QV, QC, QI, CPtot, CVtot, &
        converged                       )
+    !$acc routine seq
     use scale_prc, only: &
        PRC_abort
     use scale_atmos_hydrometeor, only: &

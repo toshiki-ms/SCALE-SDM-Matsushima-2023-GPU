@@ -20,6 +20,10 @@ module mod_atmos_phy_mp_vars
   use scale_debug
   use scale_atmos_grid_cartesC_index
   use scale_tracer
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -231,6 +235,7 @@ contains
 !OCL XFILL
     ATMOS_PHY_MP_Qe     (:,:,:,:) = UNDEF
     ATMOS_PHY_MP_Ne     (:,:,:,:) = UNDEF
+    !$acc enter data copyin(ATMOS_PHY_MP_Qe) ! computed and read on the GPU
     DIAG_CLDFRAC = .false.
     DIAG_Re      = .false.
     DIAG_Qe      = .false.
@@ -289,6 +294,7 @@ contains
     ! diagnostices
     deallocate( ATMOS_PHY_MP_CLDFRAC )
     deallocate( ATMOS_PHY_MP_Re      )
+    !$acc exit data delete(ATMOS_PHY_MP_Qe)
     deallocate( ATMOS_PHY_MP_Qe      )
     deallocate( ATMOS_PHY_MP_Ne      )
 
@@ -384,6 +390,13 @@ contains
 !!$    else
 !!$       LOG_INFO("ATMOS_PHY_MP_vars_restart_read",*) 'invalid restart file ID for ATMOS_PHY_MP.'
 !!$    endif
+
+    ! the tendencies and diagnostics of the microphysics live on the GPU in the model run
+    !$acc enter data copyin(ATMOS_PHY_MP_DENS_t, ATMOS_PHY_MP_MOMZ_t, ATMOS_PHY_MP_RHOU_t, &
+    !$acc     ATMOS_PHY_MP_RHOV_t, &
+    !$acc                   ATMOS_PHY_MP_RHOT_t, ATMOS_PHY_MP_RHOQ_t, ATMOS_PHY_MP_RHOH, &
+    !$acc     ATMOS_PHY_MP_EVAPORATE, &
+    !$acc                   ATMOS_PHY_MP_SFLX_rain, ATMOS_PHY_MP_SFLX_snow, ATMOS_PHY_MP_SFLX_ENGI)
 
     return
   end subroutine ATMOS_PHY_MP_vars_restart_read
@@ -519,10 +532,30 @@ contains
     real(RP), intent(in) :: TEMP(KA,IA,JA)
     real(RP), intent(in) :: QTRC(KA,IA,JA,QA)
 
-    real(RP) :: WORK  (KA,IA,JA,N_HYD)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: WORK(:,:,:,:)
+#else
+    real(RP) :: WORK(KA,IA,JA,N_HYD)
+#endif
     logical  :: do_put
     integer  :: ih
     !---------------------------------------------------------------------------
+
+    ! WORK is filled on the device; FILE_HISTORY_put copies the output back
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(WORK) ) then
+       if ( lbound(WORK,1) /= 1 .or. ubound(WORK,1) /= KA .or. lbound(WORK,2) /= 1 .or. ubound(WORK,2) /= IA .or. lbound(WORK,3) /= 1 .or. ubound(WORK,3) /= JA .or. lbound(WORK,4) /= 1 .or. ubound(WORK,4) /= N_HYD ) then
+          !$acc exit data delete(WORK)
+          deallocate( WORK )
+       endif
+    endif
+    if ( .not. allocated(WORK) ) then
+       allocate( WORK(KA,IA,JA,N_HYD) )
+       !$acc enter data create(WORK)
+    endif
+#endif
+    !$acc data create(WORK) async
 
     if ( HIST_CLDFRAC_id > 0 ) then
        call FILE_HISTORY_query( HIST_CLDFRAC_id, do_put )
@@ -600,6 +633,8 @@ contains
           end do
        end if
     end if
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_vars_history
@@ -751,11 +786,28 @@ contains
                   QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
                   ATMOS_PHY_MP_Qe(:,:,:,:)   ) ! [OUT]
           case default
+             !$acc kernels async default(present)
 !OCL XFILL
              ATMOS_PHY_MP_Qe(:,:,:,:) = 0.0_RP
+             !$acc end kernels
           end select
           DIAG_Qe = .true.
        end if
+#ifdef _OPENACC
+       if ( acc_is_present(Qe) ) then
+          !$acc parallel loop async collapse(4) default(present)
+          do ih = 1, N_HYD
+          do j = JSB, JEB
+          do i = ISB, IEB
+          do k = KS, KE
+             Qe(k,i,j,ih) = ATMOS_PHY_MP_Qe(k,i,j,ih)
+          end do
+          end do
+          end do
+          end do
+       else ! a host array of the caller
+          !$acc update host(ATMOS_PHY_MP_Qe)
+#endif
 !OCL XFILL
        do ih = 1, N_HYD
        do j = JSB, JEB
@@ -766,6 +818,9 @@ contains
        end do
        end do
        end do
+#ifdef _OPENACC
+       end if
+#endif
     end if
 
     if ( present(Ne) ) then

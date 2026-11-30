@@ -29,6 +29,7 @@ module scale_statistics
   public :: STATISTICS_setup
   public :: STATISTICS_total
   public :: STATISTICS_detail
+  public :: STATISTICS_detail_report
   public :: STATISTICS_horizontal_mean
   public :: STATISTICS_horizontal_min
   public :: STATISTICS_horizontal_max
@@ -737,10 +738,6 @@ contains
        KA, KS, KE, IA, IS, IE, JA, JS, JE, VA, &
        varname, var, &
        local         )
-    use scale_prc, only: &
-       PRC_nprocs
-    use scale_comm_cartesC, only: &
-       COMM_datatype
     implicit none
 
     integer, intent(in) :: KA, KS, KE
@@ -755,22 +752,11 @@ contains
 
     real(RP) :: statval_l (  VA,2)
     integer  :: statidx_l (3,VA,2)
-    real(RP) :: statval   (  VA,2,0:PRC_nprocs-1)
-    integer  :: statidx   (3,VA,2,0:PRC_nprocs-1)
-    real(RP) :: allstatval(VA,2)
-    integer  :: allstatidx(VA,2)
-    logical :: do_globalcomm
 
     integer :: k, i, j
-    integer :: ierr
-    integer :: v, p
+    integer :: v
     !---------------------------------------------------------------------------
 
-    do_globalcomm = STATISTICS_use_globalcomm
-    if ( present(local) ) do_globalcomm = ( .not. local )
-
-    LOG_NEWLINE
-    LOG_INFO("STATISTICS_detail_3D",*) 'Variable Statistics '
     do v = 1, VA
        statval_l(  v,:) = var(KS,IS,JS,v)
        statidx_l(1,v,:) = KS
@@ -795,6 +781,43 @@ contains
        end do
        end do
     enddo
+
+    call STATISTICS_detail_report( VA, varname, statval_l, statidx_l, local )
+
+    return
+  end subroutine STATISTICS_detail_3D
+
+  !-----------------------------------------------------------------------------
+  !> Print the maximum and minimum of VA variables and their (k,i,j) on this process (statval_l,
+  !> statidx_l as computed by STATISTICS_detail_3D), over all processes unless local
+  subroutine STATISTICS_detail_report( &
+       VA, varname, statval_l, statidx_l, &
+       local )
+    use scale_prc, only: &
+       PRC_nprocs
+    use scale_comm_cartesC, only: &
+       COMM_datatype
+    implicit none
+    integer,          intent(in) :: VA
+    character(len=*), intent(in) :: varname(VA)
+    real(RP),         intent(in) :: statval_l(  VA,2)
+    integer,          intent(in) :: statidx_l(3,VA,2)
+    logical,          intent(in), optional :: local
+
+    real(RP) :: statval   (  VA,2,0:PRC_nprocs-1)
+    integer  :: statidx   (3,VA,2,0:PRC_nprocs-1)
+    real(RP) :: allstatval(VA,2)
+    integer  :: allstatidx(VA,2)
+    logical  :: do_globalcomm
+    integer  :: ierr
+    integer  :: v, p
+    !---------------------------------------------------------------------------
+
+    do_globalcomm = STATISTICS_use_globalcomm
+    if ( present(local) ) do_globalcomm = ( .not. local )
+
+    LOG_NEWLINE
+    LOG_INFO("STATISTICS_detail_3D",*) 'Variable Statistics '
 
     if ( do_globalcomm ) then
        call PROF_rapstart('COMM_Bcast', 2)
@@ -867,7 +890,7 @@ contains
     LOG_NEWLINE
 
     return
-  end subroutine STATISTICS_detail_3D
+  end subroutine STATISTICS_detail_report
 
   subroutine STATISTICS_detail_2D( &
        IA, IS, IE, JA, JS, JE, VA, &

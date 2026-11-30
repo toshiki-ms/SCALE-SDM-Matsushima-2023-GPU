@@ -45,6 +45,7 @@ module scale_tracer
   real(RP),               public :: TRACER_ENGI0(QA_MAX) !> internal energy offset at 0K
   logical,                public :: TRACER_ADVC (QA_MAX) !> to be advected in the dynamical core
   real(RP),               public :: TRACER_MASS (QA_MAX) !> 1 for tracers with mass, otherwise 0
+  !$acc declare create(TRACER_R, TRACER_CV, TRACER_CP, TRACER_MASS)
 
   !-----------------------------------------------------------------------------
   !
@@ -164,6 +165,8 @@ contains
 
     QS = QA + 1
     QA = QA + NQ
+
+    !$acc update device(TRACER_R, TRACER_CV, TRACER_CP, TRACER_MASS)
 
     return
   end subroutine TRACER_regist

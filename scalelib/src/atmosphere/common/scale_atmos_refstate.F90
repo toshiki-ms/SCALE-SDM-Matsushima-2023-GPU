@@ -754,6 +754,9 @@ contains
        ! output reference profile
        call ATMOS_REFSTATE_write
 
+       ! keep the copies used by the dynamics on the GPU up to date
+       !$acc update device(ATMOS_REFSTATE_dens, ATMOS_REFSTATE_pott, ATMOS_REFSTATE_qv, ATMOS_REFSTATE_pres) if_present
+
     endif
 
     return

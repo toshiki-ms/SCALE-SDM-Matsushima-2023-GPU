@@ -138,6 +138,10 @@ contains
     ! output metrics (for debug)
     call ATMOS_GRID_CARTESC_METRIC_write
 
+    ! device copies for the routines on the GPU (the metrics do not change afterwards)
+    !$acc enter data copyin(ATMOS_GRID_CARTESC_METRIC_GSQRT, ATMOS_GRID_CARTESC_METRIC_J13G, &
+    !$acc                   ATMOS_GRID_CARTESC_METRIC_J23G, ATMOS_GRID_CARTESC_METRIC_MAPF)
+
     return
   end subroutine ATMOS_GRID_CARTESC_METRIC_setup
 

@@ -16,6 +16,10 @@ module scale_debug
   use scale_precision
   use scale_io
   use scale_prof
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -244,6 +248,27 @@ contains
     !---------------------------------------------------------------------------
 
     call PROF_rapstart('Debug', 1)
+
+#ifdef _OPENACC
+    ! an array on the GPU is checked there; it is copied back only to report an invalid value
+    if ( ( .not. present(mask) ) .and. acc_is_present(var) ) then
+       invalid_value = .false.
+       !$acc parallel loop collapse(3) default(present) reduction(.or.:invalid_value)
+       do j = JS, JE
+       do i = IS, IE
+       do k = KS, KE
+          invalid_value = invalid_value .or. ( var(k,i,j)*0.0_RP /= 0.0_RP &
+                                          .or. var(k,i,j) < valmin .or. var(k,i,j) > valmax )
+       enddo
+       enddo
+       enddo
+       if ( .not. invalid_value ) then
+          call PROF_rapend('Debug', 1)
+          return
+       end if
+       !$acc update host(var)
+    end if
+#endif
 
     invalid_value = .false.
     if ( present(mask) ) then

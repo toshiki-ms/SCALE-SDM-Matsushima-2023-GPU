@@ -24,6 +24,7 @@ module m_sdm_coalescence
    use scale_prof
   implicit none
   private
+  public :: sdm_coales_kernel_table
   public :: sdm_coales_preparation, sdm_coales_rp, sdm_coales_ipos
 
   integer, parameter :: RP_RND = RP_MP
@@ -165,6 +166,31 @@ contains
 
     return
  end subroutine sdm_coales_preparation
+
+  !> Hall's collision efficiency table scaled to pi*r^2 [m^2] (r in um), extended at the table
+  !! boundaries; the same table as ecoll_t in sdm_coales_main (used by the GPU version)
+  subroutine sdm_coales_kernel_table( ecoll_t )
+    use m_sdm_common, only: &
+       ONE_PI
+    real(RP_MP), intent(out) :: ecoll_t(22,0:16)
+    real(RP_MP), parameter :: micro2m = 1.E-6_RP_MP
+    integer :: i, k
+
+    do k = 1, 15
+       do i = 1, 21
+          ecoll_t(i,k) = ecoll(k,i)
+          if( k==15 ) then
+             ecoll_t(i,k) = min(ecoll_t(i,k), 1.0_RP_MP)
+          endif
+          ecoll_t(i,k) = ecoll_t(i,k) * ONE_PI * ( micro2m * micro2m )
+       enddo
+    enddo
+    ecoll_t(:,0) = ecoll_t(:,1)
+    ecoll_t(:,16) = ecoll_t(:,15)
+    ecoll_t(22,:) = ecoll_t(21,:)
+
+    return
+  end subroutine sdm_coales_kernel_table
 
  ! colkrnl=2, colbrwn=0
 !OCL SERIAL

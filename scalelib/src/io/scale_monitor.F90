@@ -17,6 +17,10 @@ module scale_monitor
   use scale_precision
   use scale_io
   use scale_prof
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -360,6 +364,13 @@ contains
 
     dimid = MONITOR_items(itemid)%dimid
 
+#ifdef _OPENACC
+    ! an array that lives on the GPU is copied back for the sum
+    if ( acc_is_present(var) ) then
+       !$acc update host(var)
+    end if
+#endif
+
     call STATISTICS_total( MONITOR_dims(dimid)%IA, MONITOR_dims(dimid)%IS, MONITOR_dims(dimid)%IE, &
                            MONITOR_dims(dimid)%JA, MONITOR_dims(dimid)%JS, MONITOR_dims(dimid)%JE, &
                            var(:,:), MONITOR_items(itemid)%name,                          & ! (in)
@@ -414,6 +425,13 @@ contains
     call PROF_rapstart('Monit', 2)
 
     dimid = MONITOR_items(itemid)%dimid
+
+#ifdef _OPENACC
+    ! an array that lives on the GPU is copied back for the sum
+    if ( acc_is_present(var) ) then
+       !$acc update host(var)
+    end if
+#endif
 
 
     call STATISTICS_total( MONITOR_dims(dimid)%KA, MONITOR_dims(dimid)%KS, MONITOR_dims(dimid)%KE, &

@@ -84,6 +84,11 @@ module mod_atmos_dyn_driver
   logical,  private :: ATMOS_DYN_FLAG_FCT_along_stream
   logical,  private :: ATMOS_DYN_FLAG_FCT_only_lower
 
+  ! one call of the dynamics as a CUDA graph (COMM_graph_begin): in the OpenACC build with one
+  ! process in each horizontal direction; the run needs NVCOMPILER_ACC_USE_GRAPH=1
+  logical,  private :: ATMOS_DYN_USE_GRAPH = .false.
+  integer,  private, parameter :: GRAPH_DYN = 1
+
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -141,7 +146,8 @@ contains
        ATMOS_DYN_FLAG_FCT_T,                   &
        ATMOS_DYN_FLAG_FCT_TRACER,              &
        ATMOS_DYN_FLAG_FCT_along_stream,        &
-       ATMOS_DYN_FLAG_FCT_only_lower
+       ATMOS_DYN_FLAG_FCT_only_lower,          &
+       ATMOS_DYN_USE_GRAPH
 
     real(RP) :: DT
     integer  :: ierr
@@ -181,6 +187,13 @@ contains
           call PRC_abort
        endif
        LOG_NML(PARAM_ATMOS_DYN)
+
+#ifndef _OPENACC
+       if ( ATMOS_DYN_USE_GRAPH ) then
+          LOG_ERROR("ATMOS_DYN_driver_setup",*) 'ATMOS_DYN_USE_GRAPH needs the OpenACC build'
+          call PRC_abort
+       endif
+#endif
 
        DT = real(TIME_DTSEC_ATMOS_DYN,kind=RP)
 
@@ -331,13 +344,30 @@ contains
        ATMOS_DYN
     use scale_comm_cartesC, only: &
        COMM_vars, &
-       COMM_wait
+       COMM_wait, &
+       COMM_graph_begin, &
+       COMM_graph_end
     implicit none
 
     logical, intent(in) :: do_flag
     logical :: recv_dir(26)
     integer :: k, i, j, iq
+    logical :: skip
+    logical, save :: const_on_device = .false.
     !---------------------------------------------------------------------------
+
+    if ( .not. const_on_device ) then
+       ! the reference and boundary states are set after the initial state has been read and stay
+       ! on the GPU (their update routines update the device copies); the grid, metrics and tracer
+       ! constants are uploaded in ATMOS_driver_setup
+       !$acc enter data copyin(ATMOS_REFSTATE_dens, ATMOS_REFSTATE_pott, ATMOS_REFSTATE_qv, ATMOS_REFSTATE_pres, &
+       !$acc                   ATMOS_BOUNDARY_DENS, ATMOS_BOUNDARY_VELZ, ATMOS_BOUNDARY_VELX, ATMOS_BOUNDARY_VELY, &
+       !$acc                   ATMOS_BOUNDARY_POTT, ATMOS_BOUNDARY_QTRC, &
+       !$acc                   ATMOS_BOUNDARY_alpha_DENS, ATMOS_BOUNDARY_alpha_VELZ, ATMOS_BOUNDARY_alpha_VELX, &
+       !$acc                   ATMOS_BOUNDARY_alpha_VELY, ATMOS_BOUNDARY_alpha_POTT, ATMOS_BOUNDARY_alpha_QTRC, &
+       !$acc                   ATMOS_BOUNDARY_MFLUX_OFFSET_X, ATMOS_BOUNDARY_MFLUX_OFFSET_Y)
+       const_on_device = .true.
+    endif
 
 #if defined DEBUG || defined QUICKDEBUG
     RHOT_tp(   1:KS-1,:,:) = 0.0_RP
@@ -349,6 +379,17 @@ contains
 #endif
 
     if ( do_flag ) then
+
+       ! on the GPU, including the halo exchanges
+       !$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, PROG, &
+       !$acc           DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, &
+       !$acc           DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp, RHOU_tp, RHOV_tp) &
+       !$acc      copyin(RHOH_p, CPtot, EXNER) async
+
+       ! the rest of this block only queues GPU work: as a CUDA graph it is launched as a whole
+       skip = .false.
+       if ( ATMOS_DYN_USE_GRAPH ) call COMM_graph_begin( GRAPH_DYN, skip )
+       if ( .not. skip ) then
 
        recv_dir = .false.
        recv_dir(PRC_E) = .true.
@@ -362,6 +403,7 @@ contains
        !$omp private(k,i,j) &
        !$omp shared (KA,KS,KE,IS,IE,JS,JE, &
        !$omp         RHOT_tp,RHOH_p,CPtot,EXNER)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -376,6 +418,7 @@ contains
           !$omp private(k,j) &
           !$omp shared (KA,KS,KE,IS,JS,JE, &
           !$omp         MOMX_tp,RHOU_tp)
+          !$acc parallel loop async collapse(2) default(present)
           do j = JS, JE
           do k = KS, KE
              MOMX_tp(k,IS,j) = MOMX_tp(k,IS,j) + RHOU_tp(k,IS,j)
@@ -389,6 +432,7 @@ contains
           !$omp private(k,i,j) &
           !$omp shared (KA,KS,KE,IS,IE,JS,JE, &
           !$omp         MOMX_tp,RHOU_tp)
+          !$acc parallel loop async collapse(3) default(present)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -406,6 +450,7 @@ contains
        !$omp private(k,i,j) &
        !$omp shared (KA,KS,KE,IS,IE,JS,JE, &
        !$omp         MOMY_tp,RHOV_tp)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -461,6 +506,11 @@ contains
                        TIME_DTSEC,                                           & ! [IN]
                        TIME_DTSEC_ATMOS_DYN_AD,                              & ! [IN]
                        TIME_DTSEC_ATMOS_DYN                                  ) ! [IN]
+
+       endif
+       if ( ATMOS_DYN_USE_GRAPH ) call COMM_graph_end( GRAPH_DYN )
+
+       !$acc end data
 
        call ATMOS_vars_check
     endif

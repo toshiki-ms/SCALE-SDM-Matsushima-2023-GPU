@@ -213,6 +213,14 @@ contains
 
     call ATMOS_GRID_CARTESC_output_info
 
+    ! device copies for the routines on the GPU (the grid does not change afterwards)
+    !$acc enter data copyin(ATMOS_GRID_CARTESC_CZ, ATMOS_GRID_CARTESC_FZ, ATMOS_GRID_CARTESC_CDZ, &
+    !$acc                   ATMOS_GRID_CARTESC_CDX, ATMOS_GRID_CARTESC_CDY, ATMOS_GRID_CARTESC_FDZ, &
+    !$acc                   ATMOS_GRID_CARTESC_FDX, ATMOS_GRID_CARTESC_FDY, ATMOS_GRID_CARTESC_RCDZ, &
+    !$acc                   ATMOS_GRID_CARTESC_RCDX, ATMOS_GRID_CARTESC_RCDY, ATMOS_GRID_CARTESC_RFDZ, &
+    !$acc                   ATMOS_GRID_CARTESC_RFDX, ATMOS_GRID_CARTESC_RFDY, &
+    !$acc                   ATMOS_GRID_CARTESC_CX, ATMOS_GRID_CARTESC_CY, ATMOS_GRID_CARTESC_FX, ATMOS_GRID_CARTESC_FY)
+
     return
   end subroutine ATMOS_GRID_CARTESC_setup
 

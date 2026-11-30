@@ -19,6 +19,10 @@ module mod_atmos_vars
   use scale_prof
   use scale_debug
   use scale_atmos_grid_cartesC_index
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   use scale_index
   use scale_tracer
   !-----------------------------------------------------------------------------
@@ -40,6 +44,7 @@ module mod_atmos_vars
   public :: ATMOS_vars_get_diagnostic
   public :: ATMOS_vars_monitor
   public :: ATMOS_vars_finalize
+  public :: ATMOS_vars_host_sync
 
   public :: ATMOS_vars_restart_create
   public :: ATMOS_vars_restart_open
@@ -153,6 +158,34 @@ module mod_atmos_vars
   !++ Private parameters & variables
   !
   logical,  private :: ATMOS_VARS_CHECKRANGE    = .false.
+#ifdef _OPENACC
+  ! ATMOS_vars_check without force queues the checks on the GPU; ATMOS_vars_check( report=.true. )
+  ! evaluates them later in the step, so that the CPU does not wait right after the dynamics
+  logical,  private :: check_pending = .false.
+  logical,  private :: check_range   = .false.
+  logical,  private :: check_cfl     = .false.
+  integer,  private :: check_bad     = 0
+
+#ifdef SCALE_CUDA
+  ! range check, statistics of W, U, V and maximum Courant number on the GPU (scale_statistics_cuda.cu)
+  interface
+     subroutine statistics_check_cuda( nstat, stat_addr, nrange, range_addr, lo, hi, cfl_addr, ncfl, &
+                                       KA, IA, KS, KE, IS, IE, JS, JE, stream ) bind(C)
+       use iso_c_binding, only: c_int, c_double, c_intptr_t, c_long_long
+       integer(c_int),      value      :: nstat, nrange, KA, IA, KS, KE, IS, IE, JS, JE
+       integer(c_intptr_t), intent(in) :: stat_addr(*), range_addr(*)
+       real(c_double),      intent(in) :: lo(*), hi(*)
+       integer(c_intptr_t), value      :: cfl_addr
+       integer(c_long_long), value     :: ncfl
+       integer(c_intptr_t), value      :: stream
+     end subroutine statistics_check_cuda
+     subroutine statistics_check_get( out ) bind(C)
+       use iso_c_binding, only: c_double
+       real(c_double) :: out(*)
+     end subroutine statistics_check_get
+  end interface
+#endif
+#endif
   real(RP), private :: ATMOS_VARS_CHECKCFL_SOFT = 1.0_RP  !> if Courant number exceeds this value, put the warning message
   real(RP), private :: ATMOS_VARS_CHECKCFL_HARD = 2.0_RP  !> if Courant number exceeds this value, put the error message and stop
 
@@ -458,6 +491,9 @@ module mod_atmos_vars
 
   real(RP), private, allocatable :: WORK3D(:,:,:)
   real(RP), private, allocatable :: WORK2D(:,:)
+#ifdef _OPENACC
+  real(RP), private, allocatable :: WORK2D_dev(:,:) !< history of the surface fluxes that are on the GPU
+#endif
   real(RP), private, allocatable :: WORK1D(:)
 
   integer :: gid
@@ -607,6 +643,7 @@ contains
     allocate( PREC_ENGI(IA,JA) )
     PREC     (:,:) = UNDEF
     PREC_ENGI(:,:) = UNDEF
+    !$acc enter data copyin(PREC, PREC_ENGI) ! computed on the GPU when possible (ATMOS_SURFACE_SET)
 
     ! obsolute
     allocate( MOMX_tp(KA,IA,JA)    )
@@ -618,6 +655,10 @@ contains
 
     allocate( WORK3D(KA,IA,JA) )
     allocate( WORK2D(   IA,JA) )
+#ifdef _OPENACC
+    allocate( WORK2D_dev(IA,JA) )
+    !$acc enter data create(WORK2D_dev)
+#endif
     allocate( WORK1D(KA      ) )
 
 
@@ -859,49 +900,82 @@ contains
        PRC_HAS_U
     use scale_comm_cartesC, only: &
        COMM_vars8, &
-       COMM_wait
+       COMM_wait, &
+       COMM_vars8_multi, &
+       COMM_wait_multi, &
+       COMM_vars8_multi4, &
+       COMM_wait_multi4
     implicit none
 
     logical, intent(in), optional :: FILL_BND
 
     logical :: FILL_BND_
-    integer :: i, j, iq
+    integer :: k, i, j, iq
     !---------------------------------------------------------------------------
 
     FILL_BND_ = .false.
     if ( present(FILL_BND) ) FILL_BND_ = FILL_BND
 
+    ! on the GPU, including the halo exchange
+    !$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC)
+
     if( ( .NOT. PRC_HAS_D) .OR. (.NOT. PRC_HAS_U) ) then
 
     !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(2) default(present) private(k)
     do j  = JSB, JEB
     do i  = ISB, IEB
        if( .NOT. PRC_HAS_D ) then
-       DENS(   1:KS-1,i,j) = DENS(KS,i,j)
-       MOMZ(   1:KS-2,i,j) = MOMZ(KS-1,i,j)
-       MOMX(   1:KS-1,i,j) = MOMX(KS,i,j)
-       MOMY(   1:KS-1,i,j) = MOMY(KS,i,j)
-       RHOT(   1:KS-1,i,j) = RHOT(KS,i,j)
+       do k = 1, KS-1
+          DENS(k,i,j) = DENS(KS,i,j)
+       enddo
+       do k = 1, KS-2
+          MOMZ(k,i,j) = MOMZ(KS-1,i,j)
+       enddo
+       do k = 1, KS-1
+          MOMX(k,i,j) = MOMX(KS,i,j)
+       enddo
+       do k = 1, KS-1
+          MOMY(k,i,j) = MOMY(KS,i,j)
+       enddo
+       do k = 1, KS-1
+          RHOT(k,i,j) = RHOT(KS,i,j)
+       enddo
        endif
        if( .NOT. PRC_HAS_U ) then
-       DENS(KE+1:KA,  i,j) = DENS(KE,i,j)
-       MOMZ(KE+1:KA,  i,j) = MOMZ(KE,i,j)
-       MOMX(KE+1:KA,  i,j) = MOMX(KE,i,j)
-       MOMY(KE+1:KA,  i,j) = MOMY(KE,i,j)
-       RHOT(KE+1:KA,  i,j) = RHOT(KE,i,j)
+       do k = KE+1, KA
+          DENS(k,  i,j) = DENS(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          MOMZ(k,  i,j) = MOMZ(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          MOMX(k,  i,j) = MOMX(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          MOMY(k,  i,j) = MOMY(KE,i,j)
+       enddo
+       do k = KE+1, KA
+          RHOT(k,  i,j) = RHOT(KE,i,j)
+       enddo
        endif
     enddo
     enddo
 
     !$omp parallel do private(i,j,iq) OMP_SCHEDULE_ collapse(3)
+    !$acc parallel loop async collapse(3) default(present) private(k)
     do iq = 1, QA
     do j  = JSB, JEB
     do i  = ISB, IEB
        if( .NOT. PRC_HAS_D ) then
-       QTRC(   1:KS-1,i,j,iq) = QTRC(KS,i,j,iq)
+       do k = 1, KS-1
+          QTRC(k,i,j,iq) = QTRC(KS,i,j,iq)
+       enddo
        endif
        if( .NOT. PRC_HAS_U ) then
-       QTRC(KE+1:KA,  i,j,iq) = QTRC(KE,i,j,iq)
+       do k = KE+1, KA
+          QTRC(k,  i,j,iq) = QTRC(KE,i,j,iq)
+       enddo
        endif
     enddo
     enddo
@@ -909,23 +983,13 @@ contains
 
     endif
 
-    call COMM_vars8( DENS(:,:,:), 1 )
-    call COMM_vars8( MOMZ(:,:,:), 2 )
-    call COMM_vars8( MOMX(:,:,:), 3 )
-    call COMM_vars8( MOMY(:,:,:), 4 )
-    call COMM_vars8( RHOT(:,:,:), 5 )
-    call COMM_wait ( DENS(:,:,:), 1, FILL_BND_ )
-    call COMM_wait ( MOMZ(:,:,:), 2, FILL_BND_ )
-    call COMM_wait ( MOMX(:,:,:), 3, FILL_BND_ )
-    call COMM_wait ( MOMY(:,:,:), 4, FILL_BND_ )
-    call COMM_wait ( RHOT(:,:,:), 5, FILL_BND_ )
+    call COMM_vars8_multi( (/ 1, 2, 3, 4, 5 /), DENS, MOMZ, MOMX, MOMY, RHOT )
+    call COMM_wait_multi ( (/ 1, 2, 3, 4, 5 /), DENS, MOMZ, MOMX, MOMY, RHOT, FILL_BND=FILL_BND_ )
 
-    do iq = 1, QA
-       call COMM_vars8( QTRC(:,:,:,iq), iq )
-    enddo
-    do iq = 1, QA
-       call COMM_wait ( QTRC(:,:,:,iq), iq, FILL_BND_ )
-    enddo
+    call COMM_vars8_multi4( QTRC(:,:,:,1:QA), (/ (iq, iq = 1, QA) /) )
+    call COMM_wait_multi4 ( QTRC(:,:,:,1:QA), (/ (iq, iq = 1, QA) /), FILL_BND_ )
+
+    !$acc end data
 
     return
   end subroutine ATMOS_vars_fillhalo
@@ -1130,13 +1194,22 @@ contains
           call ATMOS_vars_fillhalo
        end if
 
+       ! from here on the model state lives on the GPU: the time step runs on the device copies,
+       ! and ATMOS_vars_host_sync copies them back for the output done on the host
+       !$acc enter data copyin(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC) &
+       !$acc            create(DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, &
+       !$acc                   DENS_tp, MOMZ_tp, RHOU_tp, RHOV_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOH_p, RHOQ_tp, &
+       !$acc                   W, U, V, POTT, TEMP, PRES, EXNER, PHYD, PHYDH, Qdry, Rtot, CVtot, CPtot, Qe)
+
        if ( ATMOS_USE_AVERAGE ) then
+          !$acc kernels
           DENS_av(:,:,:)   = DENS(:,:,:)
           MOMZ_av(:,:,:)   = MOMZ(:,:,:)
           MOMX_av(:,:,:)   = MOMX(:,:,:)
           MOMY_av(:,:,:)   = MOMY(:,:,:)
           RHOT_av(:,:,:)   = RHOT(:,:,:)
           QTRC_av(:,:,:,:) = QTRC(:,:,:,:)
+          !$acc end kernels
        endif
 
        call ATMOS_vars_calc_diagnostics
@@ -1172,7 +1245,8 @@ contains
     use scale_atmos_bottom, only: &
        BOTTOM_estimate => ATMOS_BOTTOM_estimate
     use scale_file_history_cartesC, only: &
-       FILE_HISTORY_CARTESC_set_pres
+       FILE_HISTORY_CARTESC_set_pres, &
+       FILE_HISTORY_CARTESC_PRES_nlayer
     use mod_atmos_phy_sf_vars, only: &
        SFC_TEMP => ATMOS_PHY_SF_SFC_TEMP
     implicit none
@@ -1182,8 +1256,15 @@ contains
     !---------------------------------------------------------------------------
 
     if( PRC_NUM_Z > 1 ) return
+    ! the surface pressure is used only for output on pressure levels
+    if ( FILE_HISTORY_CARTESC_PRES_nlayer <= 0 ) return
 
     call PROF_rapstart('ATM_History', 1)
+
+    ! on the host, from host copies of the state; the pressure is used only for output on pressure levels
+    if ( FILE_HISTORY_CARTESC_PRES_nlayer > 0 ) then
+       !$acc update host(DENS_av, PRES, QTRC_av, PHYD, PHYDH) if_present
+    end if
 
     call BOTTOM_estimate( KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                           DENS_av(:,:,:), PRES(:,:,:), QV(:,:,:), & ! [IN]
@@ -1356,15 +1437,68 @@ contains
        I_QV
     implicit none
 
-    real(RP) :: RES_DENS(KA,IA,JA), RES_RHOT(KA,IA,JA), RES_QV(KA,IA,JA)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: RES_DENS(:,:,:)
+#else
+    real(RP) :: RES_DENS(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: RES_RHOT(:,:,:)
+#else
+    real(RP) :: RES_RHOT(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: RES_QV(:,:,:)
+#else
+    real(RP) :: RES_QV(KA,IA,JA)
+#endif
     integer :: k, i, j
     logical :: do_put
+    logical :: synced
     integer :: iq, iv
     !---------------------------------------------------------------------------
 
     call PROF_rapstart('ATM_History', 1)
 
+    ! FILE_HISTORY_put copies an array that is on the GPU back only when it is output
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(RES_QV) ) then
+       if ( lbound(RES_QV,1) /= 1 .or. ubound(RES_QV,1) /= KA .or. lbound(RES_QV,2) /= 1 .or. ubound(RES_QV,2) /= IA .or. lbound(RES_QV,3) /= 1 .or. ubound(RES_QV,3) /= JA ) then
+          !$acc exit data delete(RES_QV)
+          deallocate( RES_QV )
+       endif
+    endif
+    if ( .not. allocated(RES_QV) ) then
+       allocate( RES_QV(KA,IA,JA) )
+       !$acc enter data create(RES_QV)
+    endif
+    if ( allocated(RES_RHOT) ) then
+       if ( lbound(RES_RHOT,1) /= 1 .or. ubound(RES_RHOT,1) /= KA .or. lbound(RES_RHOT,2) /= 1 .or. ubound(RES_RHOT,2) /= IA .or. lbound(RES_RHOT,3) /= 1 .or. ubound(RES_RHOT,3) /= JA ) then
+          !$acc exit data delete(RES_RHOT)
+          deallocate( RES_RHOT )
+       endif
+    endif
+    if ( .not. allocated(RES_RHOT) ) then
+       allocate( RES_RHOT(KA,IA,JA) )
+       !$acc enter data create(RES_RHOT)
+    endif
+    if ( allocated(RES_DENS) ) then
+       if ( lbound(RES_DENS,1) /= 1 .or. ubound(RES_DENS,1) /= KA .or. lbound(RES_DENS,2) /= 1 .or. ubound(RES_DENS,2) /= IA .or. lbound(RES_DENS,3) /= 1 .or. ubound(RES_DENS,3) /= JA ) then
+          !$acc exit data delete(RES_DENS)
+          deallocate( RES_DENS )
+       endif
+    endif
+    if ( .not. allocated(RES_DENS) ) then
+       allocate( RES_DENS(KA,IA,JA) )
+       !$acc enter data create(RES_DENS)
+    endif
+#endif
+    !$acc data create(RES_DENS, RES_RHOT, RES_QV) &
+    !$acc      copyin(DENS, RHOT, QTRC, ATMOS_REFSTATE_DENS, ATMOS_REFSTATE_POTT, ATMOS_REFSTATE_QV) async
+
     !$omp parallel do OMP_SCHEDULE_ collapse(2) private(k,i,j)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS, JE
        do i = IS, IE
           do k = KS, KE
@@ -1405,6 +1539,10 @@ contains
     call FILE_HISTORY_put  ( DV_HIST_id(I_CVTOT), CVTOT(:,:,:) )
     call FILE_HISTORY_put  ( DV_HIST_id(I_CPTOT), CPTOT(:,:,:) )
 
+    !$acc end data
+
+    synced = .false.
+
     do iv = I_CPTOT+1, DV_nmax
        if ( DV_HIST_id(iv) > 0 ) then
           call FILE_HISTORY_query( DV_HIST_id(iv), do_put )
@@ -1412,9 +1550,20 @@ contains
           if ( do_put ) then
              select case( DV_info(iv)%ndims )
              case( 3 )
+                ! the 3-D diagnostics are computed on the host from the state
+                if ( .not. synced ) call ATMOS_vars_host_sync
+                synced = .true.
                 call ATMOS_vars_get_diagnostic( DV_info(iv)%NAME, WORK3D(:,:,:) )
                 call FILE_HISTORY_put( DV_HIST_id(iv), WORK3D(:,:,:) )
              case( 2 )
+#ifdef _OPENACC
+                select case( DV_info(iv)%NAME )
+                case( 'PREC', 'RAIN', 'SNOW' ) ! from the fluxes on the GPU; time averages are summed there
+                   call ATMOS_vars_get_diagnostic( DV_info(iv)%NAME, WORK2D_dev(:,:) )
+                   call FILE_HISTORY_put( DV_HIST_id(iv), WORK2D_dev(:,:) )
+                   cycle
+                end select
+#endif
                 call ATMOS_vars_get_diagnostic( DV_info(iv)%NAME, WORK2D(:,:) )
                 call FILE_HISTORY_put( DV_HIST_id(iv), WORK2D(:,:) )
              case( 1 )
@@ -1437,12 +1586,16 @@ contains
 
     call PROF_rapend  ('ATM_History', 1)
 
+    ! the checks after the dynamics of this step, queued on the GPU (GPU build); evaluated last in
+    ! the step so that the CPU waits for them as late as possible
+    call ATMOS_vars_check( report = .true. )
+
     return
   end subroutine ATMOS_vars_history
 
   !-----------------------------------------------------------------------------
   !> Check variables for atmosphere
-  subroutine ATMOS_vars_check( force )
+  subroutine ATMOS_vars_check( force, report )
     use scale_prc, only: &
        PRC_myrank, &
        PRC_abort
@@ -1454,7 +1607,8 @@ contains
     use scale_statistics, only: &
        STATISTICS_checktotal, &
        STATISTICS_total, &
-       STATISTICS_detail
+       STATISTICS_detail, &
+       STATISTICS_detail_report
     use scale_atmos_grid_cartesC_real, only: &
        ATMOS_GRID_CARTESC_REAL_VOL,       &
        ATMOS_GRID_CARTESC_REAL_TOTVOL,    &
@@ -1477,16 +1631,57 @@ contains
        TIME_DTSEC_ATMOS_DYN
     implicit none
     logical, intent(in), optional :: force
+    logical, intent(in), optional :: report !< evaluate the checks queued by the last call without force (GPU build)
 
     real(RP) :: RHOQ(KA,IA,JA)
 
-    real(RP)               :: WORK (KA,IA,JA,3)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: WORK(:,:,:,:)
+#else
+    real(RP) :: WORK(KA,IA,JA,3)
+#endif
     character(len=H_SHORT) :: WNAME(3)
     real(RP)               :: CFLMAX
 
-    integer  :: k, i, j, iq
+    integer  :: k, i, j, iq, n
     logical  :: check
+    logical  :: queue
+    integer  :: bad
     !---------------------------------------------------------------------------
+
+#ifdef _OPENACC
+       ! work arrays kept on the device between calls
+       if ( allocated(WORK) ) then
+          if ( lbound(WORK,1) /= 1 .or. ubound(WORK,1) /= KA .or. lbound(WORK,2) /= 1 .or. ubound(WORK,2) /= IA .or. lbound(WORK,3) /= 1 .or. ubound(WORK,3) /= JA .or. lbound(WORK,4) /= 1 .or. ubound(WORK,4) /= 3 ) then
+             !$acc exit data delete(WORK)
+             deallocate( WORK )
+          endif
+       endif
+       if ( .not. allocated(WORK) ) then
+          allocate( WORK(KA,IA,JA,3) )
+          !$acc enter data create(WORK)
+       endif
+#endif
+
+    queue = .false.
+#ifdef _OPENACC
+    if ( present(report) ) then
+#ifdef SCALE_CUDA
+       if ( report ) call report_pending
+#endif
+       return
+    endif
+#ifdef SCALE_CUDA
+    ! the checks are queued on the GPU (CUDA C) and evaluated later; without CUDA they are
+    ! evaluated here by OpenACC reductions
+    call report_pending
+    queue = ( .not. present(force) ) .and. ( .not. STATISTICS_checktotal ) .and. acc_is_present(DENS) &
+            .and. acc_is_present(MOMZ) .and. acc_is_present(MOMX) .and. acc_is_present(MOMY)      &
+            .and. acc_is_present(RHOT)
+#endif
+    check_range = .false.
+    check_cfl   = .false.
+#endif
 
     if ( present(force) ) then
        check = force
@@ -1496,32 +1691,35 @@ contains
 
     ! value check for prognostic variables
     if ( check ) then
-       call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
-                      DENS(:,:,:),    0.0_RP,    2.0_RP, PV_info(I_DENS)%NAME, __FILE__, __LINE__ )
-       call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
-                      MOMZ(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMZ)%NAME, __FILE__, __LINE__ )
-       call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
-                      MOMX(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMX)%NAME, __FILE__, __LINE__ )
-       call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
-                      MOMY(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMY)%NAME, __FILE__, __LINE__ )
-       call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
-                      RHOT(:,:,:),    0.0_RP, 1000.0_RP, PV_info(I_RHOT)%NAME, __FILE__, __LINE__ )
-
-       !$omp parallel workshare
-!OCL XFILL
-       WORK(:,:,:,1) = W(:,:,:)
-!OCL XFILL
-       WORK(:,:,:,2) = U(:,:,:)
-!OCL XFILL
-       WORK(:,:,:,3) = V(:,:,:)
-       !$omp end parallel workshare
-
-       WNAME(1) = "W"
-       WNAME(2) = "U"
-       WNAME(3) = "V"
-
-       call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
-                               WNAME(:), WORK(:,:,:,:)                )
+#ifdef _OPENACC
+     if ( queue ) then
+       check_range = .true. ! the same checks as below, on the GPU (check_queue)
+     else
+       !$acc update host(W, U, V) if_present
+       ! the five checks below in one reduction on the GPU (one wait instead of five); the
+       ! checks are repeated with VALCHECK only to report an invalid value
+       bad = 31 ! arrays not on the GPU: check them with VALCHECK
+       if ( acc_is_present(DENS) .and. acc_is_present(MOMZ) .and. acc_is_present(MOMX) .and. &
+            acc_is_present(MOMY) .and. acc_is_present(RHOT) ) then
+       bad = 0
+       !$acc parallel loop collapse(3) default(present) reduction(ior:bad)
+       do j = JS, JE
+       do i = IS, IE
+       do k = KS, KE
+          if ( DENS(k,i,j)*0.0_RP /= 0.0_RP .or. DENS(k,i,j) <    0.0_RP .or. DENS(k,i,j) >    2.0_RP ) bad = ior( bad, 1 )
+          if ( MOMZ(k,i,j)*0.0_RP /= 0.0_RP .or. MOMZ(k,i,j) < -200.0_RP .or. MOMZ(k,i,j) >  200.0_RP ) bad = ior( bad, 2 )
+          if ( MOMX(k,i,j)*0.0_RP /= 0.0_RP .or. MOMX(k,i,j) < -200.0_RP .or. MOMX(k,i,j) >  200.0_RP ) bad = ior( bad, 4 )
+          if ( MOMY(k,i,j)*0.0_RP /= 0.0_RP .or. MOMY(k,i,j) < -200.0_RP .or. MOMY(k,i,j) >  200.0_RP ) bad = ior( bad, 8 )
+          if ( RHOT(k,i,j)*0.0_RP /= 0.0_RP .or. RHOT(k,i,j) <    0.0_RP .or. RHOT(k,i,j) > 1000.0_RP ) bad = ior( bad, 16 )
+       enddo
+       enddo
+       enddo
+       endif
+       call range_report( bad /= 31, bad )
+     endif
+#else
+       call range_report( .false., 0 )
+#endif
     endif
 
     if ( present(force) ) then
@@ -1532,6 +1730,7 @@ contains
 
     if ( check ) then
 
+       call ATMOS_vars_host_sync
        call STATISTICS_total( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
                               DENS(:,:,:), PV_info(I_DENS)%NAME,    & ! (in)
                               ATMOS_GRID_CARTESC_REAL_VOL  (:,:,:), & ! (in)
@@ -1563,6 +1762,7 @@ contains
        enddo
 
        call ATMOS_vars_calc_diagnostics
+       call ATMOS_vars_host_sync
 
 
        RHOQ(KS:KE,IS:IE,JS:JE) = DENS(KS:KE,IS:IE,JS:JE) * QDRY (KS:KE,IS:IE,JS:JE)
@@ -1605,12 +1805,17 @@ contains
     ! CFL condition check
     if (       ( ATMOS_DYN_TYPE /= 'OFF' .AND. ATMOS_DYN_TYPE /= 'NONE' )                   &
          .AND. ( ATMOS_VARS_CHECKCFL_SOFT > 0.0_RP .OR. ATMOS_VARS_CHECKCFL_HARD > 0.0_RP ) ) then
+       !$acc data create(WORK) copyin(MOMZ_av, MOMX_av, MOMY_av, DENS_av) async
+
        !$omp parallel workshare
+       !$acc kernels async default(present)
 !OCL XFILL
        WORK(:,:,:,:) = 0.0_RP
+       !$acc end kernels
        !$omp end parallel workshare
 
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -1623,6 +1828,7 @@ contains
        enddo
        if ( PRC_TwoD ) then
           !$omp parallel do
+          !$acc parallel loop async collapse(2) default(present)
           do j = JS, JE
           do k = KS, KE
              WORK(k,IS,j,2) = 0.0_RP
@@ -1630,6 +1836,7 @@ contains
           enddo
        else
           !$omp parallel do
+          !$acc parallel loop async collapse(3) default(present)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -1640,41 +1847,214 @@ contains
           enddo
        end if
 
+#ifdef _OPENACC
+     if ( queue ) then
+       check_cfl = .true. ! the maximum on the GPU (check_queue)
+     else
+       CFLMAX = 0.0_RP
+       !$acc parallel loop collapse(4) default(present) reduction(max:CFLMAX)
+       do n = 1, 3
+       do j = 1, JA
+       do i = 1, IA
+       do k = 1, KA
+          CFLMAX = max( CFLMAX, WORK(k,i,j,n) )
+       enddo
+       enddo
+       enddo
+       enddo
+       call cfl_report
+     endif
+#else
        CFLMAX = maxval( WORK(:,:,:,:) )
+       call cfl_report
+#endif
 
-       if ( ATMOS_VARS_CHECKCFL_HARD > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_HARD ) then
-          LOG_INFO("ATMOS_vars_check",*) "Courant number =", CFLMAX, " exceeded the hard limit =", ATMOS_VARS_CHECKCFL_HARD
-          LOG_ERROR("ATMOS_vars_check",*)                     "Courant number =", CFLMAX, " exceeded the hard limit =", ATMOS_VARS_CHECKCFL_HARD
-          LOG_ERROR_CONT(*)                     "Rank =", PRC_myrank
-          LOG_ERROR_CONT(*)                     "Please set ATMOS_VARS_CHECKCFL_HARD in the namelist PARAM_ATMOS_VARS when you want to change the limit."
-
-          WNAME(1) = "Courant num. Z"
-          WNAME(2) = "Courant num. X"
-          WNAME(3) = "Courant num. Y"
-          call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
-                                  WNAME(:), WORK(:,:,:,:),               &
-                                  local=.true.                           )
-
-          call PRC_abort
-       endif
-
-       if ( ATMOS_VARS_CHECKCFL_SOFT > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_SOFT ) then
-          LOG_INFO("ATMOS_vars_check",*) "Courant number =", CFLMAX, " exceeded the soft limit =", ATMOS_VARS_CHECKCFL_SOFT
-          LOG_ERROR("ATMOS_vars_check",*)                     "Courant number =", CFLMAX, " exceeded the soft limit =", ATMOS_VARS_CHECKCFL_SOFT
-          LOG_ERROR_CONT(*)                     "Rank =", PRC_myrank
-
-          WNAME(1) = "Courant num. Z"
-          WNAME(2) = "Courant num. X"
-          WNAME(3) = "Courant num. Y"
-          call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
-                                  WNAME(:), WORK(:,:,:,:),               &
-                                  local=.true.                           )
-       endif
+       !$acc end data
 
     endif
 
+#ifdef _OPENACC
+    check_pending = queue .and. ( check_range .or. check_cfl )
+#ifdef SCALE_CUDA
+    if ( check_pending ) call check_queue
+#endif
+#endif
 
     return
+
+  contains
+
+    !> Range check of the prognostic variables (VALCHECK) and statistics of W, U, V.
+    !> checked: the GPU found invalid values when bad /= 0 (otherwise VALCHECK checks)
+    subroutine range_report( checked, bad, stats )
+      logical,  intent(in) :: checked
+      integer,  intent(in) :: bad
+      real(RP), intent(in), optional :: stats(4,3) !< maximum, its index, minimum, its index of W, U, V (check_queue)
+
+      real(RP) :: statval_l(3,2)
+      integer  :: statidx_l(3,3,2), iv, m, L, nk, ni
+
+      if ( .not. checked .or. bad /= 0 ) then
+         call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                        DENS(:,:,:),    0.0_RP,    2.0_RP, PV_info(I_DENS)%NAME, __FILE__, __LINE__ )
+         call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                        MOMZ(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMZ)%NAME, __FILE__, __LINE__ )
+         call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                        MOMX(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMX)%NAME, __FILE__, __LINE__ )
+         call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                        MOMY(:,:,:), -200.0_RP,  200.0_RP, PV_info(I_MOMY)%NAME, __FILE__, __LINE__ )
+         call VALCHECK( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                        RHOT(:,:,:),    0.0_RP, 1000.0_RP, PV_info(I_RHOT)%NAME, __FILE__, __LINE__ )
+         if ( checked ) then ! the values changed after the check
+            LOG_ERROR("ATMOS_vars_check",*) 'invalid values after the dynamics (DENS 1, MOMZ 2, MOMX 4, MOMY 8, RHOT 16): ', bad
+            call PRC_abort
+         endif
+      endif
+
+      WNAME(1) = "W"
+      WNAME(2) = "U"
+      WNAME(3) = "V"
+
+#ifdef _OPENACC
+      if ( present(stats) ) then
+         nk = KE - KS + 1
+         ni = IE - IS + 1
+         do iv = 1, 3
+         do m = 1, 2
+            statval_l(iv,m) = stats(2*m-1,iv)
+            L = nint( stats(2*m,iv) )
+            statidx_l(1,iv,m) = KS + mod( L, nk )
+            statidx_l(2,iv,m) = IS + mod( L / nk, ni )
+            statidx_l(3,iv,m) = JS + L / ( nk * ni )
+         enddo
+         enddo
+         call STATISTICS_detail_report( 3, WNAME(:), statval_l(:,:), statidx_l(:,:,:) )
+         return
+      endif
+#endif
+
+      !$omp parallel workshare
+!OCL XFILL
+      WORK(:,:,:,1) = W(:,:,:)
+!OCL XFILL
+      WORK(:,:,:,2) = U(:,:,:)
+!OCL XFILL
+      WORK(:,:,:,3) = V(:,:,:)
+      !$omp end parallel workshare
+
+      call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
+                              WNAME(:), WORK(:,:,:,:)                )
+
+      return
+    end subroutine range_report
+
+    !> Courant number limits (CFLMAX, WORK on the GPU in the GPU build)
+    subroutine cfl_report
+
+#ifdef _OPENACC
+      if (      ( ATMOS_VARS_CHECKCFL_HARD > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_HARD ) &
+           .or. ( ATMOS_VARS_CHECKCFL_SOFT > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_SOFT ) ) then
+         !$acc update host(WORK)
+      end if
+#endif
+
+      if ( ATMOS_VARS_CHECKCFL_HARD > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_HARD ) then
+         LOG_INFO("ATMOS_vars_check",*) "Courant number =", CFLMAX, " exceeded the hard limit =", ATMOS_VARS_CHECKCFL_HARD
+         LOG_ERROR("ATMOS_vars_check",*)                     "Courant number =", CFLMAX, " exceeded the hard limit =", ATMOS_VARS_CHECKCFL_HARD
+         LOG_ERROR_CONT(*)                     "Rank =", PRC_myrank
+         LOG_ERROR_CONT(*)                     "Please set ATMOS_VARS_CHECKCFL_HARD in the namelist PARAM_ATMOS_VARS when you want to change the limit."
+
+         WNAME(1) = "Courant num. Z"
+         WNAME(2) = "Courant num. X"
+         WNAME(3) = "Courant num. Y"
+         call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
+                                 WNAME(:), WORK(:,:,:,:),               &
+                                 local=.true.                           )
+
+         call PRC_abort
+      endif
+
+      if ( ATMOS_VARS_CHECKCFL_SOFT > 0.0_RP .AND. CFLMAX > ATMOS_VARS_CHECKCFL_SOFT ) then
+         LOG_INFO("ATMOS_vars_check",*) "Courant number =", CFLMAX, " exceeded the soft limit =", ATMOS_VARS_CHECKCFL_SOFT
+         LOG_ERROR("ATMOS_vars_check",*)                     "Courant number =", CFLMAX, " exceeded the soft limit =", ATMOS_VARS_CHECKCFL_SOFT
+         LOG_ERROR_CONT(*)                     "Rank =", PRC_myrank
+
+         WNAME(1) = "Courant num. Z"
+         WNAME(2) = "Courant num. X"
+         WNAME(3) = "Courant num. Y"
+         call STATISTICS_detail( KA, KS, KE, IA, IS, IE, JA, JS, JE, 3, &
+                                 WNAME(:), WORK(:,:,:,:),               &
+                                 local=.true.                           )
+      endif
+
+      return
+    end subroutine cfl_report
+
+#ifdef SCALE_CUDA
+    !> The checks of this call on the GPU, in one kernel (no wait; see report_pending)
+    subroutine check_queue
+      use iso_c_binding, only: c_intptr_t, c_loc, c_long_long
+      use openacc, only: acc_get_cuda_stream, acc_async_noval
+      integer(c_intptr_t)  :: sa(3), ra(5), ca
+      real(RP)             :: lo(5), hi(5)
+      integer              :: ns, nr
+      integer(c_long_long) :: nc
+
+      lo = (/ 0.0_RP, -200.0_RP, -200.0_RP, -200.0_RP,    0.0_RP /)
+      hi = (/ 2.0_RP,  200.0_RP,  200.0_RP,  200.0_RP, 1000.0_RP /)
+      ns = 0
+      nr = 0
+      nc = 0
+      if ( check_range ) then
+         ns = 3
+         nr = 5
+      endif
+      if ( check_cfl ) nc = int( KA, c_long_long ) * IA * JA * 3
+      !$acc host_data use_device(W, U, V, DENS, MOMZ, MOMX, MOMY, RHOT, WORK)
+      sa(1) = transfer( c_loc(W(1,1,1)), sa(1) )
+      sa(2) = transfer( c_loc(U(1,1,1)), sa(2) )
+      sa(3) = transfer( c_loc(V(1,1,1)), sa(3) )
+      ra(1) = transfer( c_loc(DENS(1,1,1)), ra(1) )
+      ra(2) = transfer( c_loc(MOMZ(1,1,1)), ra(2) )
+      ra(3) = transfer( c_loc(MOMX(1,1,1)), ra(3) )
+      ra(4) = transfer( c_loc(MOMY(1,1,1)), ra(4) )
+      ra(5) = transfer( c_loc(RHOT(1,1,1)), ra(5) )
+      ca    = transfer( c_loc(WORK(1,1,1,1)), ca )
+      !$acc end host_data
+      call statistics_check_cuda( ns, sa, nr, ra, lo, hi, ca, nc, KA, IA, KS, KE, IS, IE, JS, JE, &
+                                  acc_get_cuda_stream(acc_async_noval) )
+
+      return
+    end subroutine check_queue
+
+    !> Evaluate the checks queued by the last call without force
+    subroutine report_pending
+      real(RP) :: out(4*3+5+1)
+      integer  :: m
+
+      if ( .not. check_pending ) return
+      check_pending = .false.
+      call statistics_check_get( out ) ! waits for the dynamics and the checks only
+      if ( check_range ) then
+         check_bad = 0
+         do m = 1, 5
+            if ( out(12+m) /= 0.0_RP ) check_bad = ior( check_bad, 2**(m-1) )
+         enddo
+         call range_report( .true., check_bad, stats=out(1:12) )
+      endif
+      if ( check_cfl ) then
+         if ( check_range ) then
+            CFLMAX = out(18)
+         else
+            CFLMAX = out(1)
+         endif
+         call cfl_report
+      endif
+
+      return
+    end subroutine report_pending
+#endif
+
   end subroutine ATMOS_vars_check
 
   !-----------------------------------------------------------------------------
@@ -1696,7 +2076,9 @@ contains
        PRC_HAS_U
     use scale_comm_cartesC, only: &
        COMM_vars8, &
-       COMM_wait
+       COMM_wait, &
+       COMM_vars8_multi, &
+       COMM_wait_multi
     use scale_atmos_hydrometeor, only: &
        N_HYD
     use mod_atmos_phy_mp_vars, only: &
@@ -1723,6 +2105,10 @@ contains
     KKE = KA
     if( BND_U ) KKE = KE
 
+    ! the diagnostics are computed on the GPU; the halo exchange of W, U, V runs on the device copies
+    !$acc data copyin(DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av) &
+    !$acc      copy(Qdry, Rtot, CVtot, CPtot, W, U, V, POTT, TEMP, PRES, EXNER, PHYD, PHYDH) async
+
     call ATMOS_THERMODYN_specific_heat( &
          KA, KKS, KKE, IA, 1, IA, JA, 1, JA, QA, &
          QTRC_av(:,:,:,:),                                        & ! (in)
@@ -1739,12 +2125,8 @@ contains
        case ( 'SDM' )
 
        case default
-          call COMM_vars8( W(:,:,:), 1 )
-          call COMM_vars8( U(:,:,:), 2 )
-          call COMM_vars8( V(:,:,:), 3 )
-          call COMM_wait ( W(:,:,:), 1, .false. )
-          call COMM_wait ( U(:,:,:), 2, .false. )
-          call COMM_wait ( V(:,:,:), 3, .false. )
+          call COMM_vars8_multi( (/ 1, 2, 3 /), W, U, V )
+          call COMM_wait_multi ( (/ 1, 2, 3 /), W, U, V, FILL_BND=.false. )
        endselect
     endif
 
@@ -1762,6 +2144,8 @@ contains
          PHYD(:,:,:), PHYDH(:,:,:)       ) ! (out)
 
     endif
+
+    !$acc end data
 
     call ATMOS_PHY_MP_vars_reset_diagnostics
     call ATMOS_PHY_AE_vars_reset_diagnostics
@@ -1793,6 +2177,7 @@ contains
     use scale_prc, only: &
        PRC_abort
     use scale_prc_cartesC, only: &
+       PRC_NUM_Z, &
        PRC_TwoD, &
        PRC_D, &
        PRC_U, &
@@ -2394,6 +2779,12 @@ contains
     case ( 'N2' )
        if ( .not. DV_calculated(I_N2) ) then
           call allocate_3D( N2 )
+          ! N2 is computed on the GPU and kept there; a host caller gets a host copy below
+#ifdef _OPENACC
+          if ( .not. acc_is_present(N2) ) then
+             !$acc enter data create(N2)
+          end if
+#endif
           call ATMOS_DIAGNOSTIC_get_n2( &
                KA, KS, KE, IA, 1, IA, JA, 1, JA, &
                POTT(:,:,:), Rtot(:,:,:),         & !(in)
@@ -2401,14 +2792,27 @@ contains
                F2H(:,:,:,:),                     & !(in)
                BND_D, BND_U, & ! (in)
                N2(:,:,:)                         ) ! (out)
-          recv_dir = .false.
-          recv_dir(PRC_D) = .true.
-          recv_dir(PRC_U) = .true.
-          call COMM_vars ( N2(:,:,:), 1,          gid=gid, recv_dir = recv_dir )
-          call COMM_wait ( N2(:,:,:), 1, .false., gid=gid, recv_dir = recv_dir )
+          if ( PRC_NUM_Z > 1 ) then ! exchange with the vertical neighbours
+             recv_dir = .false.
+             recv_dir(PRC_D) = .true.
+             recv_dir(PRC_U) = .true.
+             call COMM_vars ( N2(:,:,:), 1,          gid=gid, recv_dir = recv_dir )
+             call COMM_wait ( N2(:,:,:), 1, .false., gid=gid, recv_dir = recv_dir )
+          end if
           DV_calculated(I_N2) = .true.
        end if
+#ifdef _OPENACC
+       if ( acc_is_present(var) ) then
+          !$acc kernels async default(present)
+          var(KKS:KKE,:,:) = N2(KKS:KKE,:,:)
+          !$acc end kernels
+       else
+          !$acc update host(N2)
+          var(KKS:KKE,:,:) = N2(KKS:KKE,:,:)
+       end if
+#else
        var(KKS:KKE,:,:) = N2(KKS:KKE,:,:)
+#endif
 
     case ( 'MSE' )
        if ( .not. DV_calculated(I_MSE) ) then
@@ -2961,17 +3365,52 @@ contains
        end select
 
     case ( 'PREC' )
+#ifdef _OPENACC
+     if ( acc_is_present(var) .and. acc_is_present(PREC) ) then
+       !$acc parallel loop async collapse(2) default(present)
+       do j = JS, JE
+       do i = IS, IE
+          var(i,j) = PREC(i,j)
+       end do
+       end do
+     else
+#endif
+       !$acc update host(PREC) if_present
        !$omp parallel do private(i,j) OMP_SCHEDULE_
        do j = JS, JE
        do i = IS, IE
           var(i,j) = PREC(i,j)
        end do
        end do
+#ifdef _OPENACC
+     end if
+#endif
 
     case ( 'RAIN', 'SNOW' )
+#ifdef _OPENACC
+     if ( acc_is_present(var) .and. acc_is_present(SFLX_rain_MP) .and. acc_is_present(SFLX_rain_CP) ) then
+       ! on the GPU, the same sums as RAIN, SNOW below
+       if ( vname == 'RAIN' ) then
+          !$acc parallel loop async collapse(2) default(present)
+          do j = JS, JE
+          do i = IS, IE
+             var(i,j) = SFLX_rain_MP(i,j) + SFLX_rain_CP(i,j)
+          end do
+          end do
+       else
+          !$acc parallel loop async collapse(2) default(present)
+          do j = JS, JE
+          do i = IS, IE
+             var(i,j) = SFLX_snow_MP(i,j) + SFLX_snow_CP(i,j)
+          end do
+          end do
+       end if
+     else
+#endif
        if ( .not. DV_calculated(I_RAIN) ) then
           call allocate_2D( RAIN )
           call allocate_2D( SNOW )
+          !$acc update host(SFLX_rain_MP, SFLX_snow_MP) if_present ! the microphysics fluxes live on the GPU
           !$omp parallel do private(i,j) OMP_SCHEDULE_
           do j = JS, JE
           do i = IS, IE
@@ -2997,6 +3436,9 @@ contains
           end do
           end do
        end select
+#ifdef _OPENACC
+     end if
+#endif
 
     case default
        LOG_ERROR("ATMOS_vars_calc_diagnostics",*) 'name is invalid for ATMOS_vars_get_diagnostic_2D: ', trim(vname)
@@ -3303,6 +3745,11 @@ contains
     integer  :: k, i, j, iq
     !---------------------------------------------------------------------------
 
+    ! the sums are taken on the host
+    if ( any( PV_MONIT_id(:) > 0 ) .or. any( QP_MONIT_id(:) > 0 ) .or. any( DV_MONIT_id(:) > 0 ) ) then
+       call ATMOS_vars_host_sync
+    end if
+
     call MONITOR_put( PV_MONIT_id(I_DENS), DENS(:,:,:) )
     call MONITOR_put( PV_MONIT_id(I_MOMZ), MOMZ(:,:,:) )
     call MONITOR_put( PV_MONIT_id(I_MOMX), MOMX(:,:,:) )
@@ -3312,6 +3759,7 @@ contains
     !##### Mass Budget #####
 
     do iq = 1, QA
+       if ( QP_MONIT_id(iq) <= 0 ) cycle ! not monitored: MONITOR_put would not use RHOQ
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
 !OCL XFILL
        do j = JS, JE
@@ -3383,6 +3831,9 @@ contains
     end if
 
     ! radiation flux
+    if ( DV_MONIT_id(IM_ENGFLXT) > 0 ) then
+       !$acc update host(PREC_ENGI) if_present
+    endif
 !OCL XFILL
     !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
     do j = JS, JE
@@ -3420,6 +3871,20 @@ contains
 
     return
   end subroutine ATMOS_vars_monitor
+
+  !-----------------------------------------------------------------------------
+  !> Copy the model state that lives on the GPU back to the host, for output and checks done on
+  !> the host (no-op for arrays that are not on the device)
+  subroutine ATMOS_vars_host_sync
+    implicit none
+    !---------------------------------------------------------------------------
+
+    !$acc update host(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, &
+    !$acc             DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, &
+    !$acc             W, U, V, POTT, TEMP, PRES, EXNER, PHYD, PHYDH, Qdry, Rtot, CVtot, CPtot, Qe) if_present
+
+    return
+  end subroutine ATMOS_vars_host_sync
 
   !-----------------------------------------------------------------------------
   !> finalize
@@ -3494,6 +3959,7 @@ contains
     deallocate( CVtot)
     deallocate( CPtot)
 
+    !$acc exit data delete(PREC, PREC_ENGI)
     deallocate( PREC      )
     deallocate( PREC_ENGI )
 
@@ -3503,6 +3969,10 @@ contains
 
     deallocate( WORK3D )
     deallocate( WORK2D )
+#ifdef _OPENACC
+    !$acc exit data delete(WORK2D_dev)
+    deallocate( WORK2D_dev )
+#endif
     deallocate( WORK1D )
 
     call ATMOS_DYN_vars_finalize
@@ -3901,6 +4371,8 @@ contains
     !---------------------------------------------------------------------------
 
     call PROF_rapstart('ATM_Restart', 1)
+
+    call ATMOS_vars_host_sync
 
     if ( restart_fid /= -1 ) then
 

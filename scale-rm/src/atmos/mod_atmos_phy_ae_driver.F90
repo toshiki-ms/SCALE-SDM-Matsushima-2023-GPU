@@ -278,6 +278,7 @@ contains
        end select
 
        CCN_t(:,:,:) = CCN(:,:,:) / dt_AE
+       !$acc update device(CCN_t) if_present
 
        call FILE_HISTORY_in( CN (:,:,:)*1.E-6_RP, 'CN',  'condensation nucrei',       'num/cc' )
        call FILE_HISTORY_in( CCN(:,:,:)*1.E-6_RP, 'CCN', 'cloud condensation nucrei', 'num/cc' )

@@ -99,6 +99,13 @@ module scale_const
 
   character(len=H_SHORT), public :: CONST_THERMODYN_TYPE = 'EXACT'   !< internal energy type
 
+  ! device copies of the constants, for routines that run on the GPU (set at the end of CONST_setup)
+  !$acc declare create(CONST_D2R, CONST_EPS, CONST_EPS1, CONST_HUGE, CONST_UNDEF, CONST_RADIUS)
+  !$acc declare create(CONST_OHM, CONST_GRAV, CONST_Mdry, CONST_Rdry, CONST_CPdry, CONST_CVdry)
+  !$acc declare create(CONST_LAPS, CONST_LAPSdry, CONST_Mvap, CONST_CVvap, CONST_EPSvap, CONST_EPSTvap)
+  !$acc declare create(CONST_LHV00, CONST_LHS00, CONST_LHF0, CONST_LHF00, CONST_SOUND, CONST_Pstd)
+  !$acc declare create(CONST_PRE00, CONST_Tstd, CONST_EPSair, CONST_I_LW, CONST_I_SW)
+
   !-----------------------------------------------------------------------------
   !
   !++ Private procedure
@@ -249,6 +256,12 @@ contains
     LOG_INFO_CONT(*) 'pressure reference                           [Pa] : PRE00   = ', CONST_PRE00
     LOG_INFO_CONT(*) 'standard temperature (15C)                    [K] : Tstd    = ', CONST_Tstd
     LOG_INFO_CONT(*) 'temperature reference (0C)                    [K] : TEM00   = ', CONST_TEM00
+
+    !$acc update device(CONST_D2R, CONST_EPS, CONST_EPS1, CONST_HUGE, CONST_UNDEF, CONST_RADIUS)
+    !$acc update device(CONST_OHM, CONST_GRAV, CONST_Mdry, CONST_Rdry, CONST_CPdry, CONST_CVdry)
+    !$acc update device(CONST_LAPS, CONST_LAPSdry, CONST_Mvap, CONST_CVvap, CONST_EPSvap, CONST_EPSTvap)
+    !$acc update device(CONST_LHV00, CONST_LHS00, CONST_LHF0, CONST_LHF00, CONST_SOUND, CONST_Pstd)
+    !$acc update device(CONST_PRE00, CONST_Tstd, CONST_EPSair, CONST_I_LW, CONST_I_SW)
 
     return
   end subroutine CONST_setup

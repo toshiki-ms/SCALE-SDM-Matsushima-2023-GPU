@@ -54,6 +54,8 @@ module scale_atmos_grid_cartesC_index
   integer, public :: IE          !< end   point of inner domain: x, local
   integer, public :: JS          !< start point of inner domain: y, local
   integer, public :: JE          !< end   point of inner domain: y, local
+  ! device copies, for routines that run on the GPU (set at the end of the index setup)
+  !$acc declare create(KA, KS, KE, IA, IS, IE, JA, JS, JE)
 
   integer, public :: KIJMAX = -1 !< # of computational cells: z*x*y
 
@@ -528,6 +530,8 @@ contains
                                    ISLB," - ",IELB
     LOG_INFO_CONT('(1x,2(A,I6))') 'Local index of inner grid (Y)                    :', &
                                                 JSLB," - ",JELB
+
+    !$acc update device(KA, KS, KE, IA, IS, IE, JA, JS, JE)
 
     return
   end subroutine ATMOS_GRID_CARTESC_index_setup_main

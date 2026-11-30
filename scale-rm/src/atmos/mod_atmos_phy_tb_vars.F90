@@ -271,6 +271,11 @@ contains
 !       LOG_INFO("ATMOS_PHY_TB_vars_restart_read",*) 'invalid restart file ID for ATMOS_PHY_TB.'
 !    endif
 
+    ! the tendencies of the turbulence live on the GPU in the model run
+    !$acc enter data copyin(ATMOS_PHY_TB_MOMZ_t, ATMOS_PHY_TB_MOMX_t, ATMOS_PHY_TB_MOMY_t, &
+    !$acc     ATMOS_PHY_TB_RHOT_t, &
+    !$acc                   ATMOS_PHY_TB_RHOQ_t)
+
     return
   end subroutine ATMOS_PHY_TB_vars_restart_read
 

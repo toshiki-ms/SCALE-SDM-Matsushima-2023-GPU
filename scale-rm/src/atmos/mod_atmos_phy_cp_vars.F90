@@ -217,6 +217,7 @@ contains
     ATMOS_PHY_CP_SFLX_rain     (:,:)   =    0.0_RP
     ATMOS_PHY_CP_SFLX_snow     (:,:)   =    0.0_RP
     ATMOS_PHY_CP_SFLX_ENGI     (:,:)   =    0.0_RP
+    !$acc enter data copyin(ATMOS_PHY_CP_SFLX_rain, ATMOS_PHY_CP_SFLX_snow, ATMOS_PHY_CP_SFLX_ENGI) ! zero without cumulus (ATMOS_SURFACE_SET)
     ATMOS_PHY_CP_cloudtop      (:,:)   =    0.0_RP
     ATMOS_PHY_CP_cloudbase     (:,:)   =    0.0_RP
     ATMOS_PHY_CP_cldfrac_dp    (:,:,:) =    0.0_RP
@@ -294,6 +295,7 @@ contains
     deallocate( VAR_t_ID   )
 
     deallocate( ATMOS_PHY_CP_MFLX_cloudbase    )
+    !$acc exit data delete(ATMOS_PHY_CP_SFLX_rain, ATMOS_PHY_CP_SFLX_snow, ATMOS_PHY_CP_SFLX_ENGI)
     deallocate( ATMOS_PHY_CP_SFLX_rain         )
     deallocate( ATMOS_PHY_CP_SFLX_snow         )
     deallocate( ATMOS_PHY_CP_SFLX_ENGI         )

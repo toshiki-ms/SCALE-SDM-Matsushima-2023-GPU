@@ -92,6 +92,15 @@ module mod_user
   !--- for radiation flux (BOMEX)
   real(RP), private, allocatable :: dQrad(:)
   real(RP), private, parameter   :: USER_Ustar  = 0.28_RP      ! constant frection velocity [m/s]
+
+  ! work arrays of USER_calc_tendency, allocated once (on the device too in the GPU build, where the
+  ! loops of USER_calc_tendency run as asynchronous OpenACC kernels on the default queue)
+  real(RP), private, allocatable :: WORK(:,:,:), VELX(:,:,:), VELY(:,:,:)
+  real(RP), private, allocatable :: TEMP_t  (:,:,:) ! tendency rho*theta     [K*kg/m3/s]
+  real(RP), private, allocatable :: flux_rad(:,:,:)
+  real(RP), private, allocatable :: Zi      (:,:)   ! Cloud top height [m]
+  real(RP), private, allocatable :: SHFLX(:,:), LHFLX(:,:)
+  real(RP), private, allocatable :: SFLX_MOMZ(:,:), SFLX_MOMX(:,:), SFLX_MOMY(:,:), SFLX_POTT(:,:), SFLX_QV(:,:)
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -384,6 +393,13 @@ contains
     HAS_SURFACE = .NOT. PRC_HAS_D
     BND_U = .NOT. PRC_HAS_U
 
+    allocate( WORK(KA,IA,JA), VELX(KA,IA,JA), VELY(KA,IA,JA), TEMP_t(KA,IA,JA), flux_rad(KA,IA,JA) )
+    allocate( Zi(IA,JA), SHFLX(IA,JA), LHFLX(IA,JA) )
+    allocate( SFLX_MOMZ(IA,JA), SFLX_MOMX(IA,JA), SFLX_MOMY(IA,JA), SFLX_POTT(IA,JA), SFLX_QV(IA,JA) )
+    !$acc enter data copyin(MOMZ_LS, MOMZ_LS_DZ, QV_LS, Q_rate, U_GEOS, V_GEOS, dQrad) &
+    !$acc            create(WORK, VELX, VELY, TEMP_t, flux_rad, Zi, SHFLX, LHFLX, &
+    !$acc                   SFLX_MOMZ, SFLX_MOMX, SFLX_MOMY, SFLX_POTT, SFLX_QV)
+
     return
   end subroutine USER_setup
 
@@ -393,6 +409,11 @@ contains
     implicit none
     !---------------------------------------------------------------------------
 
+    !$acc exit data delete(MOMZ_LS, MOMZ_LS_DZ, QV_LS, Q_rate, U_GEOS, V_GEOS, dQrad, &
+    !$acc                  WORK, VELX, VELY, TEMP_t, flux_rad, Zi, SHFLX, LHFLX, &
+    !$acc                  SFLX_MOMZ, SFLX_MOMX, SFLX_MOMY, SFLX_POTT, SFLX_QV)
+    deallocate( WORK, VELX, VELY, TEMP_t, flux_rad, Zi, SHFLX, LHFLX )
+    deallocate( SFLX_MOMZ, SFLX_MOMX, SFLX_MOMY, SFLX_POTT, SFLX_QV )
     deallocate( MOMZ_LS    )
     deallocate( MOMZ_LS_DZ )
     deallocate( QV_LS      )
@@ -457,26 +478,13 @@ contains
        RHOQ_tp
     implicit none
 
-    real(RP) :: WORK(KA,IA,JA)
-    real(RP) :: VELX(KA,IA,JA)
-    real(RP) :: VELY(KA,IA,JA)
     real(RP) :: ratesum(KA)
 
-    real(RP) :: TEMP_t  (KA,IA,JA) ! tendency rho*theta     [K*kg/m3/s]
-    real(RP) :: flux_rad(KA,IA,JA)
-    real(RP) :: Zi      (IA,JA)    ! Cloud top height [m]
     real(RP) :: dZ, dZ_CBRT
     integer  :: k_cldtop
     real(RP) :: Qbelow, Qabove ! scaled LWP (above/below layer)
     real(RP) :: dQ, QWSUM
 
-    real(RP) :: SHFLX    (IA,JA)
-    real(RP) :: LHFLX    (IA,JA)
-    real(RP) :: SFLX_MOMZ(IA,JA)
-    real(RP) :: SFLX_MOMX(IA,JA)
-    real(RP) :: SFLX_MOMY(IA,JA)
-    real(RP) :: SFLX_POTT(IA,JA)
-    real(RP) :: SFLX_QV  (IA,JA)
     real(RP) :: drhot, LWPT, LWPT_a
     real(RP) :: QHYD
     real(RP) :: qv_evap
@@ -502,6 +510,7 @@ contains
        if( BND_U ) KKE = KE-1
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KKE
@@ -514,6 +523,7 @@ contains
        if( BND_U ) KKE = KE-2
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
           do k = KS, KKE
@@ -533,6 +543,7 @@ contains
        if( BND_U ) KKE = KE
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS,   JE+1
        do i = IS-1, IE
        do k = KS, KKE
@@ -542,6 +553,7 @@ contains
        end do
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS-1, JE
        do i = IS,   IE+1
        do k = KS, KKE
@@ -558,6 +570,7 @@ contains
        if( BND_U ) KKE = KE-1
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
           do k = KS, KKE
@@ -583,6 +596,7 @@ contains
        if( BND_U ) KKE = KE-1
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
           do k = KS, KKE
@@ -608,6 +622,7 @@ contains
        if( BND_U ) KKE = KE
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KKE
@@ -620,6 +635,7 @@ contains
        if( BND_U ) KKE = KE-1
 
        !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop collapse(2) async default(present)
        do j = JS, JE
        do i = IS, IE
           do k = KS, KKE
@@ -638,6 +654,7 @@ contains
        !##### advection of scalar quantity #####
        if ( USER_LS_TYPE == 'RICO' .OR. USER_LS_TYPE == 'BOMEX' ) then ! RICO or BOMEX
           !$omp parallel do private(i,j,k,iq,ratesum) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop collapse(2) async default(present) private(ratesum)
           do j = JS, JE
           do i = IS, IE
 
@@ -666,6 +683,7 @@ contains
           if( BND_U ) KKE = KE-1
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop collapse(2) async default(present)
           do j = JS, JE
           do i = IS, IE
              do k = KS, KKE
@@ -687,8 +705,12 @@ contains
 
           LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Parametarized Radiation (DYCOMS-II)'
 
+          !$acc kernels async default(present)
           flux_rad(:,:,:) = 0.0_RP
+          !$acc end kernels
 
+          !$acc parallel loop collapse(2) gang vector async default(present) &
+          !$acc private(k_cldtop, qtot, Qbelow, Qabove, QWSUM, dQ, dZ, dZ_CBRT)
           do j = JS, JE
           do i = IS, IE
              ! diagnose cloud top
@@ -744,6 +766,7 @@ contains
           end do
           end do
 
+          !$acc parallel loop collapse(3) async default(present) private(drhot)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -762,6 +785,7 @@ contains
 
           LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Parametarized Radiation (RICO)'
 
+          !$acc parallel loop collapse(3) gang vector async default(present) private(QHYD, LWPT, LWPT_a, drhot)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -784,6 +808,7 @@ contains
           LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Parametarized Radiation (BOMEX)'
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc parallel loop collapse(2) async default(present)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
@@ -802,6 +827,7 @@ contains
 
           LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Surface flux (RICO)'
 
+          !$acc parallel loop collapse(2) async default(present) private(Uabs, Cm, Ch, Ce, qv_evap)
           do j = JS-1, JE
           do i = IS-1, IE
 
@@ -852,6 +878,7 @@ contains
           if( HAS_SURFACE ) then
 
           !$omp parallel do private(i,j) OMP_SCHEDULE_
+          !$acc parallel loop collapse(2) async default(present)
           do j = JS, JE
           do i = IS, IE
              RHOT_tp(KS,i,j)      = RHOT_tp(KS,i,j) + ( SFLX_POTT(i,j) &
@@ -873,6 +900,7 @@ contains
 
           LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Surface flux (BOMEX)'
 
+          !$acc parallel loop collapse(2) async default(present) private(Uabs, Cm)
           do j = JS-1, JE
           do i = IS-1, IE
 
@@ -912,6 +940,7 @@ contains
           if( HAS_SURFACE ) then
 
           !$omp parallel do private(i,j) OMP_SCHEDULE_
+          !$acc parallel loop collapse(2) async default(present)
           do j = JS, JE
           do i = IS, IE
              RHOT_tp(KS,i,j)      = RHOT_tp(KS,i,j) + ( SFLX_POTT(i,j) &

@@ -57,6 +57,12 @@ module scale_atmos_dyn
   integer,  private              :: I_COMM_MOMX = 3
   integer,  private              :: I_COMM_MOMY = 4
   integer,  private              :: I_COMM_RHOT = 5
+  ! the time averages (DENS_av ...): exchanged at the same time as the state at the end of ATMOS_DYN
+  integer,  private              :: I_COMM_DENS_av
+  integer,  private              :: I_COMM_MOMZ_av
+  integer,  private              :: I_COMM_MOMX_av
+  integer,  private              :: I_COMM_MOMY_av
+  integer,  private              :: I_COMM_RHOT_av
   integer,  private, allocatable :: I_COMM_PROG(:)
   integer,  private, allocatable :: I_COMM_QTRC(:)
 
@@ -218,6 +224,31 @@ contains
        call COMM_vars8_init( 'MOMX', MOMX, I_COMM_MOMX )
        call COMM_vars8_init( 'MOMY', MOMY, I_COMM_MOMY )
        call COMM_vars8_init( 'RHOT', RHOT, I_COMM_RHOT )
+#ifdef _OPENACC
+       ! GPU: buffers of their own for the time averages, after those of PROG and QTRC, so that
+       ! both exchanges run at the same time (the arrays are given at each exchange; the
+       ! registered one gives only the shape)
+       I_COMM_DENS_av = 5 + VA + QA + 1
+       I_COMM_MOMZ_av = 5 + VA + QA + 2
+       I_COMM_MOMX_av = 5 + VA + QA + 3
+       I_COMM_MOMY_av = 5 + VA + QA + 4
+       I_COMM_RHOT_av = 5 + VA + QA + 5
+       call COMM_vars8_init( 'DENS_av', DENS, I_COMM_DENS_av )
+       call COMM_vars8_init( 'MOMZ_av', MOMZ, I_COMM_MOMZ_av )
+       call COMM_vars8_init( 'MOMX_av', MOMX, I_COMM_MOMX_av )
+       call COMM_vars8_init( 'MOMY_av', MOMY, I_COMM_MOMY_av )
+       call COMM_vars8_init( 'RHOT_av', RHOT, I_COMM_RHOT_av )
+#else
+       ! CPU: the time averages reuse the buffers of the state after its exchange, as in the
+       ! original (persistent requests are a limited resource, e.g. COMM_vsize_max_pc on A64FX)
+       I_COMM_DENS_av = I_COMM_DENS
+       I_COMM_MOMZ_av = I_COMM_MOMZ
+       I_COMM_MOMX_av = I_COMM_MOMX
+       I_COMM_MOMY_av = I_COMM_MOMY
+       I_COMM_RHOT_av = I_COMM_RHOT
+#endif
+
+       !$acc enter data copyin(num_diff, num_diff_q, wdamp_coef)
 
     else
 
@@ -311,7 +342,11 @@ contains
        PRC_TwoD
     use scale_comm_cartesC, only: &
        COMM_vars8, &
-       COMM_wait
+       COMM_wait, &
+       COMM_vars8_multi, &
+       COMM_wait_multi, &
+       COMM_vars8_multi4, &
+       COMM_wait_multi4
     use scale_atmos_dyn_tinteg_large, only: &
        ATMOS_DYN_tinteg_large
     implicit none
@@ -393,7 +428,7 @@ contains
     real(RP), intent(in)    :: DAMP_alpha_POTT(KA,IA,JA)
     real(RP), intent(in)    :: DAMP_alpha_QTRC(KA,IA,JA,BND_QA)
     real(RP), intent(in)    :: MFLUX_OFFSET_X(KA,JA,2)
-    real(RP), intent(in)    :: MFLUX_OFFSET_Y(KA,JA,2)
+    real(RP), intent(in)    :: MFLUX_OFFSET_Y(KA,IA,2)
 
     real(RP), intent(in)    :: divdmp_coef
 
@@ -413,13 +448,37 @@ contains
     real(DP), intent(in)    :: DTSEC_DYN
 
     ! for time integartion
-    real(RP) :: DENS00 (KA,IA,JA)   ! saved density before update
+#ifdef _OPENACC
+    real(RP), allocatable, save :: DENS00(:,:,:)
+#else
+    real(RP) :: DENS00(KA,IA,JA)
+#endif
 
     ! For tracer advection
     real(RP) :: dt
     integer  :: nstep
     integer  :: i, j, k, iq, n
     !---------------------------------------------------------------------------
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(DENS00) ) then
+   if ( lbound(DENS00,1) /= 1 .or. ubound(DENS00,1) /= KA .or. lbound(DENS00,2) /= 1 .or. ubound(DENS00,2) /= IA .or. lbound(DENS00,3) /= 1 .or. ubound(DENS00,3) /= JA ) then
+      !$acc exit data delete(DENS00)
+      deallocate( DENS00 )
+   endif
+endif
+if ( .not. allocated(DENS00) ) then
+   allocate( DENS00(KA,IA,JA) )
+   !$acc enter data create(DENS00)
+endif
+#endif
+!$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, PROG, DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, &
+    !$acc     QTRC_av) copyin(DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp, CORIOLIS, CDZ, CDX, CDY, &
+    !$acc     FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, PHI, GSQRT, J13G, J23G, MAPF, AQ_R, AQ_CV, &
+    !$acc     AQ_CP, AQ_MASS, REF_dens, REF_pott, REF_qv, REF_pres, BND_IQ, DAMP_DENS, DAMP_VELZ, DAMP_VELX, &
+    !$acc     DAMP_VELY, DAMP_POTT, DAMP_QTRC, DAMP_alpha_DENS, DAMP_alpha_VELZ, DAMP_alpha_VELX, &
+    !$acc     DAMP_alpha_VELY, DAMP_alpha_POTT, DAMP_alpha_QTRC, MFLUX_OFFSET_X, MFLUX_OFFSET_Y) &
+    !$acc     create(DENS00) async
 
     LOG_PROGRESS(*) 'atmosphere / dynamics'
 
@@ -429,6 +488,7 @@ contains
 
        call PROF_rapstart("DYN_Tinteg", 2)
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -439,6 +499,7 @@ contains
        enddo
        enddo
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -447,6 +508,7 @@ contains
        enddo
        enddo
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -455,6 +517,7 @@ contains
        enddo
        enddo
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -463,6 +526,7 @@ contains
        enddo
        enddo
 
+       !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -471,6 +535,7 @@ contains
        enddo
        enddo
 
+       !$acc parallel loop async collapse(3) default(present)
        do iq = 1, QA
        do j = JS, JE
        do i = IS, IE
@@ -483,37 +548,28 @@ contains
        enddo
        enddo
 
-       call COMM_vars8( DENS(:,:,:), I_COMM_DENS )
-       call COMM_vars8( MOMZ(:,:,:), I_COMM_MOMZ )
-       call COMM_vars8( MOMX(:,:,:), I_COMM_MOMX )
-       call COMM_vars8( MOMY(:,:,:), I_COMM_MOMY )
-       call COMM_vars8( RHOT(:,:,:), I_COMM_RHOT )
-       do iq = 1, QA
-          call COMM_vars8( QTRC(:,:,:,iq), I_COMM_QTRC(iq) )
-       enddo
+       call COMM_vars8_multi( (/ I_COMM_DENS, I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT /), &
+                              DENS, MOMZ, MOMX, MOMY, RHOT )
+       call COMM_vars8_multi4( QTRC(:,:,:,1:QA), I_COMM_QTRC(1:QA) )
 
-       call COMM_wait ( DENS(:,:,:), I_COMM_DENS, .false. )
-       call COMM_wait ( MOMZ(:,:,:), I_COMM_MOMZ, .false. )
-       call COMM_wait ( MOMX(:,:,:), I_COMM_MOMX, .false. )
-       call COMM_wait ( MOMY(:,:,:), I_COMM_MOMY, .false. )
-       call COMM_wait ( RHOT(:,:,:), I_COMM_RHOT, .false. )
-       do iq = 1, QA
-          call COMM_wait ( QTRC(:,:,:,iq), I_COMM_QTRC(iq), .false. )
-       enddo
+       call COMM_wait_multi( (/ I_COMM_DENS, I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT /), &
+                             DENS, MOMZ, MOMX, MOMY, RHOT, FILL_BND=.false. )
+       call COMM_wait_multi4( QTRC(:,:,:,1:QA), I_COMM_QTRC(1:QA), .false. )
 
        if ( USE_AVERAGE ) then
+          !$acc kernels
           DENS_av(:,:,:)   = DENS(:,:,:)
           MOMZ_av(:,:,:)   = MOMZ(:,:,:)
           MOMX_av(:,:,:)   = MOMX(:,:,:)
           MOMY_av(:,:,:)   = MOMY(:,:,:)
           RHOT_av(:,:,:)   = RHOT(:,:,:)
           QTRC_av(:,:,:,:) = QTRC(:,:,:,:)
+          !$acc end kernels
        endif
 
        call PROF_rapend("DYN_Tinteg", 2)
 
-       return
-    endif ! if DYN_NONE == .true.
+    else ! DYN_NONE == .false. (no early return: the routine is one OpenACC data region)
 
     call PROF_rapstart("DYN_Tinteg", 2)
 
@@ -554,79 +610,117 @@ contains
 
     if( BND_D .or. BND_U ) then
        !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k)
        do j  = JSB, JEB
        do i  = ISB, IEB
           if( BND_D ) then
              !DENS(   1:KS-1,i,j) = DENS(KS,i,j)
-             MOMZ(   1:KS-1,i,j) = 0.0_RP
-             MOMX(   1:KS-1,i,j) = MOMX(KS,i,j)
-             MOMY(   1:KS-1,i,j) = MOMY(KS,i,j)
-             RHOT(   1:KS-1,i,j) = RHOT(KS,i,j)
+             do k = 1, KS-1
+                MOMZ(k,i,j) = 0.0_RP
+             enddo
+             do k = 1, KS-1
+                MOMX(k,i,j) = MOMX(KS,i,j)
+             enddo
+             do k = 1, KS-1
+                MOMY(k,i,j) = MOMY(KS,i,j)
+             enddo
+             do k = 1, KS-1
+                RHOT(k,i,j) = RHOT(KS,i,j)
+             enddo
           endif
           if( BND_U ) then
              !DENS(KE+1:KA,  i,j) = DENS(KE,i,j)
-             MOMZ(KE+1:KA,  i,j) = 0.0_RP
-             MOMX(KE+1:KA,  i,j) = MOMX(KE,i,j)
-             MOMY(KE+1:KA,  i,j) = MOMY(KE,i,j)
-             RHOT(KE+1:KA,  i,j) = RHOT(KE,i,j)
+             do k = KE+1, KA
+                MOMZ(k,  i,j) = 0.0_RP
+             enddo
+             do k = KE+1, KA
+                MOMX(k,  i,j) = MOMX(KE,i,j)
+             enddo
+             do k = KE+1, KA
+                MOMY(k,  i,j) = MOMY(KE,i,j)
+             enddo
+             do k = KE+1, KA
+                RHOT(k,  i,j) = RHOT(KE,i,j)
+             enddo
           endif
        enddo
        enddo
 
     endif
 
-    !call COMM_vars8( DENS(:,:,:), I_COMM_DENS )
-    call COMM_vars8( MOMZ(:,:,:), I_COMM_MOMZ )
-    call COMM_vars8( MOMX(:,:,:), I_COMM_MOMX )
-    call COMM_vars8( MOMY(:,:,:), I_COMM_MOMY )
-    call COMM_vars8( RHOT(:,:,:), I_COMM_RHOT )
-
-    !call COMM_wait ( DENS(:,:,:), I_COMM_DENS, .false. )
-    call COMM_wait ( MOMZ(:,:,:), I_COMM_MOMZ, .false. )
-    call COMM_wait ( MOMX(:,:,:), I_COMM_MOMX, .false. )
-    call COMM_wait ( MOMY(:,:,:), I_COMM_MOMY, .false. )
-    call COMM_wait ( RHOT(:,:,:), I_COMM_RHOT, .false. )
+    ! GPU: the exchanges of the state and of the time averages run at the same time;
+    ! CPU: the averages reuse the state's buffers, so the state's exchange ends first
+    call COMM_vars8_multi( (/ I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT /), MOMZ, MOMX, MOMY, RHOT )
+#ifndef _OPENACC
+    call COMM_wait_multi( (/ I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT /), MOMZ, MOMX, MOMY, RHOT, &
+                          FILL_BND=.false. )
+#endif
 
     if ( USE_AVERAGE ) then
 
     if( BND_D .or. BND_U ) then
        !$omp parallel do private(i,j) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(2) default(present) private(k)
        do j  = JSB, JEB
        do i  = ISB, IEB
           if( BND_D ) then
-             DENS_av(   1:KS-1,i,j) = DENS_av(KS,i,j)
-             MOMZ_av(   1:KS-1,i,j) = 0.0_RP
-             MOMX_av(   1:KS-1,i,j) = MOMX_av(KS,i,j)
-             MOMY_av(   1:KS-1,i,j) = MOMY_av(KS,i,j)
-             RHOT_av(   1:KS-1,i,j) = RHOT_av(KS,i,j)
+             do k = 1, KS-1
+                DENS_av(k,i,j) = DENS_av(KS,i,j)
+             enddo
+             do k = 1, KS-1
+                MOMZ_av(k,i,j) = 0.0_RP
+             enddo
+             do k = 1, KS-1
+                MOMX_av(k,i,j) = MOMX_av(KS,i,j)
+             enddo
+             do k = 1, KS-1
+                MOMY_av(k,i,j) = MOMY_av(KS,i,j)
+             enddo
+             do k = 1, KS-1
+                RHOT_av(k,i,j) = RHOT_av(KS,i,j)
+             enddo
           endif
           if( BND_U ) then
-             DENS_av(KE+1:KA,  i,j) = DENS_av(KE,i,j)
-             MOMZ_av(KE+1:KA,  i,j) = 0.0_RP
-             MOMX_av(KE+1:KA,  i,j) = MOMX_av(KE,i,j)
-             MOMY_av(KE+1:KA,  i,j) = MOMY_av(KE,i,j)
-             RHOT_av(KE+1:KA,  i,j) = RHOT_av(KE,i,j)
+             do k = KE+1, KA
+                DENS_av(k,  i,j) = DENS_av(KE,i,j)
+             enddo
+             do k = KE+1, KA
+                MOMZ_av(k,  i,j) = 0.0_RP
+             enddo
+             do k = KE+1, KA
+                MOMX_av(k,  i,j) = MOMX_av(KE,i,j)
+             enddo
+             do k = KE+1, KA
+                MOMY_av(k,  i,j) = MOMY_av(KE,i,j)
+             enddo
+             do k = KE+1, KA
+                RHOT_av(k,  i,j) = RHOT_av(KE,i,j)
+             enddo
           endif
        enddo
        enddo
 
     endif
 
-    call COMM_vars8( DENS_av(:,:,:), I_COMM_DENS )
-    call COMM_vars8( MOMZ_av(:,:,:), I_COMM_MOMZ )
-    call COMM_vars8( MOMX_av(:,:,:), I_COMM_MOMX )
-    call COMM_vars8( MOMY_av(:,:,:), I_COMM_MOMY )
-    call COMM_vars8( RHOT_av(:,:,:), I_COMM_RHOT )
+    call COMM_vars8_multi( (/ I_COMM_DENS_av, I_COMM_MOMZ_av, I_COMM_MOMX_av, I_COMM_MOMY_av, I_COMM_RHOT_av /), &
+                           DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av )
 
-    call COMM_wait ( DENS_av(:,:,:), I_COMM_DENS, .false. )
-    call COMM_wait ( MOMZ_av(:,:,:), I_COMM_MOMZ, .false. )
-    call COMM_wait ( MOMX_av(:,:,:), I_COMM_MOMX, .false. )
-    call COMM_wait ( MOMY_av(:,:,:), I_COMM_MOMY, .false. )
-    call COMM_wait ( RHOT_av(:,:,:), I_COMM_RHOT, .false. )
+    endif
 
+#ifdef _OPENACC
+    call COMM_wait_multi( (/ I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT /), MOMZ, MOMX, MOMY, RHOT, &
+                          FILL_BND=.false. )
+#endif
+    if ( USE_AVERAGE ) then
+       call COMM_wait_multi( (/ I_COMM_DENS_av, I_COMM_MOMZ_av, I_COMM_MOMX_av, I_COMM_MOMY_av, I_COMM_RHOT_av /), &
+                             DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, FILL_BND=.false. )
     endif
 
     call PROF_rapend  ("DYN_Tinteg", 2)
+
+    endif ! DYN_NONE
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN

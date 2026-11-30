@@ -693,6 +693,12 @@ contains
                                              ATMOS_GRID_CARTESC_REAL_LAT, ATMOS_GRID_CARTESC_REAL_LATUY, ATMOS_GRID_CARTESC_REAL_LATXV, ATMOS_GRID_CARTESC_REAL_LATUV,     & ! [IN]
                                              Zsfc, LANDUSE_frac_land                                                                                                      ) ! [IN]
 
+    ! device copies for the routines on the GPU (updated when the heights are computed again)
+    !$acc update device(ATMOS_GRID_CARTESC_REAL_CZ, ATMOS_GRID_CARTESC_REAL_FZ, ATMOS_GRID_CARTESC_REAL_PHI, &
+    !$acc               ATMOS_GRID_CARTESC_REAL_F2H) if_present
+    !$acc enter data copyin(ATMOS_GRID_CARTESC_REAL_CZ, ATMOS_GRID_CARTESC_REAL_FZ, ATMOS_GRID_CARTESC_REAL_PHI, &
+    !$acc                   ATMOS_GRID_CARTESC_REAL_F2H)
+
     return
   end subroutine ATMOS_GRID_CARTESC_REAL_calc_Z
 

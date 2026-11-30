@@ -41,6 +41,9 @@ module scale_atmos_phy_tb_common
   public :: ATMOS_PHY_TB_calc_tend_MOMY
   public :: ATMOS_PHY_TB_calc_tend_phi
   public :: ATMOS_PHY_TB_calc_flux_phi
+#ifdef SCALE_CUDA
+  public :: ATMOS_PHY_TB_calc_tend_cuda
+#endif
 
   !-----------------------------------------------------------------------------
   !
@@ -54,6 +57,24 @@ module scale_atmos_phy_tb_common
   !
   !++ Private parameters & variables
   !
+#ifdef SCALE_CUDA
+  ! the tendencies from the SGS fluxes in CUDA C (scale_atmos_phy_tb_smg_cuda.cu)
+  interface
+     subroutine atmos_phy_tb_tend_cuda_c( &
+          KA, KS, KE, IA, IS, IE, JA, JS, JE, bnd_d, bnd_u, nq, iq, stream, &
+          RCDZ, RFDZ, RCDX, RFDX, RCDY, RFDY,                               &
+          qflx_momz, qflx_momx, qflx_momy, qflx_rhot, qflx_rhoq,            &
+          MOMZ_t, MOMX_t, MOMY_t, RHOT_t, RHOQ_t ) bind(C, name="atmos_phy_tb_tend_cuda")
+       use iso_c_binding, only: c_int, c_double, c_intptr_t
+       integer(c_int),      value :: KA, KS, KE, IA, IS, IE, JA, JS, JE, bnd_d, bnd_u, nq
+       integer(c_int),      intent(in) :: iq(*)
+       integer(c_intptr_t), value :: stream
+       real(c_double),      intent(in) :: RCDZ(*), RFDZ(*), RCDX(*), RFDX(*), RCDY(*), RFDY(*)
+       real(c_double),      intent(in) :: qflx_momz(*), qflx_momx(*), qflx_momy(*), qflx_rhot(*), qflx_rhoq(*)
+       real(c_double)                  :: MOMZ_t(*), MOMX_t(*), MOMY_t(*), RHOT_t(*), RHOQ_t(*)
+     end subroutine atmos_phy_tb_tend_cuda_c
+  end interface
+#endif
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -102,17 +123,108 @@ contains
     logical,  intent(in)  :: BND_U
 
     ! velocity
-    real(RP) :: VELZ_C (KA,IA,JA)
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELZ_C(:,:,:)
+#else
+    real(RP) :: VELZ_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELZ_XY(:,:,:)
+#else
     real(RP) :: VELZ_XY(KA,IA,JA)
-    real(RP) :: VELX_C (KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELX_C(:,:,:)
+#else
+    real(RP) :: VELX_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELX_YZ(:,:,:)
+#else
     real(RP) :: VELX_YZ(KA,IA,JA)
-    real(RP) :: VELY_C (KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELY_C(:,:,:)
+#else
+    real(RP) :: VELY_C(KA,IA,JA)
+#endif
+#ifdef _OPENACC
+    real(RP), allocatable, save :: VELY_ZX(:,:,:)
+#else
     real(RP) :: VELY_ZX(KA,IA,JA)
+#endif
 
     integer :: IIS, IIE, JJS, JJE
     integer :: KKS, KKE
     integer :: k, i, j
 
+#ifdef _OPENACC
+    ! work arrays kept on the device between calls
+    if ( allocated(VELZ_C) ) then
+       if ( lbound(VELZ_C,1) /= 1 .or. ubound(VELZ_C,1) /= KA .or. lbound(VELZ_C,2) /= 1 .or. ubound(VELZ_C,2) /= IA .or. lbound(VELZ_C,3) /= 1 .or. ubound(VELZ_C,3) /= JA ) then
+          !$acc exit data delete(VELZ_C)
+          deallocate( VELZ_C )
+       endif
+    endif
+    if ( .not. allocated(VELZ_C) ) then
+       allocate( VELZ_C(KA,IA,JA) )
+       !$acc enter data create(VELZ_C)
+    endif
+    if ( allocated(VELZ_XY) ) then
+       if ( lbound(VELZ_XY,1) /= 1 .or. ubound(VELZ_XY,1) /= KA .or. lbound(VELZ_XY,2) /= 1 .or. ubound(VELZ_XY,2) /= IA .or. lbound(VELZ_XY,3) /= 1 .or. ubound(VELZ_XY,3) /= JA ) then
+          !$acc exit data delete(VELZ_XY)
+          deallocate( VELZ_XY )
+       endif
+    endif
+    if ( .not. allocated(VELZ_XY) ) then
+       allocate( VELZ_XY(KA,IA,JA) )
+       !$acc enter data create(VELZ_XY)
+    endif
+    if ( allocated(VELX_C) ) then
+       if ( lbound(VELX_C,1) /= 1 .or. ubound(VELX_C,1) /= KA .or. lbound(VELX_C,2) /= 1 .or. ubound(VELX_C,2) /= IA .or. lbound(VELX_C,3) /= 1 .or. ubound(VELX_C,3) /= JA ) then
+          !$acc exit data delete(VELX_C)
+          deallocate( VELX_C )
+       endif
+    endif
+    if ( .not. allocated(VELX_C) ) then
+       allocate( VELX_C(KA,IA,JA) )
+       !$acc enter data create(VELX_C)
+    endif
+    if ( allocated(VELX_YZ) ) then
+       if ( lbound(VELX_YZ,1) /= 1 .or. ubound(VELX_YZ,1) /= KA .or. lbound(VELX_YZ,2) /= 1 .or. ubound(VELX_YZ,2) /= IA .or. lbound(VELX_YZ,3) /= 1 .or. ubound(VELX_YZ,3) /= JA ) then
+          !$acc exit data delete(VELX_YZ)
+          deallocate( VELX_YZ )
+       endif
+    endif
+    if ( .not. allocated(VELX_YZ) ) then
+       allocate( VELX_YZ(KA,IA,JA) )
+       !$acc enter data create(VELX_YZ)
+    endif
+    if ( allocated(VELY_C) ) then
+       if ( lbound(VELY_C,1) /= 1 .or. ubound(VELY_C,1) /= KA .or. lbound(VELY_C,2) /= 1 .or. ubound(VELY_C,2) /= IA .or. lbound(VELY_C,3) /= 1 .or. ubound(VELY_C,3) /= JA ) then
+          !$acc exit data delete(VELY_C)
+          deallocate( VELY_C )
+       endif
+    endif
+    if ( .not. allocated(VELY_C) ) then
+       allocate( VELY_C(KA,IA,JA) )
+       !$acc enter data create(VELY_C)
+    endif
+    if ( allocated(VELY_ZX) ) then
+       if ( lbound(VELY_ZX,1) /= 1 .or. ubound(VELY_ZX,1) /= KA .or. lbound(VELY_ZX,2) /= 1 .or. ubound(VELY_ZX,2) /= IA .or. lbound(VELY_ZX,3) /= 1 .or. ubound(VELY_ZX,3) /= JA ) then
+          !$acc exit data delete(VELY_ZX)
+          deallocate( VELY_ZX )
+       endif
+    endif
+    if ( .not. allocated(VELY_ZX) ) then
+       allocate( VELY_ZX(KA,IA,JA) )
+       !$acc enter data create(VELY_ZX)
+    endif
+#endif
+    !$acc data copy(S33_C, S11_C, S22_C, S31_C, S12_C, S23_C, S12_Z, S23_X, S31_Y, S2) copyin(DENS, MOMZ, &
+    !$acc     MOMX, &
+    !$acc     MOMY, GSQRT, J13G, J23G, MAPF) &
+    !$acc     create(VELZ_C, VELZ_XY, VELX_C, VELX_YZ, VELY_C, VELY_ZX)
 #ifdef DEBUG
     S33_C (:,:,:) = UNDEF
     S11_C (:,:,:) = UNDEF
@@ -136,6 +248,7 @@ contains
 
    ! momentum -> velocity
     !$omp parallel do
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-1, JE+1
     do i = IS-1, IE+1
     do k = KS-2, KE+1
@@ -153,6 +266,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JS-1, JE+1
     do i = IS-1, IE+1
        VELZ_XY(KE,i,j) = 0.0_RP
@@ -163,6 +277,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-2, JE+2
     do i = IS-2, IE+2
     do k = KS-1, KE+2
@@ -180,6 +295,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JS-2, JE+2
     do i = IS-2, IE+2
 #ifdef DEBUG
@@ -195,6 +311,7 @@ contains
 #endif
 
     !$omp parallel do
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-1, JE+1
     do i = IS-2, IE+1
     do k = KS-2, KE+2
@@ -212,6 +329,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JS-1, JE+1
     do i = IS-2, IE+1
        VELX_YZ(KE+1,i,j) = 0.0_RP
@@ -222,6 +340,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-2, JE+2
     do i = IS-1, IE+2
     do k = KS-2, KE+2
@@ -240,6 +359,7 @@ contains
     !$omp parallel do default(none)                   &
     !$omp shared(JS,JE,IS,IE,KS,KE,MOMY,DENS,VELY_ZX) &
     !$omp private(i,j,k) OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-2, JE+1
     do i = IS-1, IE+1
     do k = KS-2, KE+2
@@ -257,6 +377,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JS-2, JE+1
     do i = IS-1, IE+1
        VELY_ZX(KE+1,i,j) = 0.0_RP
@@ -267,6 +388,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(3) default(present)
     do j = JS-1, JE+2
     do i = IS-2, IE+2
     do k = KS-2, KE+2
@@ -297,6 +419,7 @@ contains
        ! dw/dz
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -314,6 +437,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
 #ifdef DEBUG
@@ -336,6 +460,7 @@ contains
        ! 1/2 * dw/dx
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -358,6 +483,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -397,6 +523,7 @@ contains
 
        ! (y edge, u,y,w)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS  , JJE
        do i = IIS-1, IIE
        do k = KKS, KKE
@@ -423,6 +550,7 @@ contains
        ! 1/2 * dw/dy
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -444,6 +572,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -483,6 +612,7 @@ contains
 
        ! (x edge; x,v,w)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS  , IIE
        do k = KKS, KKE
@@ -510,6 +640,7 @@ contains
        ! du/dx
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -528,6 +659,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -568,6 +700,7 @@ contains
        ! 1/2 * du/dz
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -588,6 +721,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -625,6 +759,7 @@ contains
 
        ! (y edge; u,y,w)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS  , JJE
        do i = IIS-1, IIE
        do k = KKS, KKE
@@ -652,6 +787,7 @@ contains
        ! 1/2 * du/dy
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -669,6 +805,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -710,6 +847,7 @@ contains
 
        ! (z edge; u,v,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS-1, IIE
        do k = KKS, KKE
@@ -728,6 +866,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE
        do i = IIS-1, IIE
        if( BND_D ) then
@@ -767,6 +906,7 @@ contains
        ! dv/dy
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -785,6 +925,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -825,6 +966,7 @@ contains
        ! 1/2 * dv/dx
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -846,6 +988,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -891,6 +1034,7 @@ contains
 
        ! (z edge; u,v,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS-1, IIE
        do k = KKS, KKE
@@ -911,6 +1055,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE
        do i = IIS-1, IIE
        if( BND_D ) then
@@ -955,6 +1100,7 @@ contains
        ! 1/2 * dv/dz
        ! (cell center; x,y,z)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -975,6 +1121,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        if( BND_D ) then
@@ -1012,6 +1159,7 @@ contains
 
        ! (x edge; x,v,w)
        !$omp parallel do
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE
        do i = IIS  , IIE
        do k = KKS, KKE
@@ -1042,6 +1190,7 @@ contains
        !$omp parallel do default(none)                                            &
        !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,S11_C,S22_C,S33_C,S31_C,S12_C,S23_C,S2) &
        !$omp private(i,j,k) OMP_SCHEDULE_ collapse(2)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS-1, JJE+1
        do i = IIS-1, IIE+1
        do k = KKS, KKE
@@ -1064,6 +1213,8 @@ contains
 
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_TB_calc_strain_tensor
@@ -1108,15 +1259,36 @@ contains
     logical,  intent(in)    :: BND_D
     logical,  intent(in)    :: BND_U
 
+#ifdef _OPENACC
+    real(RP), allocatable, save :: TEND(:,:,:)
+#else
     real(RP) :: TEND(KA,IA,JA)
+#endif
     real(RP) :: d(KA)
     integer :: KKS, KKE
     integer :: k, i, j
 
     ! (x-y plane; x,y,w)
+#ifdef _OPENACC
+! work arrays kept on the device between calls
+if ( allocated(TEND) ) then
+   if ( lbound(TEND,1) /= 1 .or. ubound(TEND,1) /= KA .or. lbound(TEND,2) /= 1 .or. ubound(TEND,2) /= IA .or. lbound(TEND,3) /= 1 .or. ubound(TEND,3) /= JA ) then
+      !$acc exit data delete(TEND)
+      deallocate( TEND )
+   endif
+endif
+if ( .not. allocated(TEND) ) then
+   allocate( TEND(KA,IA,JA) )
+   !$acc enter data create(TEND)
+endif
+#endif
+!$acc data copy(qflx_phi) copyin(DENS, PHI, Kh, GSQRT, J13G, J23G, MAPF, a, b, c) &
+    !$acc     create(TEND)
     if ( horizontal ) then
 !XFILL
+       !$acc kernels
        qflx_phi(:,:,:,ZDIR) = 0.0_RP
+       !$acc end kernels
     else
 
        KKS = KS-1
@@ -1126,6 +1298,7 @@ contains
 
        !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
        !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,DENS,Kh,FACT,PHI,qflx_phi,GSQRT,I_XYW,RFDZ,J33G,BND_D,BND_U)
+       !$acc parallel loop async collapse(3) default(present)
        do j = JJS, JJE
        do i = IIS, IIE
        do k = KKS, KKE
@@ -1149,6 +1322,7 @@ contains
        i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
        !$omp parallel do
+       !$acc parallel loop async collapse(2) default(present)
        do j = JJS, JJE
        do i = IIS, IIE
           if( BND_D ) then
@@ -1173,6 +1347,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,DENS,Kh,FACT,PHI,qflx_phi,GSQRT,I_XYZ,RFDX,J13G,I_UYZ) &
     !$omp shared(RCDZ)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JJS,   JJE
     do i = IIS-1, IIE
     do k = KKS, KKE
@@ -1199,6 +1374,7 @@ contains
     i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JJS,   JJE
     do i = IIS-1, IIE
        if( BND_D ) then
@@ -1247,6 +1423,7 @@ contains
     !$omp private(i,j,k) &
     !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,Kh,FACT,PHI,RFDY,DENS,qflx_phi,GSQRT,I_XYZ,J23G,I_XVZ,RCDZ) &
     !$omp shared(MAPF,I_XV)
+    !$acc parallel loop async collapse(3) default(present)
     do j = JJS-1, JJE
     do i = IIS,   IIE
     do k = KKS, KKE
@@ -1273,6 +1450,7 @@ contains
     i = IUNDEF; j = IUNDEF; k = IUNDEF
 #endif
     !$omp parallel do
+    !$acc parallel loop async collapse(2) default(present)
     do j = JJS-1, JJE
     do i = IIS,   IIE
        if( BND_D ) then
@@ -1326,6 +1504,7 @@ contains
 
        !$omp parallel do &
        !$omp private(d)
+       !$acc parallel loop async collapse(2) default(present) private(d)
        do j = JJS, JJE
        do i = IIS, IIE
 
@@ -1351,6 +1530,8 @@ contains
 
     end if
 
+    !$acc end data
+
     return
   end subroutine ATMOS_PHY_TB_calc_flux_phi
 
@@ -1360,6 +1541,7 @@ contains
        phi, &
        a, b, c, d, &
        KE_TB )
+    !$acc routine seq
     implicit none
     real(RP), intent(out) :: phi(KA)
     real(RP), intent(in)  :: a(KA)
@@ -1423,10 +1605,11 @@ contains
     integer , intent(in)  :: JJE
     logical , intent(in)  :: BND_D
     logical , intent(in)  :: BND_U
-    real(RP) :: fluxZ(KA)
+    real(RP) :: fzp, fzm
     integer  :: k, i, j
     integer  :: KKS, KKE
 
+!$acc data copy(MOMZ_t_TB) copyin(QFLX_MOMZ, GSQRT, J13G, J23G, MAPF)
     KKS = KS
     if( BND_D ) KKS = KS
     KKE = KE
@@ -1434,28 +1617,25 @@ contains
 
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k, &
-    !$omp         fluxZ) &
+    !$omp         fzp,fzm) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,I_XYZ,I_XYW,I_UYW,I_XVW,I_XY,I_XV,I_UY, &
     !$omp        MOMZ_t_TB,QFLX_MOMZ,GSQRT,J13G,J23G,J33G,MAPF,RFDZ,RCDX,RCDY,BND_D,BND_U)
+    !$acc parallel loop async collapse(2) default(present) private(k,fzp,fzm)
     do j = JJS, JJE
     do i = IIS, IIE
-       do k = KS, KE+1
-          fluxZ(k) = QFLX_MOMZ(k,i,j,ZDIR)
-       end do
-       if( BND_D ) then
-          fluxZ(KS) = 0.0_RP
-       endif
-       if( BND_U ) then
-          fluxZ(KE) = 0.0_RP
-       endif
        do k = KKS, KKE
+          ! vertical fluxes at k+1 and k (zero at the walls KS and KE)
+          fzp = QFLX_MOMZ(k+1,i,j,ZDIR)
+          if( BND_U .and. k+1 == KE ) fzp = 0.0_RP
+          fzm = QFLX_MOMZ(k,i,j,ZDIR)
+          if( ( BND_D .and. k == KS ) .or. ( BND_U .and. k == KE ) ) fzm = 0.0_RP
           MOMZ_t_TB(k,i,j) = &
             - ( ( ( QFLX_MOMZ(k,i  ,j,XDIR) &
                   - QFLX_MOMZ(k,i-1,j,XDIR) ) * RCDX(i) &
                 + ( QFLX_MOMZ(k,i,j  ,YDIR) &
                   - QFLX_MOMZ(k,i,j-1,YDIR) ) * RCDY(j) &
                 ) &
-              + ( fluxZ(k+1) - fluxZ(k) ) * RFDZ(k) &
+              + ( fzp - fzm ) * RFDZ(k) &
               )
        enddo
        if( BND_U ) then
@@ -1463,6 +1643,8 @@ contains
        endif
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_TB_calc_tend_MOMZ
@@ -1492,37 +1674,37 @@ contains
     integer , intent(in)  :: JJE
     logical , intent(in)  :: BND_D
     logical , intent(in)  :: BND_U
-    real(RP) :: fluxZ(KA)
+    real(RP) :: fzp, fzm
     integer  :: k, i, j
 
+!$acc data copy(MOMX_t_TB) copyin(QFLX_MOMX, GSQRT, MAPF, J13G, J23G)
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k, &
-    !$omp        fluxZ) &
+    !$omp        fzp,fzm) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,I_XYZ,I_UYZ,I_UVZ,I_UYW,I_UY,I_XY,I_UV, &
     !$omp        MOMX_t_TB,QFLX_MOMX,GSQRT,J13G,J23G,J33G,MAPF,RCDZ,RFDX,RCDY,BND_D,BND_U)
+    !$acc parallel loop async collapse(2) default(present) private(k,fzp,fzm)
     do j = JJS, JJE
     do i = IIS, IIE
-       do k = KS-1, KE
-          fluxZ(k) = QFLX_MOMX(k,i,j,ZDIR)
-       end do
-       if( BND_D ) then
-          fluxZ(KS-1) = 0.0_RP
-       endif
-       if( BND_U ) then
-          fluxZ(KE  ) = 0.0_RP
-       endif
        do k = KS, KE
+          ! vertical fluxes at k and k-1 (zero at the walls KS-1 and KE)
+          fzp = QFLX_MOMX(k,i,j,ZDIR)
+          if( BND_U .and. k == KE ) fzp = 0.0_RP
+          fzm = QFLX_MOMX(k-1,i,j,ZDIR)
+          if( BND_D .and. k-1 == KS-1 ) fzm = 0.0_RP
           MOMX_t_TB(k,i,j) = &
                - ( ( ( QFLX_MOMX(k,i+1,j,XDIR) &
                      - QFLX_MOMX(k,i  ,j,XDIR) ) * RFDX(i) &
                    + ( QFLX_MOMX(k,i,j  ,YDIR) &
                      - QFLX_MOMX(k,i,j-1,YDIR) ) * RCDY(j) &
                    ) &
-                 + ( fluxZ(k) - fluxZ(k-1) ) * RCDZ(k) &
+                 + ( fzp - fzm ) * RCDZ(k) &
                  )
        enddo
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_TB_calc_tend_MOMX
@@ -1553,37 +1735,37 @@ contains
     integer , intent(in)  :: JJE
     logical , intent(in)  :: BND_D
     logical , intent(in)  :: BND_U
-    real(RP) :: fluxZ(KA)
+    real(RP) :: fzp, fzm
     integer  :: k, i, j
 
+!$acc data copy(MOMY_t_TB) copyin(QFLX_MOMY, GSQRT, MAPF, J13G, J23G)
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k, &
-    !$omp         fluxZ) &
+    !$omp         fzp,fzm) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,I_XVZ,I_UVZ,I_XYZ,I_XVW,I_XV,I_UV,I_XY, &
     !$omp        MOMY_t_TB,QFLX_MOMY,GSQRT,J13G,J23G,J33G,MAPF,RCDZ,RCDX,RFDY,BND_D,BND_U)
+    !$acc parallel loop async collapse(2) default(present) private(k,fzp,fzm)
     do j = JJS, JJE
     do i = IIS, IIE
-       do k = KS-1, KE
-          fluxZ(k) = QFLX_MOMY(k,i,j,ZDIR)
-       end do
-       if( BND_D ) then
-          fluxZ(KS-1) = 0.0_RP
-       endif
-       if( BND_U ) then
-          fluxZ(KE  ) = 0.0_RP
-       endif
        do k = KS, KE
+          ! vertical fluxes at k and k-1 (zero at the walls KS-1 and KE)
+          fzp = QFLX_MOMY(k,i,j,ZDIR)
+          if( BND_U .and. k == KE ) fzp = 0.0_RP
+          fzm = QFLX_MOMY(k-1,i,j,ZDIR)
+          if( BND_D .and. k-1 == KS-1 ) fzm = 0.0_RP
           MOMY_t_TB(k,i,j) = &
                - ( ( ( QFLX_MOMY(k,i  ,j,XDIR) &
                      - QFLX_MOMY(k,i-1,j,XDIR) ) * RCDX(i) &
                    + ( QFLX_MOMY(k,i,j+1,YDIR) &
                      - QFLX_MOMY(k,i,j  ,YDIR) ) * RFDY(j) &
                    ) &
-                 + ( fluxZ(k) - fluxZ(k-1) ) * RCDZ(k) &
+                 + ( fzp - fzm ) * RCDZ(k) &
                  )
        enddo
     enddo
     enddo
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_TB_calc_tend_MOMY
@@ -1615,40 +1797,84 @@ contains
     integer , intent(in)  :: JJE
     logical , intent(in)  :: BND_D
     logical , intent(in)  :: BND_U
-    real(RP) :: fluxZ(0:KA)
+    real(RP) :: fzp, fzm
     integer  :: k, i, j
 
+!$acc data copy(phi_t_TB) copyin(QFLX_phi, GSQRT, J13G, J23G, MAPF)
     !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
     !$omp private(i,j,k, &
-    !$omp         fluxZ) &
+    !$omp         fzp,fzm) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,I_XYZ,I_UYZ,I_XVZ,I_XYW,I_XY,I_UY,I_XV, &
     !$omp        phi_t_TB,QFLX_phi,GSQRT,MAPF, &
     !$omp        J13G,J23G,J33G,RCDZ,RCDX,RCDY,BND_D,BND_U)
+    !$acc parallel loop async collapse(2) default(present) private(k,fzp,fzm)
     do j = JJS, JJE
     do i = IIS, IIE
-       do k = KS-1, KE
-          fluxZ(k) = QFLX_phi(k,i,j,ZDIR)
-       end do
-       if( BND_D ) then
-          fluxZ(KS-1) = 0.0_RP
-       endif
-       if( BND_U ) then
-          fluxZ(KE  ) = 0.0_RP
-       endif
        do k = KS, KE
+          ! vertical fluxes at k and k-1 (zero at the walls KS-1 and KE)
+          fzp = QFLX_phi(k,i,j,ZDIR)
+          if( BND_U .and. k == KE ) fzp = 0.0_RP
+          fzm = QFLX_phi(k-1,i,j,ZDIR)
+          if( BND_D .and. k-1 == KS-1 ) fzm = 0.0_RP
           phi_t_TB(k,i,j) = &
                - ( ( ( QFLX_phi(k,i  ,j,XDIR) &
                      - QFLX_phi(k,i-1,j,XDIR) ) * RCDX(i) &
                    + ( QFLX_phi(k,i,j  ,YDIR) &
                      - QFLX_phi(k,i,j-1,YDIR) ) * RCDY(j) &
                    ) &
-                 + ( fluxZ(k) - fluxZ(k-1) ) * RCDZ(k) &
+                 + ( fzp - fzm ) * RCDZ(k) &
                  )
        enddo
     enddo
     enddo
 
+    !$acc end data
+
     return
   end subroutine ATMOS_PHY_TB_calc_tend_phi
+
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_TB_calc_tend_MOMZ, _MOMX, _MOMY and _phi (RHOT and the tracers iq(1:nq)) in CUDA C:
+  !> the divergences of the fluxes are added to the tendencies over the inner domain. Launched on
+  !> the OpenACC queue without waiting; the arrays must be on the device.
+  subroutine ATMOS_PHY_TB_calc_tend_cuda( &
+       MOMZ_t_TB, MOMX_t_TB, MOMY_t_TB, RHOT_t_TB, RHOQ_t_TB, &
+       QFLX_MOMZ, QFLX_MOMX, QFLX_MOMY, QFLX_RHOT, QFLX_RHOQ, &
+       nq, iq, BND_D, BND_U )
+    use openacc, only: &
+       acc_get_cuda_stream, &
+       acc_async_noval
+    use scale_atmos_grid_cartesC, only: &
+       RCDZ => ATMOS_GRID_CARTESC_RCDZ, &
+       RFDZ => ATMOS_GRID_CARTESC_RFDZ, &
+       RCDX => ATMOS_GRID_CARTESC_RCDX, &
+       RFDX => ATMOS_GRID_CARTESC_RFDX, &
+       RCDY => ATMOS_GRID_CARTESC_RCDY, &
+       RFDY => ATMOS_GRID_CARTESC_RFDY
+    implicit none
+    real(RP), intent(inout) :: MOMZ_t_TB(KA,IA,JA), MOMX_t_TB(KA,IA,JA), MOMY_t_TB(KA,IA,JA)
+    real(RP), intent(inout) :: RHOT_t_TB(KA,IA,JA), RHOQ_t_TB(KA,IA,JA,QA)
+    real(RP), intent(in)    :: QFLX_MOMZ(KA,IA,JA,3), QFLX_MOMX(KA,IA,JA,3), QFLX_MOMY(KA,IA,JA,3)
+    real(RP), intent(in)    :: QFLX_RHOT(KA,IA,JA,3), QFLX_RHOQ(KA,IA,JA,3,QA)
+    integer,  intent(in)    :: nq
+    integer,  intent(in)    :: iq(:)
+    logical,  intent(in)    :: BND_D, BND_U
+    !---------------------------------------------------------------------------
+
+    !$acc host_data use_device(RCDZ, RFDZ, RCDX, RFDX, RCDY, RFDY, &
+    !$acc     QFLX_MOMZ, QFLX_MOMX, QFLX_MOMY, QFLX_RHOT, QFLX_RHOQ, &
+    !$acc     MOMZ_t_TB, MOMX_t_TB, MOMY_t_TB, RHOT_t_TB, RHOQ_t_TB)
+    call atmos_phy_tb_tend_cuda_c( KA, KS, KE, IA, IS, IE, JA, JS, JE,                               &
+                                   merge(1, 0, BND_D), merge(1, 0, BND_U), nq, iq,                  &
+                                   acc_get_cuda_stream(acc_async_noval),                            &
+                                   RCDZ, RFDZ, RCDX, RFDX, RCDY, RFDY,                              &
+                                   QFLX_MOMZ, QFLX_MOMX, QFLX_MOMY, QFLX_RHOT, QFLX_RHOQ,           &
+                                   MOMZ_t_TB, MOMX_t_TB, MOMY_t_TB, RHOT_t_TB, RHOQ_t_TB            )
+    !$acc end host_data
+
+    return
+  end subroutine ATMOS_PHY_TB_calc_tend_cuda
+#endif
 
 end module scale_atmos_phy_tb_common
