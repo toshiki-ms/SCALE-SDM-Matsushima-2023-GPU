@@ -428,4 +428,8 @@ include $(TOPDIR)/utils/make/Make_environments
 ifneq ($(SCALE_IGNORE_SRCDEP),T)
 -include depend
 endif
+# the Power API interface (module pwrf) in scale_prof.F90 is built with -DPWRAPI
+ifneq ($(findstring -DPWRAPI,$(FFLAGS)),)
+MODS += $(BUILD_DIR)/pwrf.mod
+endif
 # DO NOT DELETE

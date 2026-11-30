@@ -96,7 +96,7 @@ To enable optimized communication, following settings should be included in run.
 ```
 
 If you control power management for FX1000, add "-DPWRAPI -DPWRAPI_FX" to FFLAGS_FAST in  ~/sysdep/Makedef.FUGAKU.
-Separately, in order to compile scale_prof.F90, it is necessary to include the module file of the interface to call PowerAPI from Fortran, which is provided by the vendor, in the include files." 
+The Fortran interface to the Power API (module pwrf) is in scale_prof.F90; link the Power API library, e.g. add "-L/opt/FJSVtcs/pwrm/aarch64/lib64 -lpwr" to SCALE_MATHLIB_LIBS.
 To manage Power Knob, the following settings should be included in run.conf 
 
 ```

@@ -8,6 +8,87 @@
 !!
 !<
 #include "scalelib.h"
+#ifdef PWRAPI
+!-------------------------------------------------------------------------------
+!> Fortran interface to the Power API of the Fujitsu Technical Computing Suite (pwr.h, pwrtypes.h;
+!! link with -lpwr): the functions and constants scale_prof uses. The vendor's Fortran module is not
+!! installed on every A64FX system (Wisteria/BDEC-01 Odyssey has the C library only). The constants
+!! are those of pwrtypes.h. iso_c_binding is used publicly, as scale_prof expects.
+module pwrf
+  use iso_c_binding
+  implicit none
+
+  integer(c_int), parameter :: PWR_RET_SUCCESS    = 0
+  integer(c_int), parameter :: PWR_CNTXT_DEFAULT  = 0
+  integer(c_int), parameter :: PWR_CNTXT_FX1000   = 1   ! TCS FX1000 extension
+  integer(c_int), parameter :: PWR_ROLE_APP       = 0
+  integer(c_int), parameter :: PWR_ATTR_FREQ      = 9   ! double, Hz
+  integer(c_int), parameter :: PWR_ATTR_ENERGY    = 12  ! double, joules
+  integer(c_int), parameter :: PWR_ATTR_ECO_STATE = 23  ! uint64_t (TCS extension)
+
+  interface
+     function PWR_CntxtInit( cntxt_type, role, name, cntxt ) result( rc ) bind(C, name='PWR_CntxtInit')
+       import :: c_int, c_char, c_ptr
+       integer(c_int), value          :: cntxt_type, role
+       character(kind=c_char), intent(in) :: name(*)
+       type(c_ptr),    intent(out)    :: cntxt
+       integer(c_int)                 :: rc
+     end function PWR_CntxtInit
+     function PWR_CntxtDestroy( cntxt ) result( rc ) bind(C, name='PWR_CntxtDestroy')
+       import :: c_int, c_ptr
+       type(c_ptr), value :: cntxt
+       integer(c_int)     :: rc
+     end function PWR_CntxtDestroy
+     function PWR_CntxtGetObjByName( cntxt, name, obj ) result( rc ) bind(C, name='PWR_CntxtGetObjByName')
+       import :: c_int, c_char, c_ptr
+       type(c_ptr), value                 :: cntxt
+       character(kind=c_char), intent(in) :: name(*)
+       type(c_ptr), intent(out)           :: obj
+       integer(c_int)                     :: rc
+     end function PWR_CntxtGetObjByName
+     function PWR_ObjGetChildren( obj, grp ) result( rc ) bind(C, name='PWR_ObjGetChildren')
+       import :: c_int, c_ptr
+       type(c_ptr), value       :: obj
+       type(c_ptr), intent(out) :: grp
+       integer(c_int)           :: rc
+     end function PWR_ObjGetChildren
+     function PWR_GrpDestroy( grp ) result( rc ) bind(C, name='PWR_GrpDestroy')
+       import :: c_int, c_ptr
+       type(c_ptr), value :: grp
+       integer(c_int)     :: rc
+     end function PWR_GrpDestroy
+     function PWR_GrpGetNumObjs( grp ) result( n ) bind(C, name='PWR_GrpGetNumObjs')
+       import :: c_int, c_ptr
+       type(c_ptr), value :: grp
+       integer(c_int)     :: n
+     end function PWR_GrpGetNumObjs
+     function PWR_ObjAttrGetValue( obj, attr, val, ts ) result( rc ) bind(C, name='PWR_ObjAttrGetValue')
+       import :: c_int, c_ptr, c_int64_t
+       type(c_ptr),        value :: obj
+       integer(c_int),     value :: attr
+       type(c_ptr),        value :: val   ! address of the value (double or uint64_t)
+       integer(c_int64_t)        :: ts    ! PWR_Time (uint64_t, ns)
+       integer(c_int)            :: rc
+     end function PWR_ObjAttrGetValue
+     function PWR_ObjAttrSetValue( obj, attr, val ) result( rc ) bind(C, name='PWR_ObjAttrSetValue')
+       import :: c_int, c_ptr
+       type(c_ptr),    value :: obj
+       integer(c_int), value :: attr
+       type(c_ptr),    value :: val
+       integer(c_int)        :: rc
+     end function PWR_ObjAttrSetValue
+     function PWR_GrpAttrSetValue( grp, attr, val, status ) result( rc ) bind(C, name='PWR_GrpAttrSetValue')
+       import :: c_int, c_ptr
+       type(c_ptr),    value :: grp
+       integer(c_int), value :: attr
+       type(c_ptr),    value :: val
+       type(c_ptr),    value :: status
+       integer(c_int)        :: rc
+     end function PWR_GrpAttrSetValue
+  end interface
+
+end module pwrf
+#endif
 module scale_prof
   !-----------------------------------------------------------------------------
   !
