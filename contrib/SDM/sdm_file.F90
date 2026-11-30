@@ -1,0 +1,3490 @@
+#include "scalelib.h"
+module m_sdm_file
+   !$ use omp_lib
+   use, intrinsic :: ieee_arithmetic
+   use netcdf
+   use scale_precision
+   use scale_io
+   use scale_const, only: &
+      CONST_UNDEF2, CONST_UNDEF4, CONST_UNDEF8, CONST_UNDEF
+
+   implicit none
+   private
+
+   public :: sdm_restart_create, sdm_restart_read
+   public :: sdm_history_create, sdm_history_write, sdm_history_close
+
+   public :: FILE_PARTICLE_setup
+   public :: FILE_PARTICLE_finalize
+   public :: FILE_PARTICLE_create
+   public :: FILE_PARTICLE_open
+   public :: FILE_PARTICLE_close
+
+   public :: FILE_PARTICLE_reg
+   public :: FILE_PARTICLE_reg_axis
+   public :: FILE_PARTICLE_endreg
+
+   public :: FILE_PARTICLE_write_header
+   public :: FILE_PARTICLE_write
+   public :: FILE_PARTICLE_read
+
+   public :: HISTORY_PARTICLE_reg_axis
+   public :: HISTORY_PARTICLE_write_steps
+   public :: HISTORY_PARTICLE_write
+
+   interface sdm_restart_create
+      module procedure sdm_restart_create
+      module procedure sdm_restart_create_ipos
+   end interface sdm_restart_create
+
+   interface sdm_restart_read
+      module procedure sdm_restart_read
+      module procedure sdm_restart_read_ipos
+   end interface sdm_restart_read
+
+   interface sdm_history_write
+      module procedure sdm_history_write
+      module procedure sdm_history_write_ipos
+   end interface sdm_history_write
+
+   interface HISTORY_PARTICLE_write
+      module procedure HISTORY_PARTICLE_write_rdp
+      module procedure HISTORY_PARTICLE_write_rsp
+      module procedure HISTORY_PARTICLE_write_i1
+      module procedure HISTORY_PARTICLE_write_i2
+      module procedure HISTORY_PARTICLE_write_i4
+      module procedure HISTORY_PARTICLE_write_i8
+      module procedure HISTORY_PARTICLE_write_logical
+      module procedure HISTORY_PARTICLE_write_2d_rdp
+      module procedure HISTORY_PARTICLE_write_2d_rsp
+   end interface
+
+   interface HISTORY_PARTICLE_write_iptoi2
+      module procedure HISTORY_PARTICLE_write_i4toi2
+      module procedure HISTORY_PARTICLE_write_i8toi2
+   end interface
+
+   interface HISTORY_PARTICLE_write_rptoi2
+      module procedure HISTORY_PARTICLE_write_rdptoi2
+      module procedure HISTORY_PARTICLE_write_rsptoi2
+   end interface
+
+   interface HISTORY_PARTICLE_write_rp_log10
+      module procedure HISTORY_PARTICLE_write_rdp_log10
+      module procedure HISTORY_PARTICLE_write_rsp_log10
+   end interface
+
+   interface FILE_PARTICLE_reg_attribute
+      module procedure FILE_PARTICLE_reg_attribute_rsp
+      module procedure FILE_PARTICLE_reg_attribute_rdp
+      module procedure FILE_PARTICLE_reg_attribute_i2
+      module procedure FILE_PARTICLE_reg_attribute_isp
+      module procedure FILE_PARTICLE_reg_attribute_idp
+      module procedure FILE_PARTICLE_reg_attribute_char
+   end interface FILE_PARTICLE_reg_attribute
+
+   interface FILE_PARTICLE_write_axis
+      module procedure FILE_PARTICLE_write_axis_rsp
+      module procedure FILE_PARTICLE_write_axis_rdp
+   end interface FILE_PARTICLE_write_axis
+
+   interface FILE_PARTICLE_write
+      module procedure FILE_PARTICLE_write_rdp
+      module procedure FILE_PARTICLE_write_rsp
+      module procedure FILE_PARTICLE_write_2d_rdp
+      module procedure FILE_PARTICLE_write_2d_rsp
+      module procedure FILE_PARTICLE_write_i2
+      module procedure FILE_PARTICLE_write_i4
+      module procedure FILE_PARTICLE_write_i8
+   end interface
+
+   interface FILE_PARTICLE_read_axis
+      module procedure FILE_PARTICLE_read_axis_rsp
+      module procedure FILE_PARTICLE_read_axis_rdp
+   end interface FILE_PARTICLE_read_axis
+
+   interface FILE_PARTICLE_read
+      module procedure FILE_PARTICLE_read_rdp
+      module procedure FILE_PARTICLE_read_rsp
+      module procedure FILE_PARTICLE_read_2d_rdp
+      module procedure FILE_PARTICLE_read_2d_rsp
+      module procedure FILE_PARTICLE_read_i2
+      module procedure FILE_PARTICLE_read_i4
+      module procedure FILE_PARTICLE_read_i8
+   end interface
+
+   character(len=H_MID) :: FILE_HISTORY_PARTICLE_H_TITLE = 'SCALE-RM FILE_PARTICLE OUTPUT' !< title of the output file
+
+   ! namelist variables
+   integer              :: FILE_PARTICLE_DEFLATE_LEVEL = 2
+
+   ! half precision (if supported)
+#if defined PGI
+   integer, parameter :: RLP=2
+#elif defined A64FX
+   integer, parameter :: RLP=2
+#else
+   integer, parameter :: RLP=4
+#endif
+
+   integer(1),  parameter, public :: UNDEF_BYTE  = -128
+   integer(2),  parameter, public :: UNDEF_SHORT = -32768
+   integer(SP), parameter, public :: UNDEF_INT   = (-2)**31
+   integer(DP), parameter, public :: UNDEF_INT64 = (-2_8)**63
+
+   ! netcdf setting for compression
+   character(len=H_SHORT) :: real_datatype
+
+   integer,parameter :: file_max = 10
+   integer,parameter :: nvars_max = 100
+   integer, save :: fid_=0
+
+   type ncvarinfo
+      integer :: varid
+      character(len=H_SHORT) :: name
+      character(len=H_LONG)  :: long_name
+      character(len=H_SHORT) :: units
+      character(len=H_SHORT) :: standard_name
+      integer :: ndims
+      integer, allocatable :: dimids(:)
+      integer :: nf90_datatype
+      character(len=H_SHORT) :: datatype
+      integer, allocatable :: chunk(:)
+   end type ncvarinfo
+
+   type fileinfo
+      integer :: fid
+      character(len=H_SHORT) :: basename
+      type(ncvarinfo) :: vars_info(nvars_max)
+      integer :: nvars=0
+      integer :: blocksize
+      integer :: chunksize
+      character(len=H_SHORT) :: REAL_DATATYPE
+      integer :: step=1
+      integer :: step_ti=1
+
+      real(SP),    allocatable :: particle_work_r4(:)
+      real(DP),    allocatable :: particle_work_r8(:)
+      integer(1),  allocatable :: particle_work_i1(:)
+      integer(2),  allocatable :: particle_work_i2(:)
+      integer(SP), allocatable :: particle_work_i4(:)
+      integer(DP), allocatable :: particle_work_i8(:)
+
+   end type fileinfo
+
+   type(fileinfo) :: files(file_max)
+
+   integer :: varid_time
+   integer :: varid_nsd
+   integer :: varid_range
+
+   ! ids
+   integer :: index_dimid
+   integer :: numasl_dimid
+   integer :: nv_dimid
+   integer :: time_dimid
+   integer :: step_dimid
+
+   integer :: varid_nsdb
+   integer :: varid_z
+   integer :: varid_x
+   integer :: varid_y
+   integer :: varid_nd
+   integer :: varid_rad
+   integer :: varid_maero
+   integer :: varid_act
+   integer :: varid_id
+   integer :: varid_irank
+   integer :: varid_prank
+
+   NAMELIST / PARAM_FILE_PARTICLE / &
+      FILE_PARTICLE_DEFLATE_LEVEL
+
+contains
+
+   subroutine FILE_PARTICLE_setup
+      use scale_prc, only: &
+         PRC_abort
+      integer :: ierr
+
+      rewind(IO_FID_CONF)
+      read(IO_FID_CONF,nml=PARAM_FILE_PARTICLE,iostat=ierr)
+      if( ierr < 0 ) then !--- missing
+         LOG_INFO("FILE_PARTICLE_setup",*) 'Not found namelist. Default used.'
+      elseif( ierr > 0 ) then !--- fatal error
+         LOG_ERROR("FILE_PARTICLE_setup",*) 'Not appropriate names in namelist PARAM_FILE_PARTICLE. Check!'
+         call PRC_abort
+      endif
+      LOG_NML(PARAM_FILE_PARTICLE)
+
+
+   end subroutine FILE_PARTICLE_setup
+
+   subroutine FILE_PARTICLE_finalize
+
+   end subroutine FILE_PARTICLE_finalize
+
+   subroutine FILE_PARTICLE_create(fid,FILE_PARTICLE_BASENAME,BLOCKSIZE,CHUNKSIZE,REAL_DATATYPE)
+      use scale_prc, only: &
+         PRC_myrank
+      integer, intent(out) :: fid
+      character(len=H_LONG), intent(in) :: FILE_PARTICLE_BASENAME
+      integer, intent(in) :: BLOCKSIZE
+      integer, intent(in) :: CHUNKSIZE
+      character(len=H_SHORT), intent(in) :: REAL_DATATYPE
+      character(len=H_LONG) :: basename
+      character(len=H_LONG) :: OUT_FILE_NAME
+      character(len=H_LONG) :: fname
+
+      fid_ = fid_ + 1
+      fid = fid_
+
+      basename = FILE_PARTICLE_BASENAME
+
+      call IO_get_fname( &
+       fname, &
+       trim(basename), &
+       rank=PRC_myrank )
+
+      OUT_FILE_NAME = trim(fname) // ".nc"
+      call check( nf90_create(OUT_FILE_NAME, ior(NF90_CLOBBER, NF90_NETCDF4), files(fid)%fid) )
+
+      files(fid)%basename = trim(OUT_FILE_NAME)
+
+      files(fid)%blocksize = blocksize
+      files(fid)%chunksize = chunksize
+      files(fid)%real_datatype = real_datatype
+
+      if( files(fid)%REAL_DATATYPE == "REAL4" .or. files(fid)%REAL_DATATYPE == "REAL2" ) then
+         allocate( files(fid)%particle_work_r4(files(fid)%chunksize) )
+      elseif( files(fid)%REAL_DATATYPE == "REAL8" ) then
+         allocate( files(fid)%particle_work_r8(files(fid)%chunksize) )
+      endif
+
+      allocate( files(fid)%particle_work_i1(files(fid)%chunksize) )
+      allocate( files(fid)%particle_work_i2(files(fid)%chunksize) )
+      allocate( files(fid)%particle_work_i4(files(fid)%chunksize) )
+      allocate( files(fid)%particle_work_i8(files(fid)%chunksize) )
+
+      if( allocated( files(fid)%particle_work_r4 ) ) then
+         files(fid)%particle_work_r4 = CONST_UNDEF4
+      endif
+
+      if( allocated( files(fid)%particle_work_r8 ) ) then
+         files(fid)%particle_work_r8 = CONST_UNDEF8
+      endif
+
+      files(fid)%particle_work_i1 = UNDEF_BYTE
+      files(fid)%particle_work_i2 = UNDEF_SHORT
+      files(fid)%particle_work_i4 = UNDEF_INT
+      files(fid)%particle_work_i8 = UNDEF_INT64
+
+   end subroutine FILE_PARTICLE_create
+
+   subroutine FILE_PARTICLE_open(fid,FILE_PARTICLE_BASENAME,BLOCKSIZE,REAL_DATATYPE)
+      use scale_prc, only: &
+         PRC_myrank
+      use scale_prc_cartesC, only: &
+         PRC_NUM_X, &
+         PRC_NUM_Y, &
+         PRC_NUM_Z, &
+         PRC_2Drank
+      integer, intent(out) :: fid
+      character(len=H_LONG), intent(in) :: FILE_PARTICLE_BASENAME
+      integer, intent(in) :: BLOCKSIZE
+      character(len=H_SHORT), intent(in) :: REAL_DATATYPE
+      character(len=H_LONG) :: basename
+      character(len=H_LONG) :: OUT_FILE_NAME
+      character(len=H_LONG) :: fname
+      integer :: rankx, ranky, rank
+
+      fid_ = fid_ + 1
+      fid = fid_
+
+      basename = FILE_PARTICLE_BASENAME
+
+      !rankx = PRC_2Drank(PRC_myrank,1)
+      !if( rankx>=PRC_NUM_X/2 ) then
+      !   rankx = rankx - PRC_NUM_X/2
+      !endif
+      !ranky = PRC_2Drank(PRC_myrank,2)
+      !if( ranky>=PRC_NUM_Y/2 ) then
+      !   ranky = ranky - PRC_NUM_Y/2
+      !endif
+      !rank = PRC_2Drank(PRC_myrank,3) + rankx*PRC_NUM_Z + ranky*PRC_NUM_Z*PRC_NUM_X
+      rank = PRC_myrank
+
+      call IO_get_fname( &
+       fname, &
+       trim(basename), &
+       rank=rank )
+
+      OUT_FILE_NAME = trim(fname) // ".nc"
+
+      call check( nf90_open(OUT_FILE_NAME, NF90_NOWRITE, files(fid)%fid) )
+
+      files(fid)%basename = trim(OUT_FILE_NAME)
+
+      files(fid)%blocksize = blocksize
+      files(fid)%real_datatype = real_datatype
+
+   end subroutine FILE_PARTICLE_open
+
+   subroutine FILE_PARTICLE_close(fid)
+      integer, intent(in) :: fid
+
+      files(fid)%nvars = 0
+      files(fid)%step = 1
+      files(fid)%step_ti = 1
+      call check( nf90_close(files(fid)%fid) )
+
+      if( allocated( files(fid)%particle_work_r4 ) ) then
+         deallocate( files(fid)%particle_work_r4 )
+      endif
+
+      if( allocated( files(fid)%particle_work_r8 ) ) then
+         deallocate( files(fid)%particle_work_r8 )
+      endif
+
+      if( allocated( files(fid)%particle_work_i1 ) ) then
+         deallocate( files(fid)%particle_work_i1 )
+      endif
+
+      if( allocated( files(fid)%particle_work_i2 ) ) then
+         deallocate( files(fid)%particle_work_i2 )
+      endif
+
+      if( allocated( files(fid)%particle_work_i4 ) ) then
+         deallocate( files(fid)%particle_work_i4 )
+      endif
+
+      if( allocated( files(fid)%particle_work_i8 ) ) then
+         deallocate( files(fid)%particle_work_i8 )
+      endif
+
+   end subroutine FILE_PARTICLE_close
+
+   subroutine FILE_PARTICLE_reg(fid,name,long_name,units,standard_name,ndims,dims,datatype,id,chunk,fillvalue)
+      integer :: fid
+      character(len=*), intent(in)  :: name
+      character(len=*), intent(in)  :: long_name
+      character(len=*), intent(in)  :: units
+      character(len=*), intent(in)  :: standard_name
+      integer, intent(in)           :: ndims
+      integer, intent(in)           :: dims(:)
+      character(len=*), intent(in)  :: datatype
+      integer, intent(out)          :: id
+      integer, intent(in), optional :: chunk(:)
+      logical, intent(in), optional :: fillvalue
+
+      integer :: nf90_real_datatype
+      integer :: nf90_datatype
+      logical :: fillvalue_
+
+      if( files(fid)%nvars+1>=nvars_max ) then
+         stop
+      endif
+
+      id = files(fid)%nvars + 1
+
+      files(fid)%vars_info(id)%name = name
+      files(fid)%vars_info(id)%long_name = long_name
+      files(fid)%vars_info(id)%units = units
+      files(fid)%vars_info(id)%standard_name = standard_name
+      if( allocated( files(fid)%vars_info(id)%dimids) ) then
+         deallocate( files(fid)%vars_info(id)%dimids )
+      endif
+      allocate( files(fid)%vars_info(id)%dimids(1:ndims) )
+
+      files(fid)%vars_info(id)%dimids(1:ndims) = dims(:)
+      files(fid)%vars_info(id)%ndims = ndims
+
+      if( files(fid)%real_datatype == "REAL8" ) then
+         nf90_real_datatype = NF90_REAL8
+      elseif( files(fid)%real_datatype == "REAL4" ) then
+         nf90_real_datatype = NF90_REAL
+      elseif( files(fid)%real_datatype == "REAL2" ) then
+         nf90_real_datatype = NF90_REAL
+      endif
+
+      if( datatype == "REAL" ) then
+         nf90_datatype = nf90_real_datatype
+      elseif( datatype == "REAL8" ) then
+         nf90_datatype = NF90_REAL8
+      elseif( datatype == "REAL4" ) then
+         nf90_datatype = NF90_REAL
+      elseif( datatype == "REAL2" ) then
+         nf90_datatype = NF90_REAL
+      elseif( datatype == "BYTE" ) then
+         nf90_datatype = NF90_BYTE
+      elseif( datatype == "SHORT" ) then
+         nf90_datatype = NF90_SHORT
+      elseif( datatype == "INT" ) then
+         nf90_datatype = NF90_INT
+      elseif( datatype == "INT64" ) then
+         nf90_datatype = NF90_INT64
+      endif
+
+      files(fid)%vars_info(id)%nf90_datatype = nf90_datatype
+
+      if( datatype == "REAL" ) then
+         files(fid)%vars_info(id)%datatype = real_datatype
+      else
+         files(fid)%vars_info(id)%datatype = datatype
+      endif
+
+      if( allocated( files(fid)%vars_info(id)%chunk) ) then
+         deallocate( files(fid)%vars_info(id)%chunk )
+      endif
+
+      if( present(chunk) ) then
+         allocate( files(fid)%vars_info(id)%chunk(1:ndims) )
+         files(fid)%vars_info(id)%chunk(1:ndims) = chunk(:)
+      endif
+
+      files(fid)%nvars = files(fid)%nvars + 1
+
+      ! define variables
+      if( .not. allocated(files(fid)%vars_info(id)%chunk) ) then
+
+         call check( nf90_def_var(files(fid)%fid, files(fid)%vars_info(id)%name, files(fid)%vars_info(id)%nf90_datatype, files(fid)%vars_info(id)%dimids, files(fid)%vars_info(id)%varid ) )
+
+      else
+
+         call check( nf90_def_var(files(fid)%fid, &
+            files(fid)%vars_info(id)%name, files(fid)%vars_info(id)%nf90_datatype, files(fid)%vars_info(id)%dimids, files(fid)%vars_info(id)%varid,  &
+            chunksizes=files(fid)%vars_info(id)%chunk, shuffle=.true., fletcher32=.false., deflate_level=FILE_PARTICLE_DEFLATE_LEVEL ) )
+
+      endif
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'long_name', files(fid)%vars_info(id)%long_name) )
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'units', files(fid)%vars_info(id)%units ) )
+
+      if( files(fid)%vars_info(id)%standard_name /= "" ) then
+         call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'standard_name', files(fid)%vars_info(id)%standard_name) )
+      endif
+
+      ! missing_value
+      fillvalue_ = .true.
+      if( present(fillvalue) ) then
+         fillvalue_ = fillvalue
+      endif
+
+      if( fillvalue_ ) then
+
+         if( files(fid)%vars_info(id)%nf90_datatype     == NF90_REAL ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    CONST_UNDEF4) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', CONST_UNDEF4) )
+         elseif( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    CONST_UNDEF8) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', CONST_UNDEF8) )
+         elseif( files(fid)%vars_info(id)%nf90_datatype == NF90_BYTE ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    UNDEF_BYTE) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', UNDEF_BYTE) )
+         elseif( files(fid)%vars_info(id)%nf90_datatype == NF90_SHORT ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    UNDEF_SHORT) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', UNDEF_SHORT) )
+         elseif( files(fid)%vars_info(id)%nf90_datatype == NF90_INT ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    UNDEF_INT) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', UNDEF_INT) )
+         elseif( files(fid)%vars_info(id)%nf90_datatype == NF90_INT64 ) then
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, '_FillValue',    UNDEF_INT64) )
+            call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'missing_value', UNDEF_INT64) )
+         endif
+
+      endif
+
+      ! for half precision
+      if( files(fid)%vars_info(id)%nf90_datatype == nf90_real_datatype .and. files(fid)%real_datatype == "REAL2" ) then
+         call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, 'real_precision',    "half") )
+      endif
+
+   end subroutine FILE_PARTICLE_reg
+
+   subroutine FILE_PARTICLE_reg_attribute_rsp(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      real(SP), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_rsp
+
+   subroutine FILE_PARTICLE_reg_attribute_rdp(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      real(DP), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_rdp
+
+   subroutine FILE_PARTICLE_reg_attribute_i2(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      integer(2), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_i2
+
+   subroutine FILE_PARTICLE_reg_attribute_isp(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      integer(SP), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_isp
+
+   subroutine FILE_PARTICLE_reg_attribute_idp(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      integer(DP), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_idp
+
+   subroutine FILE_PARTICLE_reg_attribute_char(fid,id,attribute,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      character(len=*), intent(in) :: attribute
+      character(len=*), intent(in) :: val
+
+      ! attributes for variables
+      call check( nf90_put_att(files(fid)%fid, files(fid)%vars_info(id)%varid, attribute, val) )
+
+   end subroutine FILE_PARTICLE_reg_attribute_char
+
+   subroutine FILE_PARTICLE_reg_axis(fid, name, dim, dimid)
+      integer, intent(in) :: fid
+      character(len=*), intent(in) :: name
+      integer, intent(in) :: dim
+      integer, intent(out) :: dimid
+
+      call check( nf90_def_dim(files(fid)%fid, name, dim, dimid) )
+
+   end subroutine FILE_PARTICLE_reg_axis
+
+   subroutine FILE_PARTICLE_endreg(fid)
+      integer, intent(in) :: fid
+
+      call check( nf90_enddef(files(fid)%fid) )
+
+   end subroutine FILE_PARTICLE_endreg
+
+   subroutine FILE_PARTICLE_write_header(fid)
+      use scale_prc, only: &
+         PRC_myrank, &
+         PRC_abort
+      use scale_prc_cartesC, only: &
+         PRC_2Drank,     &
+         PRC_NUM_X,      &
+         PRC_NUM_Y,      &
+         PRC_NUM_Z,      &
+         PRC_PERIODIC_X, &
+         PRC_PERIODIC_Y
+      use scale_time, only: &
+         TIME_NOWDATE,     &
+         TIME_NOWSUBSEC,   &
+         !TIME_NOWSTEP,     &
+         TIME_DTSEC,       &
+         !TIME_STARTDAYSEC, &
+         NOWSEC => TIME_NOWDAYSEC
+      use scale_calendar, only: &
+         CALENDAR_get_name
+      use scale_file, only: &
+         FILE_get_CFtunits
+      use scale_atmos_grid_cartesC_index
+      integer, intent(in) :: fid
+
+      character(len=H_LONG) :: title
+      character(len=34) :: tunits
+      character(len=H_SHORT) :: calendar
+      character(len=7) :: flag
+
+      ! global attribute (inherited from scale-rm netcdf file)
+      title = FILE_HISTORY_PARTICLE_H_TITLE
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "title", title) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "source", H_SOURCE) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "institution", H_INSTITUTE) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "rankid", PRC_myrank) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "grid_name", "cartesC" ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_rankz", (/PRC_2Drank(PRC_myrank,3)/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_rankx", (/PRC_2Drank(PRC_myrank,1)/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_ranky", (/PRC_2Drank(PRC_myrank,2)/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_num_z", (/PRC_NUM_Z/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_num_x", (/PRC_NUM_X/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_prc_num_y", (/PRC_NUM_Y/) ) )
+
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_periodic_z", "false" ) )
+      if( PRC_PERIODIC_X ) then
+         flag = "true"
+      else
+         flag = "false"
+      endif
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_periodic_x", flag ) )
+
+      if( PRC_PERIODIC_Y ) then
+         flag = "true"
+      else
+         flag = "false"
+      endif
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_periodic_y", flag ) )
+
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_kmaxg", (/KMAXG/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_imaxg", (/IMAXG/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_jmaxg", (/JMAXG/) ) )
+
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_khalo", (/KHALO/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_ihalo", (/IHALO/) ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "scale_cartesC_index_jhalo", (/JHALO/) ) )
+
+      call CALENDAR_get_name( calendar )
+      call FILE_get_CFtunits( TIME_NOWDATE, tunits )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "calendar", calendar ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "time_units", tunits ) )
+      call check( nf90_put_att(files(fid)%fid, NF90_GLOBAL, "time_start", (/TIME_NOWSUBSEC/) ) )
+
+   end subroutine FILE_PARTICLE_write_header
+
+   subroutine FILE_PARTICLE_write_axis_rsp(fid,varid,dim,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: dim
+      integer, intent(in) :: varid
+      real(SP), intent(in) :: val(dim)
+
+      call check( nf90_put_var(files(fid)%fid, files(fid)%vars_info(varid)%varid, val, start = (/1/), count = (/dim/)) )
+
+   end subroutine FILE_PARTICLE_write_axis_rsp
+
+   subroutine FILE_PARTICLE_write_axis_rdp(fid,varid,dim,val)
+      integer, intent(in) :: fid
+      integer, intent(in) :: dim
+      integer, intent(in) :: varid
+      real(DP), intent(in) :: val(dim)
+
+      call check( nf90_put_var(files(fid)%fid, files(fid)%vars_info(varid)%varid, val, start = (/1/), count = (/dim/)) )
+
+   end subroutine FILE_PARTICLE_write_axis_rdp
+
+   subroutine FILE_PARTICLE_write_npb(fid,id,nb,npb)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: nb
+      integer, intent(in) :: npb(nb)
+      integer :: start(1), count(1)
+      integer :: varid
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/1/)
+      count = (/nb/)
+      call check( nf90_put_var(files(fid)%fid, varid, npb, start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_write_npb
+
+   subroutine FILE_PARTICLE_write_rdp(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      real(DP), intent(in) :: sddata(:)
+      integer, intent(in) :: st
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+      integer :: dim
+
+      dim = size(sddata)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/st/)
+      count = (/dim/)
+
+      if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+         files(fid)%particle_work_r8 = CONST_UNDEF8
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r8(ilist(n)) = sddata(ilist(n))
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:dim), start = start, count = count) )
+      elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+         files(fid)%particle_work_r4 = CONST_UNDEF4
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n)),RLP) ! cast
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+      elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+         files(fid)%particle_work_r4 = CONST_UNDEF4
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n)),SP)
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+      endif
+
+   end subroutine FILE_PARTICLE_write_rdp
+
+   subroutine FILE_PARTICLE_write_rsp(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      real(SP), intent(in) :: sddata(:)
+      integer, intent(in) :: st
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+      integer :: dim
+
+      dim = size(sddata)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/st/)
+      count = (/dim/)
+
+      if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+         files(fid)%particle_work_r8 = CONST_UNDEF8
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r8(ilist(n)) = sddata(ilist(n))
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:dim), start = start, count = count) )
+      elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+         files(fid)%particle_work_r4 = CONST_UNDEF4
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n)),RLP) ! cast
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+      elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+         files(fid)%particle_work_r4 = CONST_UNDEF4
+         do n = 1, num_of_valid_particles
+            files(fid)%particle_work_r4(ilist(n)) = sddata(ilist(n))
+         enddo
+         call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+      endif
+
+   end subroutine FILE_PARTICLE_write_rsp
+
+   subroutine FILE_PARTICLE_write_2d_rdp(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: st
+      real(DP), intent(in) :: sddata(:,:)
+      integer :: start(2), count(2)
+      integer :: n,s
+      integer :: varid
+      integer :: dim, dim2
+
+      dim = size(sddata,1)
+      dim2 = size(sddata,2)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do s = 1, dim2
+         start = (/st, s/)
+         count = (/dim, 1/)
+
+         if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+            files(fid)%particle_work_r8 = CONST_UNDEF8
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r8(ilist(n)) = sddata(ilist(n),s)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:dim), start = start, count = count) )
+         elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+            files(fid)%particle_work_r4 = CONST_UNDEF4
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n),s),RLP) ! cast
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+         elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+            files(fid)%particle_work_r4 = CONST_UNDEF4
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n),s),SP)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+         endif
+
+      enddo
+
+   end subroutine FILE_PARTICLE_write_2d_rdp
+
+   subroutine FILE_PARTICLE_write_2d_rsp(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: st
+      real(SP), intent(in) :: sddata(:,:)
+      integer :: start(2), count(2)
+      integer :: n,s
+      integer :: varid
+      integer :: dim, dim2
+
+      dim = size(sddata,1)
+      dim2 = size(sddata,2)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do s = 1, dim2
+         start = (/st, s/)
+         count = (/dim, 1/)
+
+         if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+            files(fid)%particle_work_r8 = CONST_UNDEF8
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r8(ilist(n)) = sddata(ilist(n),s)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:dim), start = start, count = count) )
+         elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+            files(fid)%particle_work_r4 = CONST_UNDEF4
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r4(ilist(n)) = real(sddata(ilist(n),s),RLP) ! cast
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+         elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+            files(fid)%particle_work_r4 = CONST_UNDEF4
+            do n = 1, num_of_valid_particles
+               files(fid)%particle_work_r4(ilist(n)) = sddata(ilist(n),s)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:dim), start = start, count = count) )
+         endif
+
+      enddo
+
+   end subroutine FILE_PARTICLE_write_2d_rsp
+
+   subroutine FILE_PARTICLE_write_i2(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: st
+      integer(2), intent(in) :: sddata(:)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+      integer :: dim
+
+      dim = size(sddata)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/st/)
+      count = (/dim/)
+
+      files(fid)%particle_work_i2 = UNDEF_SHORT
+      do n = 1, num_of_valid_particles
+         files(fid)%particle_work_i2(ilist(n)) = sddata(ilist(n))
+      enddo
+      call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:dim), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_write_i2
+
+   subroutine FILE_PARTICLE_write_i4(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: st
+      integer(4), intent(in) :: sddata(:)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+      integer :: dim
+
+      dim = size(sddata)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/st/)
+      count = (/dim/)
+
+      files(fid)%particle_work_i4 = UNDEF_INT
+      do n = 1, num_of_valid_particles
+         files(fid)%particle_work_i4(ilist(n)) = sddata(ilist(n))
+      enddo
+      call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i4(1:dim), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_write_i4
+
+   subroutine FILE_PARTICLE_write_i8(fid,id,num_of_valid_particles,ilist,st,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: st
+      integer(8), intent(in) :: sddata(:)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+      integer :: dim
+
+      dim = size(sddata)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      start = (/st/)
+      count = (/dim/)
+
+      files(fid)%particle_work_i8 = UNDEF_INT64
+      do n = 1, num_of_valid_particles
+         files(fid)%particle_work_i8(ilist(n)) = sddata(ilist(n))
+      enddo
+      call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i8(1:dim), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_write_i8
+
+   subroutine FILE_PARTICLE_read_axis_rdp(fid,name,dim,data)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: dim
+      real(DP), intent(out) :: data(dim)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/dim/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, data(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_axis_rdp
+
+   subroutine FILE_PARTICLE_read_axis_rsp(fid,name,dim,data)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: dim
+      real(SP), intent(out) :: data(dim)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/dim/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, data(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_axis_rsp
+
+   subroutine FILE_PARTICLE_read_rdp(fid,name,num_of_particles,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      real(DP), intent(out) :: sddata(num_of_particles)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/files(fid)%blocksize/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, sddata(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_rdp
+
+   subroutine FILE_PARTICLE_read_rsp(fid,name,num_of_particles,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      real(SP), intent(out) :: sddata(num_of_particles)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/files(fid)%blocksize/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, sddata(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_rsp
+
+   subroutine FILE_PARTICLE_read_2d_rdp(fid,name,num_of_particles,numatype,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      integer, intent(in) :: numatype
+      real(DP), intent(out) :: sddata(num_of_particles,numatype)
+
+      integer :: start(2), count(2)
+      integer :: n,s
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      do s = 1, numatype
+         start = (/1, s/)
+         count = (/files(fid)%blocksize, 1/)
+
+         call check( nf90_get_var(files(fid)%fid, varid, sddata(:,s), start = start, count = count) )
+      enddo
+
+   end subroutine FILE_PARTICLE_read_2d_rdp
+
+   subroutine FILE_PARTICLE_read_2d_rsp(fid,name,num_of_particles,numatype,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      integer, intent(in) :: numatype
+      real(SP), intent(out) :: sddata(num_of_particles,numatype)
+
+      integer :: start(2), count(2)
+      integer :: n,s
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      do s = 1, numatype
+         start = (/1, s/)
+         count = (/files(fid)%blocksize, 1/)
+
+         call check( nf90_get_var(files(fid)%fid, varid, sddata(:,s), start = start, count = count) )
+      enddo
+
+   end subroutine FILE_PARTICLE_read_2d_rsp
+
+   subroutine FILE_PARTICLE_read_i2(fid,name,num_of_particles,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      integer(2), intent(out) :: sddata(num_of_particles)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/files(fid)%blocksize/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, sddata(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_i2
+
+   subroutine FILE_PARTICLE_read_i4(fid,name,num_of_particles,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      integer(4), intent(out) :: sddata(num_of_particles)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/files(fid)%blocksize/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, sddata(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_i4
+
+   subroutine FILE_PARTICLE_read_i8(fid,name,num_of_particles,sddata)
+      integer, intent(in) :: fid
+      character(len=*), intent(in)  :: name
+      integer, intent(in) :: num_of_particles
+      integer(8), intent(out) :: sddata(num_of_particles)
+      integer :: start(1), count(1)
+      integer :: n
+      integer :: varid
+
+      call check( nf90_inq_varid(files(fid)%fid, trim(name), varid) )
+
+      start = (/1/)
+      count = (/files(fid)%blocksize/)
+
+      call check( nf90_get_var(files(fid)%fid, varid, sddata(:), start = start, count = count) )
+
+   end subroutine FILE_PARTICLE_read_i8
+
+   subroutine HISTORY_PARTICLE_reg_axis(fid, nv_dimid, time_dimid, step_dimid)
+      integer, intent(in) :: fid
+      integer, intent(out) :: nv_dimid
+      integer, intent(out) :: time_dimid
+      integer, intent(out) :: step_dimid
+      character(len=H_SHORT) :: name
+      character(len=H_LONG)  :: long_name
+      character(len=H_SHORT) :: units
+      character(len=H_SHORT) :: standard_name
+      integer :: ndims
+      character(len=H_SHORT) :: datatype
+
+      call check( nf90_def_dim(files(fid)%fid, 'nv', 2, nv_dimid) )
+      call check( nf90_def_dim(files(fid)%fid, 'time', NF90_UNLIMITED, time_dimid) )
+      call check( nf90_def_dim(files(fid)%fid, 'step', NF90_UNLIMITED, step_dimid) )
+
+      name = "time"
+      long_name = "time"
+      units = "seconds"
+      standard_name = ""
+      ndims = 1
+      datatype = "REAL8"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name,ndims,(/time_dimid/),datatype,varid_time,fillvalue=.false.)
+
+      name = "NSD"
+      long_name = "number of SDs"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = "INT"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name,ndims,(/time_dimid/),datatype,varid_nsd,fillvalue=.false.)
+
+      name = "range"
+      long_name = "range of steps"
+      units = "1"
+      standard_name = ""
+      ndims = 2
+      datatype = "INT"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name,ndims,(/nv_dimid,time_dimid/),datatype,varid_range,fillvalue=.false.)
+
+   end subroutine HISTORY_PARTICLE_reg_axis
+
+   subroutine HISTORY_PARTICLE_write_steps(fid,NOWSEC,num_of_valid_particles,range)
+      integer, intent(in) :: fid
+      real(DP), intent(in) :: NOWSEC
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(out) :: range(2)
+      integer :: step, step_ti
+
+      step = files(fid)%step
+      step_ti = files(fid)%step_ti
+
+      call check( nf90_put_var(files(fid)%fid, files(fid)%vars_info(varid_time)%varid, (/NOWSEC/), start = (/step_ti/), count = (/1/)) )
+
+      if( num_of_valid_particles == 0 ) then
+         range(1) = -1
+         range(2) = -2
+      elseif( num_of_valid_particles > 0 ) then
+         ! count steps
+         range(1) = step
+         range(2) = step + ( ceiling( real(num_of_valid_particles,SP) / real(files(fid)%blocksize,SP) ) -1 )
+      endif
+
+      call check( nf90_put_var(files(fid)%fid, files(fid)%vars_info(varid_nsd)%varid, (/num_of_valid_particles/), start = (/step_ti/), count = (/1/)) )
+      call check( nf90_put_var(files(fid)%fid, files(fid)%vars_info(varid_range)%varid, range, start = (/1, step_ti/), count = (/2, 1/)) )
+
+      ! update counter
+      if( num_of_valid_particles > 0 ) then
+         files(fid)%step = range(2) + 1
+      endif
+      files(fid)%step_ti = files(fid)%step_ti + 1
+
+   end subroutine HISTORY_PARTICLE_write_steps
+
+   subroutine HISTORY_PARTICLE_write_npb(fid,id,num_of_valid_particles,ilist,range,nb,sst,sen)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer,intent(in) :: range(2)
+      integer, intent(in) :: nb
+      integer, intent(in) :: sst(nb), sen(nb)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, step, j, c
+      integer :: varid
+      integer :: npb(nb)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         start = (/1,step/)
+         count = (/nb, 1/)
+
+         npb = 0
+
+         n = ns
+         do j = 1, nb
+
+            c = 0
+            do while( ilist(n) >= sst(j) .and. ilist(n) <= sen(j) .and. n <= ne )
+               n = n + 1
+               c = c + 1
+            enddo
+
+            npb(j) = c
+
+         enddo
+
+         call check( nf90_put_var(files(fid)%fid, varid, npb, start = start, count = count) )
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_npb
+
+   subroutine HISTORY_PARTICLE_write_rdp(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer,intent(in) :: range(2)
+      real(DP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r8(n-nns+1) = sddata(ilist(n))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = real(sddata(ilist(n)),RLP) ! cast
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = sddata(ilist(n))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rdp
+
+   subroutine HISTORY_PARTICLE_write_rsp(fid,id,num_of_valid_particles,ilist,range,sddata,rounding)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer,intent(in) :: range(2)
+      real(SP), intent(in) :: sddata(:)
+      character(len=*), intent(in), optional :: rounding
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r8(n-nns+1) = sddata(ilist(n))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               if( present(rounding) ) then
+                  if( rounding=="down" ) then
+                     call ieee_set_rounding_mode(ieee_down)
+                     do n = nns, nne
+                        files(fid)%particle_work_r4(n-nns+1) = real(sddata(ilist(n)),RLP) ! cast
+                     enddo
+                     call ieee_set_rounding_mode(ieee_nearest)
+                  endif
+               else
+                  do n = nns, nne
+                     files(fid)%particle_work_r4(n-nns+1) = real(sddata(ilist(n)),RLP) ! cast
+                  enddo
+               endif
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = sddata(ilist(n))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rsp
+
+   subroutine HISTORY_PARTICLE_write_rsp_log10(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer,intent(in) :: range(2)
+      real(SP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r8(n-nns+1) = log10(sddata(ilist(n)))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = real(log10(sddata(ilist(n))),RLP) ! cast
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = log10(sddata(ilist(n)))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rsp_log10
+
+   subroutine HISTORY_PARTICLE_write_rdp_log10(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer,intent(in) :: range(2)
+      real(DP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r8(n-nns+1) = log10(sddata(ilist(n)))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = real(log10(sddata(ilist(n))),RLP) ! cast
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do n = nns, nne
+                  files(fid)%particle_work_r4(n-nns+1) = log10(sddata(ilist(n)))
+               enddo
+               call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rdp_log10
+
+   subroutine HISTORY_PARTICLE_write_rsptoi2(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      real(SP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+      integer :: tmp(files(fid)%chunksize)
+      integer,parameter :: shift = 9
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               tmp(n-nns+1) = sddata(ilist(n)) ! convert to integer
+               files(fid)%particle_work_i2(n-nns+1) = shifta(tmp(n-nns+1), shift)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rsptoi2
+
+   subroutine HISTORY_PARTICLE_write_rdptoi2(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      real(DP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+      integer(DP) :: tmp(files(fid)%chunksize)
+      integer,parameter :: shift = 38
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               tmp(n-nns+1) = sddata(ilist(n)) ! convert to integer
+               !print*,tmp(n-nns+1),shifta(tmp(n-nns+1), shift)
+               files(fid)%particle_work_i2(n-nns+1) = shifta(tmp(n-nns+1), shift)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_rdptoi2
+
+   subroutine HISTORY_PARTICLE_write_i8(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(DP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i8(n-nns+1) = sddata(ilist(n))
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i8(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i8
+
+   subroutine HISTORY_PARTICLE_write_i4(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(SP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i4(n-nns+1) = sddata(ilist(n))
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i4(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i4
+
+   subroutine HISTORY_PARTICLE_write_i2(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(2), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i2(n-nns+1) = sddata(ilist(n))
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i2
+
+   subroutine HISTORY_PARTICLE_write_i4toi2(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(SP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+      integer, parameter :: shift = 9
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i2(n-nns+1) = shifta(sddata(ilist(n)),shift)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i4toi2
+
+   subroutine HISTORY_PARTICLE_write_i8toi2(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(DP), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+      integer, parameter :: shift = 38
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i2(n-nns+1) = shifta(sddata(ilist(n)),shift)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i8toi2
+
+   subroutine HISTORY_PARTICLE_write_i2_lr(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(2), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+      integer, parameter :: shift = 2
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i2(n-nns+1) = shifta(sddata(ilist(n)), shift)
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i2(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i2_lr
+
+   subroutine HISTORY_PARTICLE_write_i1(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      integer(1), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               files(fid)%particle_work_i1(n-nns+1) = sddata(ilist(n))
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i1(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_i1
+
+   subroutine HISTORY_PARTICLE_write_logical(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      logical(1), intent(in) :: sddata(:)
+      integer :: start(2), count(2)
+      integer :: ns, ne
+      integer :: n, m, step
+      integer :: varid
+      integer :: nns, nne
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,step/)
+            count = (/nne-nns+1, 1/)
+
+            do n = nns, nne
+               if( sddata(ilist(n))) then
+                  files(fid)%particle_work_i1(n-nns+1) = 1
+               else
+                  files(fid)%particle_work_i1(n-nns+1) = 0
+               endif
+            enddo
+            call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_i1(1:nne-nns+1), start = start, count = count) )
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_logical
+
+   subroutine HISTORY_PARTICLE_write_2d_rdp(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      real(DP), intent(in) :: sddata(:,:)
+      integer :: start(3), count(3)
+      integer :: ns, ne
+      integer :: n,m,i,step
+      integer :: varid
+      integer :: dim2
+      integer :: nns, nne
+
+      dim2 = size(sddata,2)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,1, step/)
+            count = (/nne-nns+1, 1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r8(n-nns+1) = sddata(ilist(n),i)
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+               enddo
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r4(n-nns+1) = real(sddata(ilist(n),i),RLP) ! cast
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+               enddo
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r4(n-nns+1) = sddata(ilist(n),i)
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+               enddo
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_2d_rdp
+
+   subroutine HISTORY_PARTICLE_write_2d_rsp(fid,id,num_of_valid_particles,ilist,range,sddata)
+      integer, intent(in) :: fid
+      integer, intent(in) :: id
+      integer, intent(in) :: num_of_valid_particles
+      integer, intent(in) :: ilist(:)
+      integer, intent(in) :: range(2)
+      real(SP), intent(in) :: sddata(:,:)
+      integer :: start(3), count(3)
+      integer :: ns, ne
+      integer :: n,m,i,step
+      integer :: varid
+      integer :: dim2
+      integer :: nns, nne
+
+      dim2 = size(sddata,2)
+
+      varid = files(fid)%vars_info(id)%varid
+
+      do step = range(1), range(2)
+
+         ns = 1 + files(fid)%blocksize *(step-range(1))
+         ne = min(ns + files(fid)%blocksize-1,num_of_valid_particles)
+
+         do m = ns, ne, files(fid)%chunksize
+
+            nns = m
+            nne = min(nns+files(fid)%chunksize-1,ne)
+
+            start = (/m-ns+1,1, step/)
+            count = (/nne-nns+1, 1, 1/)
+
+            if( files(fid)%vars_info(id)%nf90_datatype == NF90_REAL8 ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r8(n-nns+1) = sddata(ilist(n),i)
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r8(1:nne-nns+1), start = start, count = count) )
+               enddo
+            elseif( files(fid)%vars_info(id)%datatype == "REAL2" ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r4(n-nns+1) = real(sddata(ilist(n),i),RLP) ! cast
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+               enddo
+            elseif( files(fid)%vars_info(id)%datatype == "REAL4" ) then
+               do i = 1, dim2
+                  do n = nns, nne
+                     files(fid)%particle_work_r4(n-nns+1) = sddata(ilist(n),i)
+                  enddo
+                  start(2) = i
+                  call check( nf90_put_var(files(fid)%fid, varid, files(fid)%particle_work_r4(1:nne-nns+1), start = start, count = count) )
+               enddo
+            endif
+
+         enddo
+
+      enddo
+
+      call check( nf90_sync(files(fid)%fid) )
+
+   end subroutine HISTORY_PARTICLE_write_2d_rsp
+
+   subroutine sdm_restart_create(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, &
+      SDM_FLAG_tracking, sdtrackid, &
+      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen)
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         INVALID, &
+         tracking_id
+      character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
+      integer, intent(in) :: sdnum, sdnumasl
+      real(RP_MP), intent(in)    :: sd_rk(sdnum)
+      real(RP_MP), intent(in)    :: sd_ri(sdnum)
+      real(RP_MP), intent(in)    :: sd_rj(sdnum)
+      integer(IP_ND), intent(in)    :: sd_n(sdnum)
+      real(RP_MP), intent(in)    :: sd_r(sdnum)
+      real(RP_MP), intent(in)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(in) :: sdtrackid
+      real(RP_MP), intent(in)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      integer, intent(in) :: nb
+      real(RP), intent(in) :: dz, dx, dy
+      real(RP), intent(in) :: offset_z(nb)
+      real(RP), intent(in) :: offset_x(nb)
+      real(RP), intent(in) :: offset_y(nb)
+      integer, intent(in) :: sst(nb)
+      integer, intent(in) :: sen(nb)
+      integer :: fid
+
+      character(len=H_SHORT) :: name
+      character(len=H_LONG)  :: long_name
+      character(len=H_SHORT) :: units
+      character(len=H_SHORT) :: standard_name
+      integer :: ndims
+      character(len=H_SHORT) :: datatype
+      integer :: chunk(1), chunk2(2)
+      integer :: nst, nen
+      integer :: npb(nb)
+      ! ids
+      integer :: index_dimid
+      integer :: numasl_dimid
+
+      integer :: varid_nsdb
+      integer :: varid_aslmw
+      integer :: varid_aslion
+      integer :: varid_aslrho
+      integer :: varid_z
+      integer :: varid_x
+      integer :: varid_y
+      integer :: varid_nd
+      integer :: varid_rad
+      integer :: varid_maero
+      integer :: varid_id
+      integer :: varid_irank
+      integer :: varid_prank
+
+      integer :: nb_dimid
+      integer :: varid_offset_z
+      integer :: varid_offset_x
+      integer :: varid_offset_y
+
+      integer :: ilist(sdnum/nb)
+      integer :: num_of_valid_particles
+      integer :: blocksize, chunksize
+      character(len=H_SHORT) :: real_datatype
+      character(len=H_SHORT) :: pos_datatype
+      character(len=H_SHORT) :: nd_datatype
+
+      integer :: n, m
+
+      blocksize = sdnum
+      chunksize = sdnum / nb
+
+      if( RP_MP==DP ) then
+         real_datatype = "REAL8"
+      elseif( RP_MP==SP ) then
+         real_datatype = "REAL4"
+      endif
+
+      pos_datatype = real_datatype
+
+      if( IP_ND == SP ) then
+         nd_datatype = "INT"
+      elseif( IP_ND == DP ) then
+         nd_datatype = "INT64"
+      endif
+
+      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype)
+      call FILE_PARTICLE_write_header(fid)
+      call FILE_PARTICLE_reg_axis(fid, 'index', sdnum, index_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'numatype', sdnumasl, numasl_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'nb', nb, nb_dimid)
+
+      name = "AslMw"
+      long_name = "Molecular mass of chemical material contained as water soluble aerosol"
+      units = "g"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslmw,fillvalue=.false.)
+
+      name = "AslIon"
+      long_name = "Ion of chemical material contained as water soluble aerosol"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslion,fillvalue=.false.)
+
+      name = "AslRho"
+      long_name = "Density of chemical material contained as water soluble aerosol"
+      units = "g/m3"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslrho,fillvalue=.false.)
+
+      name = "Offset_Z"
+      long_name = "Offset to convert index in cartesC z-direction to cartesC z coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_z,fillvalue=.false.)
+
+      name = "Offset_X"
+      long_name = "Offset to convert index in cartesC x-direction to cartesC x coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_x,fillvalue=.false.)
+
+      name = "Offset_Y"
+      long_name = "Offset to convert index in cartesC y-direction to cartesC y coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_y,fillvalue=.false.)
+
+      chunk  = (/ chunksize /)
+      chunk2 = (/ chunksize, 1/)
+
+      name = "NSDB"
+      long_name = "Number of SDs in block"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = "INT"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_nsdb)
+
+      name = "Z"
+      long_name = "Super droplet position (index) in cartesC z-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_z, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_z,"scale_factor",dz)
+
+      name = "X"
+      long_name = "Super droplet position (index) in cartesC x-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_x, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_x,"scale_factor",dx)
+
+      name = "Y"
+      long_name = "Super droplet position (index) in cartesC y-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_y, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_y,"scale_factor",dy)
+
+      name = "ND"
+      long_name = "Number of droplets"
+      units = "1"
+      standard_name = "multiplicity"
+      ndims = 1
+      datatype = nd_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_nd, chunk=chunk)
+
+      name = "Rad"
+      long_name = "Equivalent radius of a super droplet"
+      units = "micro m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_rad, chunk=chunk)
+
+      !name = "MAero"
+      !long_name = "Mass of aerosol disolved in a super droplet"
+      !units = "pg"
+      !standard_name = ""
+      !ndims = 2
+      !datatype = real_datatype
+      !call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+      !   ndims,(/index_dimid,numasl_dimid/),datatype, &
+      !   varid_maero, chunk=chunk2)
+      name = "MAero"
+      long_name = "Mass of aerosol disolved in a super droplet"
+      units = "pg"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_maero, chunk=chunk)
+
+      if( SDM_FLAG_tracking ) then
+
+         name = "ID"
+         long_name = "ID of particle labeled at initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_id, chunk=chunk)
+
+         name = "IRank"
+         long_name = "Initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_irank, chunk=chunk)
+
+         name = "PRank"
+         long_name = "MPI rank at previously outputted time"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_prank, chunk=chunk)
+
+      endif
+
+      call FILE_PARTICLE_endreg(fid)
+
+      call FILE_PARTICLE_write_axis(fid,varid_aslmw,  sdnumasl, aslmw)
+      call FILE_PARTICLE_write_axis(fid,varid_aslion, sdnumasl, aslion)
+      call FILE_PARTICLE_write_axis(fid,varid_aslrho, sdnumasl, aslrho)
+
+      call FILE_PARTICLE_write_axis(fid, varid_offset_z,  nb, offset_z)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_x,  nb, offset_x)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_y,  nb, offset_y)
+
+      do n = 1, nb
+         npb(n) = 0
+         do m = sst(n), sen(n)
+            if (sd_rk(m) == INVALID ) cycle
+            npb(n) = npb(n) + 1
+         enddo
+      enddo
+
+      call FILE_PARTICLE_write_npb(fid,varid_nsdb,nb,npb)
+
+      call check( nf90_sync(files(fid)%fid) )
+
+      do m=1, sdnum, chunksize
+
+         num_of_valid_particles = 0
+         nst = m
+         nen = min(m+chunksize-1,sdnum)
+         do n = nst, nen
+            if (sd_rk(n) == INVALID ) cycle
+            num_of_valid_particles = num_of_valid_particles + 1
+            ilist(num_of_valid_particles) = n - nst + 1
+         enddo
+
+         call FILE_PARTICLE_write(fid,varid_z,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_rk(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_x,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_ri(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_y,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_rj(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_nd,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_n(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_rad,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_R(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_maero,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_asl(nst:nen))
+
+         if( SDM_FLAG_tracking ) then
+            call FILE_PARTICLE_write(fid,varid_id,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%id(nst:nen))
+            call FILE_PARTICLE_write(fid,varid_irank,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%irank(nst:nen))
+            call FILE_PARTICLE_write(fid,varid_prank,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%prank(nst:nen))
+         endif
+
+         call check( nf90_sync(files(fid)%fid) )
+
+      enddo
+
+      call FILE_PARTICLE_close(fid)
+
+   end subroutine sdm_restart_create
+
+   subroutine sdm_restart_create_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
+      SDM_FLAG_tracking, sdtrackid, &
+      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen)
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         IP_POS, &
+         QGRID, &
+         INVALID => INVALID_POS, &
+         tracking_id
+      character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
+      integer, intent(in) :: sdnum, sdnumasl
+      integer(IP_POS), intent(in)    :: sd_qk(sdnum)
+      integer(IP_POS), intent(in)    :: sd_qi(sdnum)
+      integer(IP_POS), intent(in)    :: sd_qj(sdnum)
+      integer(IP_ND), intent(in)    :: sd_n(sdnum)
+      real(RP_MP), intent(in)    :: sd_r(sdnum)
+      real(RP_MP), intent(in)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(in) :: sdtrackid
+      real(RP_MP), intent(in)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      integer, intent(in) :: nb
+      real(RP), intent(in) :: dz, dx, dy
+      real(RP), intent(in) :: offset_z(nb)
+      real(RP), intent(in) :: offset_x(nb)
+      real(RP), intent(in) :: offset_y(nb)
+      integer, intent(in) :: sst(nb)
+      integer, intent(in) :: sen(nb)
+      integer :: fid
+
+      character(len=H_SHORT) :: name
+      character(len=H_LONG)  :: long_name
+      character(len=H_SHORT) :: units
+      character(len=H_SHORT) :: standard_name
+      integer :: ndims
+      character(len=H_SHORT) :: datatype
+      integer :: chunk(1), chunk2(2)
+      integer :: nst, nen
+      integer :: npb(nb)
+      ! ids
+      integer :: index_dimid
+      integer :: numasl_dimid
+
+      integer :: varid_nsdb
+      integer :: varid_aslmw
+      integer :: varid_aslion
+      integer :: varid_aslrho
+      integer :: varid_z
+      integer :: varid_x
+      integer :: varid_y
+      integer :: varid_nd
+      integer :: varid_rad
+      integer :: varid_maero
+      integer :: varid_id
+      integer :: varid_irank
+      integer :: varid_prank
+
+      integer :: nb_dimid
+      integer :: varid_offset_z
+      integer :: varid_offset_x
+      integer :: varid_offset_y
+
+      integer :: ilist(sdnum/nb)
+      integer :: num_of_valid_particles
+      integer :: blocksize, chunksize
+      character(len=H_SHORT) :: real_datatype
+      character(len=H_SHORT) :: pos_datatype
+      character(len=H_SHORT) :: nd_datatype
+
+      integer :: n, m
+
+      blocksize = sdnum
+      chunksize = sdnum / nb
+
+      if( RP_MP==DP ) then
+         real_datatype = "REAL8"
+      elseif( RP_MP==SP ) then
+         real_datatype = "REAL4"
+      endif
+
+      if( IP_POS == 2 ) then
+         pos_datatype = "SHORT"
+      else
+         pos_datatype = "INT"
+      endif
+
+      if( IP_ND == SP ) then
+         nd_datatype = "INT"
+      elseif( IP_ND == DP ) then
+         nd_datatype = "INT64"
+      endif
+
+      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype)
+      call FILE_PARTICLE_write_header(fid)
+      call FILE_PARTICLE_reg_axis(fid, 'index', sdnum, index_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'numatype', sdnumasl, numasl_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'nb', nb, nb_dimid)
+
+      name = "AslMw"
+      long_name = "Molecular mass of chemical material contained as water soluble aerosol"
+      units = "g"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslmw,fillvalue=.false.)
+
+      name = "AslIon"
+      long_name = "Ion of chemical material contained as water soluble aerosol"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslion,fillvalue=.false.)
+
+      name = "AslRho"
+      long_name = "Density of chemical material contained as water soluble aerosol"
+      units = "g/m3"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslrho,fillvalue=.false.)
+
+      name = "Offset_Z"
+      long_name = "Offset to convert index in cartesC z-direction to cartesC z coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_z,fillvalue=.false.)
+
+      name = "Offset_X"
+      long_name = "Offset to convert index in cartesC x-direction to cartesC x coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_x,fillvalue=.false.)
+
+      name = "Offset_Y"
+      long_name = "Offset to convert index in cartesC y-direction to cartesC y coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_y,fillvalue=.false.)
+
+      chunk  = (/ chunksize /)
+      chunk2 = (/ chunksize, 1/)
+
+      name = "NSDB"
+      long_name = "Number of SDs in block"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = "INT"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_nsdb)
+
+      name = "Z"
+      long_name = "Super droplet position (index) in cartesC z-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_z, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_z,"scale_factor",dz)
+
+      name = "X"
+      long_name = "Super droplet position (index) in cartesC x-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_x, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_x,"scale_factor",dx)
+
+      name = "Y"
+      long_name = "Super droplet position (index) in cartesC y-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_y, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_y,"scale_factor",dy)
+
+      call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",QGRID)
+      call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",QGRID)
+      call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",QGRID)
+
+      name = "ND"
+      long_name = "Number of droplets"
+      units = "1"
+      standard_name = "multiplicity"
+      ndims = 1
+      datatype = nd_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_nd, chunk=chunk)
+
+      name = "Rad"
+      long_name = "Equivalent radius of a super droplet"
+      units = "micro m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid/),datatype, &
+         varid_rad, chunk=chunk)
+
+      name = "MAero"
+      long_name = "Mass of aerosol disolved in a super droplet"
+      units = "pg"
+      standard_name = ""
+      ndims = 2
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,numasl_dimid/),datatype, &
+         varid_maero, chunk=chunk2)
+
+      if( SDM_FLAG_tracking ) then
+
+         name = "ID"
+         long_name = "ID of particle labeled at initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_id, chunk=chunk)
+
+         name = "IRank"
+         long_name = "Initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_irank, chunk=chunk)
+
+         name = "PRank"
+         long_name = "MPI rank at previously outputted time"
+         units = "1"
+         standard_name = ""
+         ndims = 1
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_prank, chunk=chunk)
+
+      endif
+
+      call FILE_PARTICLE_endreg(fid)
+
+      call FILE_PARTICLE_write_axis(fid,varid_aslmw,  sdnumasl, aslmw)
+      call FILE_PARTICLE_write_axis(fid,varid_aslion, sdnumasl, aslion)
+      call FILE_PARTICLE_write_axis(fid,varid_aslrho, sdnumasl, aslrho)
+
+      call FILE_PARTICLE_write_axis(fid, varid_offset_z,  nb, offset_z)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_x,  nb, offset_x)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_y,  nb, offset_y)
+
+      do n = 1, nb
+         npb(n) = 0
+         do m = sst(n), sen(n)
+            if (sd_qk(m) == INVALID ) cycle
+            npb(n) = npb(n) + 1
+         enddo
+      enddo
+
+      call FILE_PARTICLE_write_npb(fid,varid_nsdb,nb,npb)
+
+      call check( nf90_sync(files(fid)%fid) )
+
+      do m=1, sdnum, chunksize
+
+         num_of_valid_particles = 0
+         nst = m
+         nen = min(m+chunksize-1,sdnum)
+         do n = nst, nen
+            if (sd_qk(n) == INVALID ) cycle
+            num_of_valid_particles = num_of_valid_particles + 1
+            ilist(num_of_valid_particles) = n - nst + 1
+         enddo
+
+         call FILE_PARTICLE_write(fid,varid_z,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_qk(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_x,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_qi(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_y,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_qj(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_nd,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_n(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_rad,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_R(nst:nen))
+         call FILE_PARTICLE_write(fid,varid_maero,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sd_asl(nst:nen))
+
+         if( SDM_FLAG_tracking ) then
+            call FILE_PARTICLE_write(fid,varid_id,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%id(nst:nen))
+            call FILE_PARTICLE_write(fid,varid_irank,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%irank(nst:nen))
+            call FILE_PARTICLE_write(fid,varid_prank,num_of_valid_particles,ilist(1:num_of_valid_particles),m,sdtrackid%prank(nst:nen))
+         endif
+
+         call check( nf90_sync(files(fid)%fid) )
+
+      enddo
+
+      call FILE_PARTICLE_close(fid)
+
+   end subroutine sdm_restart_create_ipos
+
+   subroutine sdm_restart_read(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, &
+      SDM_FLAG_tracking, sdtrackid, &
+      aslmw, aslion, aslrho)
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         INVALID, &
+         tracking_id
+      character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
+      integer, intent(in) :: sdnum, sdnumasl
+      real(RP_MP), intent(out)    :: sd_rk(sdnum)
+      real(RP_MP), intent(out)    :: sd_ri(sdnum)
+      real(RP_MP), intent(out)    :: sd_rj(sdnum)
+      integer(IP_ND), intent(out) :: sd_n(sdnum)
+      real(RP_MP), intent(out)    :: sd_r(sdnum)
+      real(RP_MP), intent(out)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(inout) :: sdtrackid
+      real(RP_MP), intent(out)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+
+      real(RP_MP) :: UNDEF
+      integer :: fid
+      character(len=H_SHORT) :: name
+      integer :: blocksize
+      character(len=H_SHORT) :: real_datatype
+      integer :: n
+
+      blocksize = sdnum
+
+      if( RP_MP==DP ) then
+         real_datatype = "REAL8"
+      elseif( RP_MP==SP ) then
+         real_datatype = "REAL4"
+      endif
+
+      call FILE_PARTICLE_open(fid,RESTART_PARTICLE_BASENAME,blocksize,real_datatype)
+
+      name = "AslMw"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslmw)
+      name = "AslIon"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslion)
+      name = "AslRho"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslrho)
+
+      name = "Z"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_rk)
+
+      name = "X"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_ri)
+
+      name = "Y"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_rj)
+
+      if( RP_MP == 4 ) then
+         UNDEF = CONST_UNDEF4
+      elseif( RP_MP == 8 ) then
+         UNDEF = CONST_UNDEF8
+      endif
+
+      do n = 1, sdnum
+         if(sd_rk(n) == UNDEF) then
+            sd_rk(n) = INVALID
+            sd_ri(n) = INVALID
+            sd_rj(n) = INVALID
+         endif
+      enddo
+
+      name = "ND"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_n)
+
+      name = "Rad"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_r)
+
+      name = "MAero"
+      !call FILE_PARTICLE_read(fid,name,sdnum,sdnumasl,sd_asl)
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_asl)
+
+      if( SDM_FLAG_tracking ) then
+
+         name = "ID"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%id)
+         name = "IRank"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%irank)
+         name = "PRank"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%prank)
+
+      endif
+
+      call FILE_PARTICLE_close(fid)
+
+   end subroutine sdm_restart_read
+
+   subroutine sdm_restart_read_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
+      SDM_FLAG_tracking, sdtrackid, &
+      aslmw, aslion, aslrho)
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         IP_POS, &
+         INVALID => INVALID_POS, &
+         tracking_id
+      character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
+      integer, intent(in) :: sdnum, sdnumasl
+      integer(IP_POS), intent(out)    :: sd_qk(sdnum)
+      integer(IP_POS), intent(out)    :: sd_qi(sdnum)
+      integer(IP_POS), intent(out)    :: sd_qj(sdnum)
+      integer(IP_ND), intent(out) :: sd_n(sdnum)
+      real(RP_MP), intent(out)    :: sd_r(sdnum)
+      real(RP_MP), intent(out)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(inout) :: sdtrackid
+      real(RP_MP), intent(out)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+
+      integer(IP_POS) :: UNDEF
+      integer :: fid
+      character(len=H_SHORT) :: name
+      integer :: blocksize
+      character(len=H_SHORT) :: real_datatype
+      integer :: n
+
+      blocksize = sdnum
+
+      if( RP_MP==DP ) then
+         real_datatype = "REAL8"
+      elseif( RP_MP==SP ) then
+         real_datatype = "REAL4"
+      endif
+
+      call FILE_PARTICLE_open(fid,RESTART_PARTICLE_BASENAME,blocksize,real_datatype)
+
+      name = "AslMw"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslmw)
+      name = "AslIon"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslion)
+      name = "AslRho"
+      call FILE_PARTICLE_read_axis(fid,name, sdnumasl, aslrho)
+
+      name = "Z"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_qk)
+
+      name = "X"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_qi)
+
+      name = "Y"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_qj)
+
+      if( IP_POS == 2 ) then
+         UNDEF = UNDEF_SHORT
+      elseif( IP_POS == 4 ) then
+         UNDEF = UNDEF_INT
+      endif
+
+      do n = 1, sdnum
+         if(sd_qk(n) == UNDEF) then
+            sd_qk(n) = INVALID
+            sd_qi(n) = INVALID
+            sd_qj(n) = INVALID
+         endif
+      enddo
+
+      name = "ND"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_n)
+
+      name = "Rad"
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_r)
+
+      name = "MAero"
+      !call FILE_PARTICLE_read(fid,name,sdnum,sdnumasl,sd_asl)
+      call FILE_PARTICLE_read(fid,name,sdnum,sd_asl)
+
+      if( SDM_FLAG_tracking ) then
+
+         name = "ID"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%id)
+         name = "IRank"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%irank)
+         name = "PRank"
+         call FILE_PARTICLE_read(fid,name,sdnum,sdtrackid%prank)
+
+      endif
+
+      call FILE_PARTICLE_close(fid)
+
+   end subroutine sdm_restart_read_ipos
+
+   subroutine sdm_history_create(fid, HISTORY_PARTICLE_BASENAME, SDM_HISTORY_REAL_DATATYPE, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
+      position_use_int, SDM_FLAG_tracking, sdnum, sdnumasl, aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, grids)
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         IP_POS, &
+         INVALID, &
+         SHIFT => SHIFT_BITS, &
+         QGRID
+      integer, intent(out) :: fid
+      character(len=H_LONG), intent(in) :: HISTORY_PARTICLE_BASENAME
+      logical, intent(in)               :: SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED
+      logical, intent(in)               :: SDM_FLAG_tracking
+      integer, intent(in) :: sdnum, sdnumasl
+      real(RP_MP), intent(in) :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      character(len=H_SHORT), intent(in) :: SDM_HISTORY_REAL_DATATYPE
+      logical, intent(in) :: position_use_int
+      integer, intent(in) :: nb
+      real(RP), intent(in) :: dz, dx, dy
+      real(RP), intent(in) :: offset_z(nb)
+      real(RP), intent(in) :: offset_x(nb)
+      real(RP), intent(in) :: offset_y(nb)
+      integer,  intent(in) :: grids
+
+      character(len=H_LONG) :: basename
+      integer :: blocksize, chunksize
+      character(len=H_SHORT) :: real_datatype
+      character(len=H_SHORT) :: pos_datatype
+      character(len=H_SHORT) :: nd_datatype
+
+      character(len=H_SHORT) :: name
+      character(len=H_LONG)  :: long_name
+      character(len=H_SHORT) :: units
+      character(len=H_SHORT) :: standard_name
+      integer :: ndims
+      character(len=H_SHORT) :: datatype
+      integer :: chunk(2), chunk2(3)
+
+      integer :: varid_aslmw
+      integer :: varid_aslion
+      integer :: varid_aslrho
+
+      integer :: nb_dimid
+      integer :: varid_offset_z
+      integer :: varid_offset_x
+      integer :: varid_offset_y
+
+      if( HISTORY_PARTICLE_BASENAME == "" ) then
+         basename = "history_sd"
+      else
+         basename = HISTORY_PARTICLE_BASENAME
+      endif
+
+      ! default setting
+      if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+         chunksize = sdnum/nb
+         blocksize = ((grids-1)/chunksize+1)*chunksize
+      else
+         chunksize = sdnum/nb
+         blocksize = chunksize*nb
+      endif
+
+      real_datatype = SDM_HISTORY_REAL_DATATYPE
+
+      if( position_use_int ) then
+         if( IP_POS == 2 ) then
+            !pos_datatype = "SHORT"
+         else
+            !pos_datatype = "INT"
+         endif
+      else
+         !pos_datatype = real_datatype
+         !pos_datatype = "REAL2"
+      endif
+      pos_datatype = "SHORT"
+
+      if( IP_ND == SP ) then
+         nd_datatype = "INT"
+      elseif( IP_ND == DP ) then
+         nd_datatype = "INT64"
+      endif
+
+      call FILE_PARTICLE_create(fid,basename,blocksize,chunksize,real_datatype)
+      call FILE_PARTICLE_write_header(fid)
+
+      call FILE_PARTICLE_reg_axis(fid, 'index', blocksize, index_dimid)
+      call HISTORY_PARTICLE_reg_axis(fid, nv_dimid, time_dimid, step_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'numatype', sdnumasl, numasl_dimid)
+      call FILE_PARTICLE_reg_axis(fid, 'nb', nb, nb_dimid)
+
+      name = "AslMw"
+      long_name = "Molecular mass of chemical material contained as water soluble aerosol"
+      units = "g"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslmw,fillvalue=.false.)
+
+      name = "AslIon"
+      long_name = "Ion of chemical material contained as water soluble aerosol"
+      units = "1"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslion,fillvalue=.false.)
+
+      name = "AslRho"
+      long_name = "Density of chemical material contained as water soluble aerosol"
+      units = "g/m3"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/numasl_dimid/),datatype, &
+         varid_aslrho,fillvalue=.false.)
+
+      name = "Offset_Z"
+      long_name = "Offset to convert index in cartesC z-direction to cartesC z coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_z,fillvalue=.false.)
+
+      name = "Offset_X"
+      long_name = "Offset to convert index in cartesC x-direction to cartesC x coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_x,fillvalue=.false.)
+
+      name = "Offset_Y"
+      long_name = "Offset to convert index in cartesC y-direction to cartesC y coordinate"
+      units = "m"
+      standard_name = ""
+      ndims = 1
+      datatype = real_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid/),datatype, &
+         varid_offset_y,fillvalue=.false.)
+
+      chunk  = (/ chunksize, 1 /)
+      chunk2 = (/ chunksize, 1, 1/)
+
+      name = "NSDB"
+      long_name = "Number of SDs in block"
+      units = "1"
+      standard_name = ""
+      ndims = 2
+      datatype = "INT"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/nb_dimid,step_dimid/),datatype, &
+         varid_nsdb)
+
+      name = "Z"
+      long_name = "Super droplet position (index) in cartesC z-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 2
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_z, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_z,"scale_factor",dz)
+
+      name = "X"
+      long_name = "Super droplet position (index) in cartesC x-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 2
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_x, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_x,"scale_factor",dx)
+
+      name = "Y"
+      long_name = "Super droplet position (index) in cartesC y-direction"
+      units = "1"
+      standard_name = ""
+      ndims = 2
+      datatype = pos_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_y, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_y,"scale_factor",dy)
+
+      !call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",QGRID)
+      !call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",QGRID)
+      !call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",QGRID)
+      !call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",shifta(QGRID,2))
+      !call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",shifta(QGRID,2))
+      !call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",shifta(QGRID,2))
+      call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",shifta(QGRID,SHIFT-12))
+      call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",shifta(QGRID,SHIFT-12))
+      call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",shifta(QGRID,SHIFT-12))
+      !call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",shifta(QGRID,38))
+      !call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",shifta(QGRID,38))
+      !call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",shifta(QGRID,38))
+
+      name = "ND"
+      long_name = "Number of droplets"
+      units = "1"
+      standard_name = "multiplicity"
+      ndims = 2
+      datatype = nd_datatype
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_nd, chunk=chunk)
+
+      name = "Rad"
+      long_name = "Equivalent radius of a super droplet"
+      units = "micro m"
+      standard_name = ""
+      ndims = 2
+      datatype = real_datatype
+      !datatype = "REAL2"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_rad, chunk=chunk)
+
+      !name = "MAero"
+      !long_name = "Mass of aerosol disolved in a super droplet"
+      !units = "pg"
+      !standard_name = ""
+      !ndims = 3
+      !datatype = real_datatype
+      !call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+      !   ndims,(/index_dimid,numasl_dimid,step_dimid/),datatype, &
+      !   varid_maero, chunk=chunk2)
+      name = "MAero"
+      long_name = "Mass of aerosol disolved in a super droplet"
+      units = "pg"
+      standard_name = ""
+      ndims = 2
+      !datatype = real_datatype
+      datatype = "REAL2"
+      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+         ndims,(/index_dimid,step_dimid/),datatype, &
+         varid_maero, chunk=chunk)
+      call FILE_PARTICLE_reg_attribute(fid,varid_maero,"conversion", "log of base 10")
+
+      if( .not. SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+
+         name = "Is_Activated"
+         long_name = "droplet is activated (1) or not (0)"
+         units = "None"
+         standard_name = ""
+         ndims = 2
+         datatype = "BYTE"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid,step_dimid/),datatype, &
+            varid_act, chunk=chunk)
+
+      endif
+
+      if( SDM_FLAG_tracking ) then
+
+         name = "ID"
+         long_name = "ID of particle labeled at initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 2
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid,step_dimid/),datatype, &
+            varid_id, chunk=chunk)
+
+         name = "IRank"
+         long_name = "Initial MPI rank"
+         units = "1"
+         standard_name = ""
+         ndims = 2
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid,step_dimid/),datatype, &
+            varid_irank, chunk=chunk)
+
+         name = "PRank"
+         long_name = "MPI rank at previously outputted time"
+         units = "1"
+         standard_name = ""
+         ndims = 2
+         datatype = "INT"
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid,step_dimid/),datatype, &
+            varid_prank, chunk=chunk)
+
+      endif
+
+      call FILE_PARTICLE_endreg(fid)
+
+      call FILE_PARTICLE_write_axis(fid,varid_aslmw,  sdnumasl, aslmw)
+      call FILE_PARTICLE_write_axis(fid,varid_aslion, sdnumasl, aslion)
+      call FILE_PARTICLE_write_axis(fid,varid_aslrho, sdnumasl, aslrho)
+
+      call FILE_PARTICLE_write_axis(fid, varid_offset_z,  nb, offset_z)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_x,  nb, offset_x)
+      call FILE_PARTICLE_write_axis(fid, varid_offset_y,  nb, offset_y)
+
+   end subroutine sdm_history_create
+
+   subroutine sdm_history_write(fid, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, SDM_FLAG_tracking, sdtrackid, Is_Activated, &
+      SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, nb, sst, sen )
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         INVALID, &
+         tracking_id, nt=>num_threads
+      use scale_prc, only: &
+         PRC_myrank
+      use scale_time, only: &
+         NOWSEC => TIME_NOWDAYSEC
+      implicit none
+      integer, intent(in)     :: fid
+      integer, intent(in)     :: sdnum
+      integer, intent(in)     :: sdnumasl
+      real(RP_MP), intent(in)    :: sd_rk(sdnum)
+      real(RP_MP), intent(in)    :: sd_ri(sdnum)
+      real(RP_MP), intent(in)    :: sd_rj(sdnum)
+      integer(IP_ND), intent(in) :: sd_n(sdnum)
+      real(RP_MP), intent(in)    :: sd_r(sdnum)
+      real(RP_MP), intent(in)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(inout) :: sdtrackid
+      logical(1), intent(in)     :: Is_Activated(sdnum)
+      logical, intent(in)     :: SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED
+      integer, intent(in) :: nb
+      integer, intent(in) :: sst(nb)
+      integer, intent(in) :: sen(nb)
+      integer :: range(2)
+      integer :: ilist(sdnum)
+      integer :: num_of_valid_particles
+      !integer :: step, step_ti
+      integer :: n
+      integer :: np(nt), anp(nt+1), t, nst, nen
+
+      !$omp parallel &
+      !$omp private(t,n,nst,nen)
+      t=1
+      !$ t = omp_get_thread_num()  + 1
+
+      nst = sdnum/nt*(t-1) + 1
+      if( t==nt ) then
+         nen = sdnum
+      else
+         nen = sdnum/nt*t
+      endif
+      np(t) = 0
+
+      if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+
+         do n = nst, nen
+            if ( sd_rk(n) == INVALID ) cycle
+            if ( Is_Activated(n) ) then
+               np(t) = np(t) + 1
+            end if
+         enddo
+
+      else
+
+         do n = nst, nen
+            if ( sd_rk(n) == INVALID ) cycle
+            np(t) = np(t) + 1
+         enddo
+
+      endif
+
+      !$omp end parallel
+
+      anp(1) = 0
+      do n = 2, nt+1
+         anp(n) = anp(n-1) + np(n-1)
+      enddo
+
+      num_of_valid_particles = anp(nt+1)
+
+      call HISTORY_PARTICLE_write_steps(fid,NOWSEC,num_of_valid_particles,range)
+
+      if( num_of_valid_particles > 0 ) then
+
+         !$omp parallel &
+         !$omp private(t,n,nst,nen)
+         t=1
+         !$ t = omp_get_thread_num()  + 1
+
+         nst = sdnum/nt*(t-1) + 1
+         if( t==nt ) then
+            nen = sdnum
+         else
+            nen = sdnum/nt*t
+         endif
+         np(t) = 0
+
+         if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+
+            do n=nst, nen
+               if ( sd_rk(n) == INVALID) cycle
+               if ( Is_Activated(n) ) then
+                  np(t) = np(t) + 1
+                  ilist(anp(t) + np(t)) = n
+               end if
+            enddo
+
+         else
+
+            do n=nst, nen
+               if ( sd_rk(n) == INVALID) cycle
+               np(t) = np(t) + 1
+               ilist(anp(t) + np(t)) = n
+            enddo
+
+         endif
+
+         !$omp end parallel
+
+         call HISTORY_PARTICLE_write_npb(fid,varid_nsdb,num_of_valid_particles,ilist,range,nb,sst,sen)
+
+         !call HISTORY_PARTICLE_write(fid,varid_z,num_of_valid_particles,ilist,range,sd_rk,rounding="down")
+         !call HISTORY_PARTICLE_write(fid,varid_x,num_of_valid_particles,ilist,range,sd_ri,rounding="down")
+         !call HISTORY_PARTICLE_write(fid,varid_y,num_of_valid_particles,ilist,range,sd_rj,rounding="down")
+         call HISTORY_PARTICLE_write_rptoi2(fid,varid_z,num_of_valid_particles,ilist,range,sd_rk)
+         call HISTORY_PARTICLE_write_rptoi2(fid,varid_x,num_of_valid_particles,ilist,range,sd_ri)
+         call HISTORY_PARTICLE_write_rptoi2(fid,varid_y,num_of_valid_particles,ilist,range,sd_rj)
+
+         call HISTORY_PARTICLE_write(fid,varid_nd,num_of_valid_particles,ilist,range,sd_n)
+         call HISTORY_PARTICLE_write(fid,varid_rad,num_of_valid_particles,ilist,range,sd_R)
+         !call HISTORY_PARTICLE_write(fid,varid_maero,num_of_valid_particles,ilist,range,sd_asl)
+         call HISTORY_PARTICLE_write_rp_log10(fid,varid_maero,num_of_valid_particles,ilist,range,sd_asl)
+
+         if( .not. SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+            call HISTORY_PARTICLE_write(fid,varid_act,num_of_valid_particles,ilist,range,Is_Activated)
+         endif
+
+         if( SDM_FLAG_tracking ) then
+            call HISTORY_PARTICLE_write(fid,varid_id,num_of_valid_particles,ilist,range,sdtrackid%id)
+            call HISTORY_PARTICLE_write(fid,varid_irank,num_of_valid_particles,ilist,range,sdtrackid%irank)
+            call HISTORY_PARTICLE_write(fid,varid_prank,num_of_valid_particles,ilist,range,sdtrackid%prank)
+         endif
+
+      endif
+
+      if( SDM_FLAG_tracking ) then
+         !$omp parallel do private(n)
+         do n = 1, sdnum
+            sdtrackid%prank(n) = PRC_myrank
+         enddo
+      endif
+
+   end subroutine sdm_history_write
+
+   subroutine sdm_history_write_ipos(fid, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
+      SDM_FLAG_tracking, sdtrackid, Is_Activated, &
+      SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, nb, sst, sen )
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         IP_POS, &
+         INVALID => INVALID_POS, &
+         tracking_id, nt=>num_threads
+      use scale_prc, only: &
+         PRC_myrank
+      use scale_time, only: &
+         NOWSEC => TIME_NOWDAYSEC
+      implicit none
+      integer, intent(in)     :: fid
+      integer, intent(in)     :: sdnum
+      integer, intent(in)     :: sdnumasl
+      integer(IP_POS), intent(in)    :: sd_qk(sdnum)
+      integer(IP_POS), intent(in)    :: sd_qi(sdnum)
+      integer(IP_POS), intent(in)    :: sd_qj(sdnum)
+      integer(IP_ND), intent(in) :: sd_n(sdnum)
+      real(RP_MP), intent(in)    :: sd_r(sdnum)
+      real(RP_MP), intent(in)    :: sd_asl(sdnum*sdnumasl)
+      logical, intent(in) :: SDM_FLAG_tracking
+      type(tracking_id), intent(inout) :: sdtrackid
+      logical(1), intent(in)     :: Is_Activated(sdnum)
+      logical, intent(in)     :: SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED
+      integer, intent(in) :: nb
+      integer, intent(in) :: sst(nb)
+      integer, intent(in) :: sen(nb)
+      integer :: range(2)
+      integer :: ilist(sdnum)
+      integer :: num_of_valid_particles
+      !integer :: step, step_ti
+      integer :: n
+      integer :: np(nt), anp(nt+1), t, nst, nen
+
+      !$omp parallel &
+      !$omp private(t,n,nst,nen)
+      t=1
+      !$ t = omp_get_thread_num()  + 1
+
+      nst = sdnum/nt*(t-1) + 1
+      if( t==nt ) then
+         nen = sdnum
+      else
+         nen = sdnum/nt*t
+      endif
+      np(t) = 0
+
+      if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+
+         do n = nst, nen
+            if ( sd_qk(n) == INVALID ) cycle
+            if ( Is_Activated(n) ) then
+               np(t) = np(t) + 1
+            end if
+         enddo
+
+      else
+
+         do n = nst, nen
+            if ( sd_qk(n) == INVALID ) cycle
+            np(t) = np(t) + 1
+         enddo
+
+      endif
+
+      !$omp end parallel
+
+      anp(1) = 0
+      do n = 2, nt+1
+         anp(n) = anp(n-1) + np(n-1)
+      enddo
+
+      num_of_valid_particles = anp(nt+1)
+
+      call HISTORY_PARTICLE_write_steps(fid,NOWSEC,num_of_valid_particles,range)
+
+      if( num_of_valid_particles > 0 ) then
+
+         !$omp parallel &
+         !$omp private(t,n,nst,nen)
+         t=1
+         !$ t = omp_get_thread_num()  + 1
+
+         nst = sdnum/nt*(t-1) + 1
+         if( t==nt ) then
+            nen = sdnum
+         else
+            nen = sdnum/nt*t
+         endif
+         np(t) = 0
+
+         if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+
+            do n=nst, nen
+               if ( sd_qk(n) == INVALID) cycle
+               if ( Is_Activated(n) ) then
+                  np(t) = np(t) + 1
+                  ilist(anp(t) + np(t)) = n
+               end if
+            enddo
+
+         else
+
+            do n=nst, nen
+               if ( sd_qk(n) == INVALID) cycle
+               np(t) = np(t) + 1
+               ilist(anp(t) + np(t)) = n
+            enddo
+
+         endif
+
+         !$omp end parallel
+
+         call HISTORY_PARTICLE_write_npb(fid,varid_nsdb,num_of_valid_particles,ilist,range,nb,sst,sen)
+
+         !call HISTORY_PARTICLE_write(fid,varid_z,num_of_valid_particles,ilist,range,sd_qk)
+         !call HISTORY_PARTICLE_write(fid,varid_x,num_of_valid_particles,ilist,range,sd_qi)
+         !call HISTORY_PARTICLE_write(fid,varid_y,num_of_valid_particles,ilist,range,sd_qj)
+         call HISTORY_PARTICLE_write_iptoi2(fid,varid_z,num_of_valid_particles,ilist,range,sd_qk)
+         call HISTORY_PARTICLE_write_iptoi2(fid,varid_x,num_of_valid_particles,ilist,range,sd_qi)
+         call HISTORY_PARTICLE_write_iptoi2(fid,varid_y,num_of_valid_particles,ilist,range,sd_qj)
+         !call HISTORY_PARTICLE_write_i2_lr(fid,varid_z,num_of_valid_particles,ilist,range,sd_qk)
+         !call HISTORY_PARTICLE_write_i2_lr(fid,varid_x,num_of_valid_particles,ilist,range,sd_qi)
+         !call HISTORY_PARTICLE_write_i2_lr(fid,varid_y,num_of_valid_particles,ilist,range,sd_qj)
+         call HISTORY_PARTICLE_write(fid,varid_nd,num_of_valid_particles,ilist,range,sd_n)
+         call HISTORY_PARTICLE_write(fid,varid_rad,num_of_valid_particles,ilist,range,sd_R)
+         !call HISTORY_PARTICLE_write(fid,varid_maero,num_of_valid_particles,ilist,range,sd_asl)
+         !call HISTORY_PARTICLE_write_rsp_log10(fid,varid_maero,num_of_valid_particles,ilist,range,sd_asl)
+
+         if( .not. SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+            call HISTORY_PARTICLE_write(fid,varid_act,num_of_valid_particles,ilist,range,Is_Activated)
+         endif
+
+         if( SDM_FLAG_tracking ) then
+            call HISTORY_PARTICLE_write(fid,varid_id,num_of_valid_particles,ilist,range,sdtrackid%id)
+            call HISTORY_PARTICLE_write(fid,varid_irank,num_of_valid_particles,ilist,range,sdtrackid%irank)
+            call HISTORY_PARTICLE_write(fid,varid_prank,num_of_valid_particles,ilist,range,sdtrackid%prank)
+         endif
+
+      endif
+
+      if( SDM_FLAG_tracking ) then
+         !$omp parallel do private(n)
+         do n = 1, sdnum
+            sdtrackid%prank(n) = PRC_myrank
+         enddo
+      endif
+
+   end subroutine sdm_history_write_ipos
+
+   subroutine sdm_history_close(fid)
+      integer, intent(in) :: fid
+
+      call FILE_PARTICLE_close(fid)
+
+   end subroutine sdm_history_close
+
+  !-----------------------------------------------------------------------------
+   subroutine check( status )
+      use scale_prc, only: &
+         PRC_abort
+    implicit none
+    integer, intent(in) :: status
+
+    if( status == NF90_NOERR ) return
+
+    write(*,*) 'Netcdf error number = ', status
+    write(*,*) 'Error Message: ', trim( NF90_STRERROR(status) )
+    call PRC_abort
+  end subroutine check
+
+end module m_sdm_file
