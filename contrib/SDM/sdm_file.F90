@@ -175,6 +175,11 @@ module m_sdm_file
    integer(SP), parameter, public :: UNDEF_INT   = (-2)**31
    integer(DP), parameter, public :: UNDEF_INT64 = (-2_8)**63
 
+   ! set while the output worker of the GPU version writes the SD history: a NetCDF error is then kept
+   ! here and reported by the main thread (FILE_aio_wait), instead of stopping the model from the worker
+   logical, public :: sdm_file_in_worker = .false.
+   integer, public :: sdm_file_worker_status = NF90_NOERR
+
    ! netcdf setting for compression
    character(len=H_SHORT) :: real_datatype
 
@@ -3389,7 +3394,7 @@ contains
    end subroutine sdm_history_create
 
    subroutine sdm_history_write(fid, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, SDM_FLAG_tracking, sdtrackid, Is_Activated, &
-      SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, nb, sst, sen )
+      SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, nb, sst, sen, time )
       use m_sdm_common, only: &
          RP_MP, &
          IP_ND, &
@@ -3416,6 +3421,7 @@ contains
       integer, intent(in) :: nb
       integer, intent(in) :: sst(nb)
       integer, intent(in) :: sen(nb)
+      real(DP), intent(in), optional :: time  ! time of the output; default: the current time
       integer :: range(2)
       integer, allocatable :: ilist(:)  ! on the heap: the writer may run on the output worker (SD history of the GPU version)
       integer :: num_of_valid_particles
@@ -3465,7 +3471,11 @@ contains
 
       num_of_valid_particles = anp(nt+1)
 
-      call HISTORY_PARTICLE_write_steps(fid,NOWSEC,num_of_valid_particles,range)
+      if( present(time) ) then
+         call HISTORY_PARTICLE_write_steps(fid,time,num_of_valid_particles,range)
+      else
+         call HISTORY_PARTICLE_write_steps(fid,NOWSEC,num_of_valid_particles,range)
+      endif
 
       if( num_of_valid_particles > 0 ) then
 
@@ -3710,6 +3720,11 @@ contains
 
     write(*,*) 'Netcdf error number = ', status
     write(*,*) 'Error Message: ', trim( NF90_STRERROR(status) )
+    if( sdm_file_in_worker ) then
+       ! the first error stops the model on the main thread
+       if( sdm_file_worker_status == NF90_NOERR ) sdm_file_worker_status = status
+       return
+    endif
     call PRC_abort
   end subroutine check
 

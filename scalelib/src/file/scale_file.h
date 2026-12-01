@@ -223,7 +223,7 @@ extern int file_detach_buffer_c( const int fid ); // (in)
 
 extern int file_aio_drain_c( void );
 
-extern int file_aio_call_c( void (*fn)( void ) ); // (in) called by the output worker in its order
+extern int file_aio_call_c( int (*fn)( void ) ); // (in) called by the output worker in its order
 
 extern int file_flush_c( const int fid ); // (in)
 

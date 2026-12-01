@@ -86,7 +86,7 @@ module mod_atmos_dyn_driver
 
   ! one call of the dynamics as a CUDA graph (COMM_graph_begin): in the OpenACC build with one
   ! process in each horizontal direction; the run needs NVCOMPILER_ACC_USE_GRAPH=1
-  logical,  private :: ATMOS_DYN_USE_GRAPH = .false.
+  logical,  private :: ATMOS_DYN_use_graph = .false.
   integer,  private, parameter :: GRAPH_DYN = 1
 
   !-----------------------------------------------------------------------------
@@ -96,6 +96,10 @@ contains
   subroutine ATMOS_DYN_driver_setup
     use scale_prc, only: &
        PRC_abort
+    use scale_atmos_dyn_tstep_short_fvm_heve, only: &
+       ATMOS_DYN_use_cuda,   &
+       ATMOS_DYN_check_cuda, &
+       ATMOS_DYN_overlap_cuda
     use scale_atmos_grid_cartesC, only: &
        DOMAIN_CENTER_Y => ATMOS_GRID_CARTESC_DOMAIN_CENTER_Y, &
        CY  => ATMOS_GRID_CARTESC_CY,  &
@@ -147,7 +151,10 @@ contains
        ATMOS_DYN_FLAG_FCT_TRACER,              &
        ATMOS_DYN_FLAG_FCT_along_stream,        &
        ATMOS_DYN_FLAG_FCT_only_lower,          &
-       ATMOS_DYN_USE_GRAPH
+       ATMOS_DYN_use_cuda,                     &
+       ATMOS_DYN_check_cuda,                   &
+       ATMOS_DYN_overlap_cuda,                 &
+       ATMOS_DYN_use_graph
 
     real(RP) :: DT
     integer  :: ierr
@@ -189,8 +196,8 @@ contains
        LOG_NML(PARAM_ATMOS_DYN)
 
 #ifndef _OPENACC
-       if ( ATMOS_DYN_USE_GRAPH ) then
-          LOG_ERROR("ATMOS_DYN_driver_setup",*) 'ATMOS_DYN_USE_GRAPH needs the OpenACC build'
+       if ( ATMOS_DYN_use_graph ) then
+          LOG_ERROR("ATMOS_DYN_driver_setup",*) 'ATMOS_DYN_use_graph needs the OpenACC build'
           call PRC_abort
        endif
 #endif
@@ -388,7 +395,7 @@ contains
 
        ! the rest of this block only queues GPU work: as a CUDA graph it is launched as a whole
        skip = .false.
-       if ( ATMOS_DYN_USE_GRAPH ) call COMM_graph_begin( GRAPH_DYN, skip )
+       if ( ATMOS_DYN_use_graph ) call COMM_graph_begin( GRAPH_DYN, skip )
        if ( .not. skip ) then
 
        recv_dir = .false.
@@ -508,7 +515,7 @@ contains
                        TIME_DTSEC_ATMOS_DYN                                  ) ! [IN]
 
        endif
-       if ( ATMOS_DYN_USE_GRAPH ) call COMM_graph_end( GRAPH_DYN )
+       if ( ATMOS_DYN_use_graph ) call COMM_graph_end( GRAPH_DYN )
 
        !$acc end data
 

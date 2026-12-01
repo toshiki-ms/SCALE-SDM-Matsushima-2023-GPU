@@ -53,9 +53,12 @@ Here, we briefly provide additional information necessary to use the developed m
 | Hardware | NVIDIA GPU of compute capability 9.0 (Hopper; tested on GH200) | any (x86-64, Arm including A64FX) |
 | Compilers | NVIDIA HPC SDK (`nvfortran`, `nvcc`; tested with 25.9) | C/Fortran compilers |
 | MPI | CUDA-aware MPI (tested with HPC-X 2.24 of the HPC SDK) | MPI |
-| Libraries | netcdf-c, netcdf-fortran | netcdf-c, netcdf-fortran |
+| Libraries | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran |
+| Tools | GNU make, rsync | GNU make, rsync |
 
 * The install paths of netCDF are found with nc-config and nf-config, or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually.
+* The SD files of the SDM are NetCDF-4 files, so netcdf-c must be built with HDF5.
+* The CUDA C parts include `mpi.h`; its directory is found with `mpicc --showme:incdirs` of Open MPI (HPC-X of the NVIDIA HPC SDK). With another MPI, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
 * The CPU version is built with `SCALE_ENABLE_OPENMP=T` and the `SCALE_SYS` of the compiler:
 
 | SCALE_SYS | Compilers |
@@ -65,33 +68,30 @@ Here, we briefly provide additional information necessary to use the developed m
 | Linux64-nvidia | NVIDIA HPC SDK |
 | FUGAKU | Fujitsu compilers for A64FX ([doc/A64FX.md](doc/A64FX.md)) |
 
-* gpview of [GPhys/Ruby-DCL](http://ruby.gfd-dennou.org/index.htm.en) is useful for a quick look.
-
 ## Quick start on GPUs
 
 The warm bubble of the paper on four GPUs (one MPI process per GPU).
 The configuration files `*.miyabi-gpu.conf` were used on Miyabi-G, the GPU nodes of the Miyabi supercomputer at JCAHPC (University of Tsukuba and the University of Tokyo; one NVIDIA GH200 per node).
 ```
-# set environment
+git clone https://github.com/toshiki-ms/SCALE-SDM-Matsushima2023-GPU.git
+cd SCALE-SDM-Matsushima2023-GPU
+# set environment (on Miyabi-G: module load nvidia/25.9 nv-hpcx/25.9 netcdf/4.9.2 netcdf-fortran/4.6.1)
 export SCALE_SYS=Linux64-nvidia
 export SCALE_ENABLE_OPENACC=T   # dynamics and physics in OpenACC
 export SCALE_ENABLE_CUDA=T      # CUDA C parts, including the SDM on the GPU
-cd ~/scale-rm/test/case/matsu2023-sdm/warmbubble
+cd scale-rm/test/case/matsu2023-sdm/warmbubble
 make -j 16
 mkdir -p LOCALTMP               # output directory of the configuration files
-# initialization
+# initialization and main simulation: 4 processes, each with its own GPU
 mpirun -n 4 ./scale-rm_pp init.miyabi-gpu.conf
-# main simulation
 mpirun -n 4 ./scale-rm run.miyabi-gpu.conf
 
 # show the elapsed time for the main loop
 grep Main_Loop LOCALTMP/LOG.pe000000
-# plot simulated mixing ratio of liquid water in the SDM
-gpview LOCALTMP/history.pe00000*@QHYD_sd --mean x --nocont --anim time --Ga
 ```
 
 The main loop of the 1800-s simulation took about 7 s on four GH200.
-The horizontally averaged liquid water content agrees with Fig. 7 of the paper:
+The horizontally averaged liquid water content, drawn with `doc/figs/plot_fig7.py`, agrees with Fig. 7 of the paper:
 
 ![Horizontally averaged LWC of the warm bubble: paper (A64FX) and GPU version](doc/figs/fig7_warmbubble_lwc.png)
 
@@ -99,23 +99,23 @@ The horizontally averaged liquid water content agrees with Fig. 7 of the paper:
 
 ### List of configuration files
 
-Minimum config files are in following folder:
-~/scale-rm/test/case/matsu2023-sdm/
+Minimum config files are in following folder (paths from the top directory of this repository):
+scale-rm/test/case/matsu2023-sdm/
 
 * config files for warm bubble experiments
-  * ~/warmbubble
-  * ~/warmbubble/tracking ! used for particle tracking
+  * warmbubble
+  * warmbubble/tracking ! used for particle tracking
 
 * config files for the SCMS case experiments
-  * ~/SCMS/50m_sdm
-  * ~/SCMS/50m_sdm_sweep_alpha  ! used for sensitivity experiments to alpha
+  * SCMS/50m_sdm
+  * SCMS/50m_sdm_sweep_alpha  ! used for sensitivity experiments to alpha
 
 * config files for the BOMEX case experiments
-  * ~/shallowcloud/bomex-50m
-  * ~/shallowcloud/bomex-12m
-  * ~/shallowcloud/bomex-2m/4x4x16
-  * ~/shallowcloud/bomex-2m/24x16x24
-  * ~/shallowcloud/bomex-2m/48x16x48
+  * shallowcloud/bomex-50m
+  * shallowcloud/bomex-12m
+  * shallowcloud/bomex-2m/4x4x16
+  * shallowcloud/bomex-2m/24x16x24
+  * shallowcloud/bomex-2m/48x16x48
 
 `init.conf` and `run.conf` are the files of the paper, for A64FX ([doc/A64FX.md](doc/A64FX.md)); the 2 m cases also have hostfiles.
 The warm bubble, SCMS 50 m and BOMEX 50 m also have the files used on Miyabi-G:
@@ -127,17 +127,18 @@ The warm bubble, SCMS 50 m and BOMEX 50 m also have the files used on Miyabi-G:
 | BOMEX 50 m | shallowcloud/bomex-50m | {init,run}.miyabi-gpu.conf (2×2 processes) | {init,run}.miyabi-cpu.conf |
 
 The header of each Miyabi file lists its differences from the A64FX file; use them as a starting point on other systems.
+The CPU files run with 4 (warm bubble), 8 (SCMS) and 4 (BOMEX) processes.
+Run the initialization and the main simulation with the same `OMP_NUM_THREADS`: the state files of the random numbers of the SDM depend on the number of threads.
 The other cases have not been run with the GPU version.
 
 ### Running on GPUs
 
 * Build with `SCALE_ENABLE_OPENACC=T` and `SCALE_ENABLE_CUDA=T`, and run one MPI process per GPU.
-* The SDM runs on the GPU with the following lines in run.conf; without them it runs on the CPU:
-```
-&PARAM_ATMOS_PHY_MP_SDM_gpu
- SDM_GPU_run = .true.,
-/
-```
+  Each process uses the GPU numbered (rank of the process within the node) mod (number of GPUs it sees); a process that sees one GPU (one GPU per node, or `CUDA_VISIBLE_DEVICES` set for each process) uses that GPU.
+* In the GPU build, every part with a GPU version runs on the GPU by default, the SDM included.
+  Each part can be switched back to the CPU (OpenACC) version in its own namelist:
+  `ATMOS_DYN_use_cuda` in `PARAM_ATMOS_DYN`, `ATMOS_PHY_TB_SMG_use_cuda` in `PARAM_ATMOS_PHY_TB_SMG` and `SDM_use_cuda` in `PARAM_ATMOS_PHY_MP_SDM` (for the SDM: back to the CPU).
+* A scheme that has no GPU version stops the GPU build at the start, with a message that names the setting.
 * History files are written by an output thread, overlapped with the computation, with `FILE_HISTORY_OPTIONS = 'netcdf:async=1'` in `PARAM_FILE_HISTORY`.
 * The GPU version supports horizontal domain decomposition only (`PRC_NUM_Z = 1`) and the SDM with real-number positions (`SDM_Movement_Use_int = .false.`, `SDM_DCI_Order = 2`).
 * See [doc/GPU_PORT.md](doc/GPU_PORT.md) for the other options, the supported schemes and the limitations.
@@ -277,7 +278,7 @@ For simplicity, we nullified terrain-following coordinates and explicit numerica
 
 ## Adiabatic parcel model
 
-To run the adiabatic parcel model, copy the directory ~/parcel from from supplement-matsu2022/Adiabatic_parcel_model to ~/scalelib/test/analysis.
+To run the adiabatic parcel model, copy the directory parcel from supplement-matsu2022/Adiabatic_parcel_model to scalelib/test/analysis.
 Type 'make' in the directory to get the results.
 If you want to change configurations, modify the parameters in run.conf
 ```

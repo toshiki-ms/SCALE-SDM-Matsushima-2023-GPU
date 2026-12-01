@@ -1,4 +1,5 @@
-"""Cloud-top height (highest level with a cell of LWC >= 0.01 g m^-3, LWC = QH_sd * DENS_full) of every output
+"""Cloud-top height (highest level with a cell of LWC >= 0.01 g m^-3, LWC = (QC_sd + QR_sd) * DENS_full: cloud and
+rain water, without the haze water QH_sd) of every output
 of a run, to choose the CFAD time as in the paper: the time when the cloud top first almost reaches its
 (local) maximum.
 
@@ -26,7 +27,8 @@ def main():
     for f in hist:
         with netCDF4.Dataset(f) as d:
             for it in range(len(times)):
-                lwc = np.asarray(d["QH_sd"][it], dtype=np.float64) * (np.asarray(d["DENS"][it], dtype=np.float64) + dref) * 1e3
+                ql = np.asarray(d["QC_sd"][it], dtype=np.float64) + np.asarray(d["QR_sd"][it], dtype=np.float64)
+                lwc = ql * (np.asarray(d["DENS"][it], dtype=np.float64) + dref) * 1e3
                 k = np.where((lwc >= 0.01).any(axis=(1, 2)))[0]
                 if len(k):
                     top[it] = max(top[it], (k.max() + 1) * DZ)

@@ -44,6 +44,9 @@ ifeq ($(SCALE_ENABLE_OPENMP),T)
 endif
 
 ifeq ($(SCALE_ENABLE_OPENACC),T)
+   ifeq ($(SCALE_ENABLE_OPENMP),T)
+      $(error SCALE_ENABLE_OPENMP=T and SCALE_ENABLE_OPENACC=T cannot be used together; the OpenACC and GPU builds do not use OpenMP)
+   endif
    FFLAGS += $(FFLAGS_OPENACC)
 endif
 
@@ -55,7 +58,14 @@ ifeq ($(SCALE_ENABLE_CUDA),T)
    endif
    FFLAGS             += -DSCALE_CUDA
    NVCC               ?= nvcc
-   NVCCFLAGS          ?= -O3 -std=c++17 -arch=sm_90 $(addprefix -I,$(shell mpicc --showme:incdirs))
+   # mpi.h for the CUDA C parts: from the Open MPI wrapper (HPC-X of the NVIDIA HPC SDK) unless NVCCFLAGS is set
+   ifndef NVCCFLAGS
+      MPI_INCDIRS := $(shell mpicc --showme:incdirs 2>/dev/null)
+      ifeq ($(strip $(MPI_INCDIRS)),)
+         $(error the include directory of MPI was not found with "mpicc --showme:incdirs" (Open MPI); set NVCCFLAGS, e.g. NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>")
+      endif
+      NVCCFLAGS := -O3 -std=c++17 -arch=sm_90 $(addprefix -I,$(MPI_INCDIRS))
+   endif
    SCALE_MATHLIB_LIBS += -cuda -c++libs
 endif
 

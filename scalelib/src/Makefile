@@ -374,40 +374,26 @@ dependency:
 .SUFFIXES:
 .SUFFIXES: .o .F90 .c .cu .erb .mod
 
-%.F90 : %.F90.erb
-	erb $< > $@
-
 %.mod: %.F90
 	make $(patsubst %.F90,%.o,$<)
 
 $(MODDIR)/%.mod : %.mod
 	install $< $@
 
-file/scale_file.F90 : scale_file.F90.erb
+# The .F90 files generated from the ERB templates are part of the source tree: the build does not
+# regenerate them, so it needs no Ruby and does not depend on the file times of a checkout.
+# After editing a template, regenerate them with "make erb" in this directory.
+ERB_FLUX_SCHEMES = ud1 cd2 ud3 ud3Koren1993 cd4 ud5 cd6 ud7 cd8
 
-file/scale_file_history.F90 : scale_file_history.F90.erb
-
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux.F90 : scale_atmos_dyn_fvm_flux.F90.erb
-	erb $< > $@
-
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_ud1.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_cd2.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_ud3.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_ud3Koren1993.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_cd4.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_ud5.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_cd6.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_ud7.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
-atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_cd8.F90 : scale_atmos_dyn_fvm_flux_udcd.F90.erb
-	fname=$@ erb -T - $< > $@
+.PHONY: erb
+erb:
+	erb file/scale_file.F90.erb > file/scale_file.F90
+	erb file/scale_file_history.F90.erb > file/scale_file_history.F90
+	erb atmos-rm/dynamics/scale_atmos_dyn_fvm_flux.F90.erb > atmos-rm/dynamics/scale_atmos_dyn_fvm_flux.F90
+	for s in $(ERB_FLUX_SCHEMES); do \
+	   f=atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_$$s.F90; \
+	   fname=$$f erb -T - atmos-rm/dynamics/scale_atmos_dyn_fvm_flux_udcd.F90.erb > $$f || exit 1; \
+	done
 
 $(BUILD_DIR)/scale_atmos_dyn_tstep_large_fvm_heve.o: scale_atmos_dyn_tstep_large_fvm_heve.F90
 $(BUILD_DIR)/scale_atmos_dyn_tstep_tracer_fvm_heve.o: scale_atmos_dyn_tstep_tracer_fvm_heve.F90

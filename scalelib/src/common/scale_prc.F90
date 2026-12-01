@@ -131,6 +131,9 @@ contains
     !---------------------------------------------------------------------------
 
     call MPI_Init(ierr)
+#ifdef _OPENACC
+    call PRC_select_device
+#endif
 
     PRC_mpi_alive = .true.
 !    PRC_UNIVERSAL_handler = MPI_ERRHANDLER_NULL
@@ -141,6 +144,33 @@ contains
 
     return
   end subroutine PRC_MPIstart
+
+#ifdef _OPENACC
+  !-----------------------------------------------------------------------------
+  !> Select the GPU of this process: (rank within the node) mod (number of GPUs it sees).
+  !> A process that sees one GPU (one GPU per node, or CUDA_VISIBLE_DEVICES set per process) keeps it.
+  subroutine PRC_select_device
+    use openacc, only: &
+       acc_get_num_devices, &
+       acc_set_device_num,  &
+       acc_device_nvidia
+    implicit none
+
+    integer :: comm_node, rank_node, ndev
+    integer :: ierr
+    !---------------------------------------------------------------------------
+
+    ndev = acc_get_num_devices( acc_device_nvidia )
+    if ( ndev > 1 ) then
+       call MPI_Comm_split_type( MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, comm_node, ierr )
+       call MPI_Comm_rank( comm_node, rank_node, ierr )
+       call MPI_Comm_free( comm_node, ierr )
+       call acc_set_device_num( mod(rank_node, ndev), acc_device_nvidia )
+    endif
+
+    return
+  end subroutine PRC_select_device
+#endif
 
   !-----------------------------------------------------------------------------
   !> setup MPI in universal communicator

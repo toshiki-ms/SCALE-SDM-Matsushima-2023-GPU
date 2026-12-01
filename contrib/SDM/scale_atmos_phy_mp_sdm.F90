@@ -107,9 +107,13 @@ module scale_atmos_phy_mp_sdm
    logical :: SDM_Use_qmc = .false.                                 ! Use quasi monte calro method to make initial values
    logical :: SDM_Movement_Use_int = .false.                        ! Use integer to represent particle position
    logical :: SDM_COMM_split = .false.
-   logical :: SDM_GPU_check = .false.                               ! run each ported process also on the GPU and compare
-   integer :: SDM_GPU_seed = 20231102                               ! key of the Philox random numbers of the GPU version
-   logical :: SDM_GPU_run = .false.                                 ! run the SDM on the GPU (SDs resident on the device)
+#ifdef SCALE_CUDA
+   logical :: SDM_use_cuda = .true.                                 ! run the SDM on the GPU (SDs resident on the device)
+#else
+   logical :: SDM_use_cuda = .false.
+#endif
+   logical :: SDM_check_cuda = .false.                              ! SDM on the CPU, each ported process also on the GPU
+   integer :: SDM_cuda_seed = 20231102                              ! key of the Philox random numbers of the GPU version
    logical :: gpu_loaded = .false.                                  ! SDs have been copied to the device
    logical :: gpu_resident = .false.                                ! fluid and work arrays of the SDM grid stay on the device
    integer, allocatable :: gpu_sst0(:), gpu_sen0(:)                 ! block ranges of the initial layout (restart files)
@@ -118,6 +122,7 @@ module scale_atmos_phy_mp_sdm
    ! SD history queued to the output worker (MP_sdm_gpu_history_job): slots 1:hist_num of the CPU arrays,
    ! block ranges hist_sst:hist_sen
    integer :: hist_num = 0
+   real(DP) :: hist_time = 0.0_DP  ! time of that output (the worker may write it after the time has advanced)
    integer, allocatable :: hist_sst(:), hist_sen(:)
    interface
       !> fn is called by the output worker of scale_file_netcdf.c after the queued NetCDF calls
@@ -403,6 +408,9 @@ contains
          RANDOM_setup
       use m_sdm_qrandom, only: &
          QRANDOM_setup
+      use scale_time, only: &
+         TIME_NOWDAYSEC, &
+         TIME_DTSEC_ATMOS_PHY_MP
       use scale_prc_cartesC, only: &
          PRC_W, &
          PRC_N, &
@@ -424,6 +432,9 @@ contains
          SDM_sdnmlvol,        &
          SDM_inisdnc,         &
          SDM_zupper,          &
+         SDM_use_cuda,        &
+         SDM_check_cuda,      &
+         SDM_cuda_seed,       &
          SDM_extbuf !,          &
          !SDM_colbrwn,         &
          !SDM_colkrnl
@@ -442,12 +453,9 @@ contains
          SDM_movement_use_int, &
          SDM_COMM_split
          !OFFSET_BITS
-      NAMELIST / PARAM_ATMOS_PHY_MP_SDM_gpu / &
-         SDM_GPU_check, &
-         SDM_GPU_run, &
-         SDM_GPU_seed
 #ifdef SCALE_CUDA
       real(RP_MP) :: gpu_ecoll_t(22,0:16)
+      integer(8)  :: first_step
 #endif
 
       integer,  intent(in) :: KA1, KS1, KE1
@@ -506,30 +514,22 @@ contains
       endif
       LOG_NML(PARAM_ATMOS_PHY_MP_SDM_performance)
 
-      !--- read namelist
-      rewind(IO_FID_CONF)
-      read(IO_FID_CONF,nml=PARAM_ATMOS_PHY_MP_SDM_gpu,iostat=ierr)
-      if( ierr < 0 ) then !--- missing
-         LOG_INFO("ATMOS_PHY_MP_sdm_setup",*) 'Not found namelist. Default used.'
-      elseif( ierr > 0 ) then !--- fatal error
-         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'Not appropriate names in namelist PARAM_ATMOS_PHY_MP_SDM_gpu. Check!'
-         call PRC_abort
-      endif
-      LOG_NML(PARAM_ATMOS_PHY_MP_SDM_gpu)
 #ifndef SCALE_CUDA
-      if( SDM_GPU_check .or. SDM_GPU_run ) then
-         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check and SDM_GPU_run need the CUDA build (SCALE_ENABLE_CUDA=T)'
+      if( SDM_check_cuda .or. SDM_use_cuda ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_use_cuda and SDM_check_cuda need the CUDA build (SCALE_ENABLE_CUDA=T)'
          call PRC_abort
       endif
 #else
-      if( ( SDM_GPU_check .or. SDM_GPU_run ) .and. ( SDM_Movement_Use_int .or. SDM_DCI_Order /= 2 ) ) then
-         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'The GPU version needs SDM_Movement_Use_int = .false. and SDM_DCI_Order = 2'
+      ! the check mode computes the SDM on the CPU and each ported process again on the GPU
+      if( SDM_check_cuda ) SDM_use_cuda = .false.
+      if( ( SDM_check_cuda .or. SDM_use_cuda ) .and. ( SDM_Movement_Use_int .or. SDM_DCI_Order /= 2 ) ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'The GPU version of the SDM needs SDM_Movement_Use_int = .false. ', &
+                                               'and SDM_DCI_Order = 2; set them, or set SDM_use_cuda = .false. ', &
+                                               'in PARAM_ATMOS_PHY_MP_SDM to run the SDM on the CPU'
          call PRC_abort
       endif
-      if( SDM_GPU_check .and. SDM_GPU_run ) then
-         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check and SDM_GPU_run are exclusive'
-         call PRC_abort
-      endif
+      LOG_INFO("ATMOS_PHY_MP_sdm_setup",*) 'SDM on the GPU (SDM_use_cuda): ', SDM_use_cuda, &
+                                           ', check mode (SDM_check_cuda): ', SDM_check_cuda
 #endif
 
       nb = nbz*nbx*nby
@@ -712,23 +712,27 @@ contains
       RWORK2(:,:,:,:,:) = 0.0_RP
 
 #ifdef SCALE_CUDA
-      if( SDM_GPU_check .or. SDM_GPU_run ) then
+      if( SDM_check_cuda .or. SDM_use_cuda ) then
          if( sdnumasl_s2c /= 1 ) then
-            LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_GPU_check supports one aerosol species only'
+            LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_check_cuda supports one aerosol species only'
             call PRC_abort
          endif
          call sdm_gpu_init( KA1, KS1, KE1, IA1, IS1, IE1, JA1, JS1, JE1, sdnum_s2c, &
-                            sdm_gpu_wrap(1) * sdm_gpu_wrap(2), merge(1, 0, SDM_GPU_check) )
+                            sdm_gpu_wrap(1) * sdm_gpu_wrap(2), merge(1, 0, SDM_check_cuda) )
          call sdm_gpu_set_stream( acc_get_cuda_stream( acc_async_noval ) )
          call sdm_coales_kernel_table( gpu_ecoll_t )
-         call sdm_gpu_coalescence_setup( gpu_ecoll_t, SDM_GPU_seed, PRC_myrank )
+         ! the counter of the Philox random numbers continues after a restart (0 from the initial time 0)
+         first_step = 0
+         if( TIME_DTSEC_ATMOS_PHY_MP > 0.0_DP ) first_step = nint( TIME_NOWDAYSEC / TIME_DTSEC_ATMOS_PHY_MP, kind=8 )
+         call sdm_gpu_coalescence_setup( gpu_ecoll_t, SDM_cuda_seed, PRC_myrank, first_step )
+         LOG_INFO("ATMOS_PHY_MP_sdm_setup",*) 'GPU coalescence: first counter of the random numbers = ', first_step
          allocate( gpu_ss(KA1,IA1,JA1), gpu_eq_a(KA1,IA1,JA1), gpu_dtivfdk(KA1,IA1,JA1) )
          gpu_ss(:,:,:) = 0.0_RP_MP
          gpu_eq_a(:,:,:) = 1.0_RP_MP
          gpu_dtivfdk(:,:,:) = 0.0_RP_MP
          call sdm_gpu_set_grid( ivolume, iarea )
       endif
-      if( SDM_GPU_run ) then
+      if( SDM_use_cuda ) then
          allocate( HWORK(KA1,IA1,JA1,4) )
          HWORK(:,:,:,:) = 0.0_RP
          ! the SDM grid arrays stay on the device; the tendency routine takes device-resident arrays
@@ -807,7 +811,7 @@ contains
       call FILE_PARTICLE_finalize
       call RANDOM_finalize
 #ifdef SCALE_CUDA
-      if( SDM_GPU_check .or. SDM_GPU_run ) call sdm_gpu_finalize
+      if( SDM_check_cuda .or. SDM_use_cuda ) call sdm_gpu_finalize
 #endif
 
    end subroutine ATMOS_PHY_MP_sdm_finalize
@@ -1293,7 +1297,7 @@ contains
       ! use the SDs in the CPU block layout and their activation
       gpu_hydro = .false.
 #ifdef SCALE_CUDA
-      gpu_hydro = SDM_GPU_run .and. gpu_loaded
+      gpu_hydro = SDM_use_cuda .and. gpu_loaded
 #endif
       need_blocks = .not. gpu_hydro .and. ( do_puthist &
                    .or. do_puthist_qh .or. do_puthist_qc .or. do_puthist_qr .or. do_puthist_qhyd &
@@ -1653,7 +1657,7 @@ contains
       else
 
          if( gpu_resident ) then
-            LOG_ERROR("copy_variables",*) 'SDM_GPU_run does not support the vertical decomposition'
+            LOG_ERROR("copy_variables",*) 'SDM_use_cuda does not support the vertical decomposition'
             call PRC_abort
          endif
          call gconv_3Dto2Dtopology( DENS,  I_COMM_DENS_GCONV, DENS1 )
@@ -1763,7 +1767,7 @@ contains
       else
 
          if( gpu_resident ) then
-            LOG_ERROR("calculate_tendency",*) 'SDM_GPU_run does not support the vertical decomposition'
+            LOG_ERROR("calculate_tendency",*) 'SDM_use_cuda does not support the vertical decomposition'
             call PRC_abort
          endif
          call gconv_2Dto3Dtopology( DENS1, I_COMM_DENS_t_GCONV,  DENS_t )
@@ -3185,7 +3189,7 @@ contains
       !   3 : stochastic coalescence
 
 #ifdef SCALE_CUDA
-      if( SDM_GPU_run ) then
+      if( SDM_use_cuda ) then
          call MP_sdm_adjustment_gpu( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
             DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, TEMP, PRES, Qdry, CPtot, CVtot, dt, &
             GRID_FZ, GRID_FX, GRID_FY, SFLX_rain, sdrk, sdri, sdrj, sdn, sdr, sdasl )
@@ -3270,7 +3274,7 @@ contains
          endif
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             call sdm_gpu_load_blocks( nb, sst, sen2, KSBA, ISBA, JSBA, KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, &
                                       sdrk, sdri, sdrj, sdn, sdr, sdasl )
             !$acc data copyin(RWORK, RWORK2, DENS, TEMP, PRES)
@@ -3425,7 +3429,7 @@ contains
          call PROF_rapend('MP_SDM_tracking', 2)
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             call sdm_gpu_compare_positions( sdrk, sdri, sdrj, gpu_ncompared, gpu_ndiffer, gpu_maxdiff )
             LOG_INFO("MP_sdm_adjustment",'(1x,A,I10,A,I10,A,I6)') 'GPU check (motion): SDs =', gpu_ncompared, &
                  ', differing =', gpu_ndiffer, ', max diff [2^-21 cell] =', gpu_maxdiff
@@ -3439,7 +3443,7 @@ contains
       if( MP_do_condensation ) then
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             do j = JS, JE
             do i = IS, IE
                call sdm_condevp_calc_coef( KE-KS+1, QTRC(KS:KE,i,j,I_QV), TEMP(KS:KE,i,j), PRES(KS:KE,i,j), &
@@ -3526,7 +3530,7 @@ contains
          call PROF_rapend('MP_SDM_condensation', 2)
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             call sdm_gpu_compare_condensation( sdr, RWORK(:,:,:,1), RWORK(:,:,:,2), gpu_ncompared, gpu_ndiffer, &
                                                gpu_max_rel_r, gpu_max_rel_rhow )
             LOG_INFO("MP_sdm_adjustment",'(1x,A,I10,A,I10,A,ES10.3,A,ES10.3)') 'GPU check (condensation): SDs =', &
@@ -3553,7 +3557,7 @@ contains
       if( MP_do_autoconversion ) then
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             !$acc data copyin(DENS, TEMP, PRES)
             !$acc host_data use_device(DENS, TEMP, PRES)
             call sdm_gpu_coalescence( DENS, TEMP, PRES, dt, aslion(1), aslmw(1),            &
@@ -3689,7 +3693,7 @@ contains
          call PROF_rapend('MP_SDM_autoconversion', 2)
 
 #ifdef SCALE_CUDA
-         if( SDM_GPU_check ) then
+         if( SDM_check_cuda ) then
             cpu_n1 = 0.0_DP
             cpu_m1 = 0.0_DP
             do n = 1, nb
@@ -4182,6 +4186,8 @@ contains
          PRC_abort
       use m_sdm_common, only: &
          INVALID
+      use scale_time, only: &
+         TIME_NOWDAYSEC
       integer :: counts(nb)
       integer(c_int8_t), allocatable :: act(:)
       integer :: nsel, num, n
@@ -4222,6 +4228,7 @@ contains
          is_activated(num) = .false.
       endif
       hist_num = num
+      hist_time = TIME_NOWDAYSEC
 
       if( file_aio_call_c( c_funloc(MP_sdm_gpu_history_job) ) /= 0 ) then
          LOG_ERROR("MP_sdm_gpu_history_write",*) 'cannot queue the SD history to the output worker'
@@ -4231,17 +4238,27 @@ contains
       return
    end subroutine MP_sdm_gpu_history_write
 
-   !> The write of MP_sdm_gpu_history_write, called by the output worker
-   subroutine MP_sdm_gpu_history_job() bind(C)
+   !> The write of MP_sdm_gpu_history_write, called by the output worker; returns the first NetCDF error,
+   !> which the main thread reports at the next FILE_aio_wait
+   function MP_sdm_gpu_history_job() result( status ) bind(C)
+      use iso_c_binding, only: &
+         c_int
       use m_sdm_file, only: &
-         sdm_history_write
+         sdm_history_write, &
+         sdm_file_in_worker, &
+         sdm_file_worker_status
+      integer(c_int) :: status
 
+      sdm_file_in_worker = .true.
+      sdm_file_worker_status = 0  ! NF90_NOERR
       call sdm_history_write( fid, hist_num, sdnumasl_s2c, sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
                               SDM_FLAG_tracking, sdtrackid_s2c, is_activated, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
-                              nb, hist_sst, hist_sen )
+                              nb, hist_sst, hist_sen, time=hist_time )
+      sdm_file_in_worker = .false.
+      status = sdm_file_worker_status
 
       return
-   end subroutine MP_sdm_gpu_history_job
+   end function MP_sdm_gpu_history_job
 #endif
 
    subroutine MP_sdm_adjustment_ipos( &
@@ -4829,7 +4846,7 @@ contains
       basename = trim(SDM_RESTART_OUT_BASENAME)// '_'// trim(timelabel)
 
 #ifdef SCALE_CUDA
-      if( SDM_GPU_run .and. gpu_loaded ) then
+      if( SDM_use_cuda .and. gpu_loaded ) then
          call FILE_aio_wait  ! the queued SD history may still read the CPU arrays
          call PROF_rapstart('MP_SDM_restart_blocks', 2)
          call MP_sdm_gpu_to_blocks( for_restart=.true. )

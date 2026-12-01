@@ -142,7 +142,8 @@ static int nt = 0;
  * (AIO_DRAIN), and so must other users of NetCDF (file_aio_drain_c). The calls reach NetCDF in the
  * same order as without the worker. An error of the worker is reported by the next wait.
  * file_aio_call_c queues a call of a function (a writer that uses NetCDF directly, as the SD history)
- * that the worker makes in the same order; its data must stay unchanged until the next wait.
+ * that the worker makes in the same order; its data must stay unchanged until the next wait. The
+ * function returns a NetCDF status, which is reported like the other errors of the worker.
  */
 #include <pthread.h>
 #include <string.h>
@@ -160,7 +161,7 @@ typedef struct aio_op {
   size_t start[NC_MAX_VAR_DIMS], count[NC_MAX_VAR_DIMS];
   void *data;
   size_t bytes;
-  void (*fn)( void );       /* AIO_CALL */
+  int (*fn)( void );        /* AIO_CALL */
   struct aio_op *next;
 } aio_op_t;
 
@@ -202,7 +203,7 @@ static void *aio_worker( void *arg )
       status = nc_sync(op->ncid);
       break;
     case AIO_CALL:
-      op->fn();
+      status = op->fn();
       break;
     }
 
@@ -273,7 +274,7 @@ static aio_op_t *aio_new( int kind, int ncid, int varid )
   return op;
 }
 
-int file_aio_call_c( void (*fn)( void ) )
+int file_aio_call_c( int (*fn)( void ) )
 {
   aio_op_t *op = aio_new(AIO_CALL, 0, 0);
   op->fn = fn;

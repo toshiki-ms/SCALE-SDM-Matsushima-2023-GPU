@@ -148,10 +148,11 @@ module m_sdm_gpu
      end subroutine sdm_gpu_compare_condensation
 
      !> Collision efficiency table (host array), Philox seed and MPI rank for the coalescence
-     subroutine sdm_gpu_coalescence_setup( ecoll_t, seed, rank ) bind(C, name='sdm_gpu_coalescence_setup')
-       import :: c_int, c_float
+     subroutine sdm_gpu_coalescence_setup( ecoll_t, seed, rank, first_step ) bind(C, name='sdm_gpu_coalescence_setup')
+       import :: c_int, c_float, c_int64_t
        real(c_float),  intent(in) :: ecoll_t(*)
        integer(c_int), value      :: seed, rank
+       integer(c_int64_t), value  :: first_step  ! counter of the first coalescence step of this run
      end subroutine sdm_gpu_coalescence_setup
 
      !> Stochastic coalescence on the device for one microphysics step

@@ -124,7 +124,10 @@ contains
        PRC_abort
     use scale_prc_cartesC, only: &
        PRC_HAS_D, &
+       PRC_LOCAL_COMM_Z, &
        PRC_NUM_Z
+    use scale_comm_cartesC, only: &
+       COMM_datatype
     use scale_atmos_hydrometeor, only: &
        I_QV
     use scale_atmos_grid_cartesC, only: &
@@ -164,10 +167,12 @@ contains
     if( USER_do ) then
        LOG_INFO("USER_calc_tendency",*) 'Atmos physics  step: Surface flux'
 
-       if ( PRC_HAS_D .or. PRC_NUM_Z > 1 ) then
-          LOG_ERROR("USER_calc_tendency",*) 'vertical decomposition is not supported'
+#ifdef _OPENACC
+       if ( PRC_NUM_Z > 1 ) then
+          LOG_ERROR("USER_calc_tendency",*) 'vertical decomposition is not supported in the GPU version'
           call PRC_abort
        endif
+#endif
 
        if ( .not. allocated(DEL) ) then
           sigma2 = sigma**2
@@ -190,6 +195,11 @@ contains
 
           time = NOWSEC
           localized = time > FORCING_SWITCH
+
+          if ( PRC_NUM_Z > 1 ) then
+             call calc_tendency_zdecomp
+             return
+          endif
 
           !$omp parallel do private(i,j,k,Uabs,Cm,SFLX_VELX,SFLX_VELY,SFLX_POTT,SFLX_QV) OMP_SCHEDULE_ collapse(2)
           !$acc parallel loop collapse(2) async default(present) &
@@ -236,6 +246,66 @@ contains
     endif
 
     return
+
+  contains
+
+    !> With vertical domain decomposition (CPU version): the velocity fluxes of the lowest layer are
+    !! computed by the lowest process and broadcast to the processes above, as in the original code
+    subroutine calc_tendency_zdecomp
+      real(RP) :: SFLX_VELX_2D(IA,JA)
+      real(RP) :: SFLX_VELY_2D(IA,JA)
+      real(RP) :: Uabs, Cm, SFLX_POTT, SFLX_QV
+      integer  :: k, i, j
+      integer  :: ierr
+
+      if ( .not. PRC_HAS_D ) then
+         !$omp parallel do private(i,j,Uabs,Cm) OMP_SCHEDULE_ collapse(2)
+         do j = JS, JE
+            do i = IS, IE
+               ! at (u, y, layer)
+               Uabs = sqrt( &
+                  + ( 2.0_RP *   MOMX(KS,i,j) )**2 &
+                  + ( 0.5_RP * ( MOMY(KS,i,j-1) + MOMY(KS,i,j) + MOMY(KS,i+1,j-1) + MOMY(KS,i+1,j) ) )**2 &
+                  ) / ( DENS(KS,i,j) + DENS(KS,i+1,j) )
+               Cm = min( U_star**2 / max(Uabs, U_min)**2, Cm_max )
+               SFLX_VELX_2D(i,j) = - 2 * Cm * Uabs * MOMX(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i+1,j) )
+
+               ! at (x, v, layer)
+               Uabs = sqrt( &
+                  + ( 0.5_RP * ( MOMX(KS,i-1,j) + MOMX(KS,i,j) + MOMX(KS,i-1,j+1) + MOMX(KS,i,j+1) ) )**2 &
+                  + ( 2.0_RP *   MOMY(KS,i,j) )**2 &
+                  ) / ( DENS(KS,i,j) + DENS(KS,i,j+1) )
+               Cm = min( U_star**2 / max(Uabs, U_min)**2, Cm_max )
+               SFLX_VELY_2D(i,j) = - 2 * Cm * Uabs *MOMY(KS,i,j) / ( DENS(KS,i,j) + DENS(KS,i,j+1) )
+            enddo
+         enddo
+      endif
+      call MPI_Bcast(SFLX_VELX_2D, IA*JA, COMM_datatype, 0, PRC_LOCAL_COMM_Z, ierr)
+      call MPI_Bcast(SFLX_VELY_2D, IA*JA, COMM_datatype, 0, PRC_LOCAL_COMM_Z, ierr)
+
+      !$omp parallel do private(i,j,k,SFLX_POTT,SFLX_QV) OMP_SCHEDULE_ collapse(2)
+      do j = JS, JE
+         do i = IS, IE
+            if ( localized ) then
+               SFLX_POTT = 3.0E-1_RP * DEL(i,j)
+               SFLX_QV   = 1.2E-4_RP * DEL(i,j)
+            else
+               SFLX_POTT = 1.0E-1_RP
+               SFLX_QV   = 0.4E-4_RP
+            endif
+            do k = KS, KE
+               RHOT_tp(k,i,j) = RHOT_tp(k,i,j) + ( DENS(k,i,j)*SFLX_POTT + SFLX_QV*RHOT(k,i,j) )*DZ(k)
+               DENS_tp(k,i,j) = DENS_tp(k,i,j) + DENS(k,i,j)*SFLX_QV * DZ(k)
+               MOMX_tp(k,i,j) = MOMX_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i+1,j) )*SFLX_VELX_2D(i,j)*DZ(k)
+               MOMY_tp(k,i,j) = MOMY_tp(k,i,j) + 0.5_RP*( DENS(k,i,j) + DENS(k,i,j+1) )*SFLX_VELY_2D(i,j)*DZ(k)
+               RHOQ_tp(k,i,j,I_QV) = RHOQ_tp(k,i,j,I_QV) + DENS(k,i,j)*SFLX_QV*DZ(k)
+            enddo
+         enddo
+      enddo
+
+      return
+    end subroutine calc_tendency_zdecomp
+
   end subroutine USER_calc_tendency
 
   !-----------------------------------------------------------------------------

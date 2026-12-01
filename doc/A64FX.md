@@ -33,14 +33,18 @@ The Power Knob is set in run.conf:
 /
 ```
 
-Example of a build on Wisteria-O (A64FX nodes of the University of Tokyo), in a compute job:
+Example of a build and of the run settings on Wisteria-O (A64FX nodes of the University of Tokyo), as used for the checks of this version; the build runs in a compute job:
 ```
 module load fj/1.2.43 fjmpi/1.2.43 hdf5/1.12.0 netcdf/4.7.4 netcdf-fortran/4.5.3
 export SCALE_SYS=FUGAKU SCALE_ENABLE_PNETCDF=F
 export SCALE_NETCDF_INCLUDE="-I$NETCDF_INC -I$NETCDF_FORTRAN_INC"
 export SCALE_NETCDF_LIBS="-L$NETCDF_FORTRAN_LIB -lnetcdff -L$NETCDF_LIB -lnetcdf -L$HDF5_LIB -lhdf5_hl -lhdf5 -lz"
+# persistent communication of Fujitsu MPI and low-precision I/O (COMM_USE_FJMPI_PC in the run.conf of SCMS and BOMEX)
+sed -i "/^FFLAGS_AGGRESSIVE/i FFLAGS_FAST += -DFJMPI_A64FX -DA64FX" sysdep/Makedef.FUGAKU
 cd scale-rm/test/case/matsu2023-sdm/SCMS/50m_sdm
 make -j 48 FC=mpifrt SFC=frt CC=mpifcc LD=mpifrt
+# this build has no power management (no -DPWRAPI): remove its settings from run.conf
+sed -i -E "/^ *PROF_PWR_/d" run.conf
 ```
 The multithreaded compression of SD restart files (`contrib/SDM/sdm_h5chunk.c`) is built only when `SCALE_HDF5_LIBS` is set; it is not needed on A64FX.
 
