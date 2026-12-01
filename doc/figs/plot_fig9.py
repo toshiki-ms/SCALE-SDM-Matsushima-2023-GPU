@@ -20,17 +20,22 @@ The grid history holds DENS, RHOT and QV as differences from the reference state
 
 Usage:
   python plot_fig9.py RUN_DIR REFSTATE_DIR TIME OUTPUT.png [--npx 2 --npy 2] [--title TEXT]
-RUN_DIR holds history.pe*.nc and history_sd.pe*.nc (SCMS/50m_sdm, history every 60 s).
+RUN_DIR holds the history and the SD history (history.pe*.nc and history_sd.pe*.nc, or history.zarr and
+history_sd.zarr; SCMS/50m_sdm, history every 60 s).
 """
 import argparse
 import glob
 import os
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import netCDF4
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import history_io  # noqa: E402  (the NetCDF files of each process or the Zarr stores)
 
 # SCALE constants (scale_const.F90)
 GRAV, RDRY, CPDRY, RVAP, CPVAP, CL, LHV0, P00, DWATR = 9.80665, 287.04, 1004.64, 461.50, 1846.0, 4218.0, 2.501e6, 1.0e5, 1000.0
@@ -39,10 +44,9 @@ DX = DY = DZ = 50.0
 CDNC_CB = 1155.0  # adiabatic CDNC at the cloud base [cm^-3] (paper)
 
 
-def read_sds(path, t):
-    """positions [m], multiplicity and radius [um] of the SDs written at time t"""
-    with netCDF4.Dataset(path) as d:
-        d.set_auto_maskandscale(False)
+def read_sds(src, t):
+    """positions [m], multiplicity and radius [um] of the SDs written at time t (one process)"""
+    with history_io.open_sd(src) as d:
         times = np.asarray(d["time"][:])
         it = int(np.argmin(abs(times - t)))
         s0, s1 = (int(v) for v in d["range"][it, :])
@@ -64,21 +68,10 @@ def read_sds(path, t):
     return times[it], {k: np.concatenate(v) for k, v in out.items()}
 
 
-def read_grid(files, names, t, npx, npy):
-    """global (z, y, x) fields at time t from the per-process history files (rank = i + j * npx)"""
-    out = {}
-    for name in names:
-        rows = []
-        for j in range(npy):
-            row = []
-            for i in range(npx):
-                with netCDF4.Dataset(files[i + j * npx]) as d:
-                    times = np.asarray(d["time"][:])
-                    it = int(np.argmin(abs(times - t)))
-                    row.append(np.asarray(d[name][it], dtype=np.float64))
-            rows.append(np.concatenate(row, axis=-1))
-        out[name] = np.concatenate(rows, axis=-2)
-    return out
+def read_grid(run, names, t, npx, npy):
+    """global (z, y, x) fields at time t (per-process history files: rank = i + j * npx)"""
+    it = int(np.argmin(abs(history_io.grid_times(run) - t)))
+    return history_io.grid_global(run, names, it, npx, npy)
 
 
 def read_ref(files, names):
@@ -96,12 +89,11 @@ def main():
                     help="paper: the panel sizes and positions of the published figure (to put both together)")
     a = ap.parse_args()
 
-    hist = sorted(glob.glob(os.path.join(a.run, "history.pe*.nc")))
-    sdf = sorted(glob.glob(os.path.join(a.run, "history_sd.pe*.nc")))
+    sdf = history_io.sd_sources(a.run)
     reff = sorted(glob.glob(os.path.join(a.refstate, "refstate.pe*.nc")))
 
     # grid fields (full values = difference + reference state)
-    g = read_grid(hist, ["DENS", "RHOT", "QV", "QH_sd", "QC_sd", "QR_sd", "MOMZ"], a.time, a.npx, a.npy)
+    g = read_grid(a.run, ["DENS", "RHOT", "QV", "QH_sd", "QC_sd", "QR_sd", "MOMZ"], a.time, a.npx, a.npy)
     ref = read_ref(reff, ["DENS_ref", "POTT_ref", "QV_ref"])
     nz, ny, nx = g["DENS"].shape
     if ref["DENS_ref"].shape[0] != nz:

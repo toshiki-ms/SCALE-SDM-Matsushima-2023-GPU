@@ -9,36 +9,27 @@ Usage:
   python plot_fig7.py SUPPLEMENT_WARMBUBBLE_DIR GPU_RUN_DIR OUTPUT.png
 
 SUPPLEMENT_WARMBUBBLE_DIR is Phys_performance/Warmbubble of the supplement (sdm/1883577/SD128/history.pe*.nc,
-refstate/1885123/SD128/refstate.pe*.nc); GPU_RUN_DIR holds history.pe*.nc of the warm-bubble case
+refstate/1885123/SD128/refstate.pe*.nc); GPU_RUN_DIR holds the history (history.pe*.nc or history.zarr) of the warm-bubble case
 (scale-rm/test/case/matsu2023-sdm/warmbubble, run.miyabi-gpu.conf, 1 x 4 processes).
 """
+import os
 import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import xarray as xr
 
-
-def read_xarray_data(basename, npx, npy):
-    ds_grid = []
-    for i in range(npx):
-        tmp = []
-        for j in range(npy):
-            rank = i + j * npx
-            filename = basename + ".pe" + str(rank).zfill(6) + ".nc"
-            tmp.append(xr.open_dataset(filename, chunks={"time": 1}))
-        ds_grid.append(tmp)
-    return xr.combine_nested(ds_grid, concat_dim=["x", "y"])
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import history_io  # noqa: E402  (the NetCDF files of each process or the Zarr stores)
 
 
 def main():
     sup, gpu, out = sys.argv[1:4]
     npx, npy = 1, 4
-    paper = read_xarray_data(sup + "/sdm/1883577/SD128/history", npx, npy)
-    run = read_xarray_data(gpu + "/history", npx, npy)
-    ref = read_xarray_data(sup + "/refstate/1885123/SD128/refstate", npx, npy)
+    paper = history_io.grid_xarray(sup + "/sdm/1883577/SD128", npx, npy)
+    run = history_io.grid_xarray(gpu, npx, npy)
+    ref = history_io.grid_xarray(sup + "/refstate/1885123/SD128", npx, npy, name="refstate")
 
     runs = [("A64FX (paper, SDM-new128)", paper), ("GH200 (GPU version)", run)]
     lwc = [(ds["QHYD_sd"] * (ds["DENS"] + ref["DENS_ref"])).mean(axis=(2, 3)) for _, ds in runs]
