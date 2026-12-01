@@ -64,6 +64,7 @@ module scale_file
   public :: FILE_enddef
   public :: FILE_redef
   public :: FILE_flush
+  public :: FILE_aio_wait
   public :: FILE_close
   public :: FILE_close_all
   public :: FILE_attach_buffer
@@ -2732,6 +2733,24 @@ contains
 
     return
   end subroutine FILE_flush
+
+  !-----------------------------------------------------------------------------
+  !> Wait until the output worker has written everything queued (files with the option
+  !> "netcdf:async=1", e.g. FILE_HISTORY_OPTIONS). Needed before NetCDF is used outside this module.
+  subroutine FILE_aio_wait
+    implicit none
+
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    error = file_aio_drain_c()
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_aio_wait",*) 'failed to write data in the output worker'
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_aio_wait
 
   !-----------------------------------------------------------------------------
   subroutine FILE_close( fid, abort )

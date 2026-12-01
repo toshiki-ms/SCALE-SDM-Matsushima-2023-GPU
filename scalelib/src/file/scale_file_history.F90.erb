@@ -24,6 +24,10 @@ module scale_file_history
   use scale_prof
   use scale_prc, only: &
      PRC_abort
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -255,6 +259,16 @@ module scale_file_history
 
   integer                    :: FILE_HISTORY_nitems = 0     !> number of registered item
   type(var_out), allocatable :: FILE_HISTORY_vars(:)
+
+#ifdef _OPENACC
+  ! time averages of 2-D arrays that are on the GPU are summed there (FILE_HISTORY_Put_2D) in the
+  ! layout of the array; the sum is copied back and truncated only to write it (dev_fetch)
+  real(DP), allocatable :: dev_pool(:)          !< sums of all variants
+  integer               :: dev_pool_used = 0
+  integer,  allocatable :: dev_off(:)           !< (variant id) offset in dev_pool, -1: none
+  integer,  allocatable :: dev_n1(:), dev_n2(:) !< (variant id) shape of the array
+  logical,  allocatable :: dev_active(:)        !< (variant id) the current sum is on the GPU
+#endif
 
   integer                    :: FILE_HISTORY_nvar_inputs
   type(var_in),  allocatable :: FILE_HISTORY_var_inputs(:)
@@ -807,6 +821,28 @@ contains
 
     call PROF_rapstart('FILE_HISTORY_OUT', 2)
 
+% if n==2
+#ifdef _OPENACC
+    ! an array that lives on the GPU is copied back only when it is put; time averages of it are
+    ! summed on the GPU
+    if ( acc_is_present(var) ) then
+       if ( dev_put_2D( itemid, var ) ) then
+          call PROF_rapend('FILE_HISTORY_OUT', 2)
+          return
+       endif
+       !$acc update host(var)
+    end if
+#endif
+
+% elsif n>0
+#ifdef _OPENACC
+    ! an array that lives on the GPU is copied back only when it is put
+    if ( acc_is_present(var) ) then
+       !$acc update host(var)
+    end if
+#endif
+
+% end
     do i = 1, FILE_HISTORY_var_inputs(itemid)%nvariants
        id = FILE_HISTORY_var_inputs(itemid)%variants(i)
 
@@ -821,6 +857,11 @@ contains
        if ( FILE_HISTORY_vars(id)%flag_clear ) then ! time to purge
           FILE_HISTORY_vars(id)%timesum    = 0.0_DP
           if ( FILE_HISTORY_vars(id)%taverage ) FILE_HISTORY_vars(id)%varsum(:)  = 0.0_DP
+% if n==2
+#ifdef _OPENACC
+          if ( allocated(dev_active) ) dev_active(id) = .false.
+#endif
+% end
        endif
 
        dimid = FILE_HISTORY_vars(id)%dimid
@@ -2148,6 +2189,9 @@ contains
        endif
     endif
 
+#ifdef _OPENACC
+    call dev_fetch( id )
+#endif
     if ( .NOT. FILE_HISTORY_vars(id)%flag_clear .AND. FILE_HISTORY_vars(id)%taverage ) then
        do i = 1, FILE_HISTORY_vars(id)%size
           if ( FILE_HISTORY_vars(id)%varsum(i) /= RMISS ) then
@@ -2358,6 +2402,135 @@ contains
     return
   end subroutine FILE_HISTORY_truncate_<%=n%>D_default
 % end
+
+#ifdef _OPENACC
+  !-----------------------------------------------------------------------------
+  !> Time averages of a 2-D array that is on the GPU: if every variant of the item is a time
+  !> average without halo filling whose current sum is (or starts) on the GPU, add var*dt to the
+  !> sums there as FILE_HISTORY_Put_2D does on the host (same operations, element by element) and
+  !> return .true.; otherwise do nothing and return .false.
+  function dev_put_2D( itemid, var ) result( done )
+    use scale_file_h, only: &
+       RMISS => FILE_RMISS
+    use scale_const, only: &
+       UNDEF => CONST_UNDEF
+    implicit none
+    integer,  intent(in) :: itemid
+    real(RP), intent(in) :: var(:,:)
+    logical :: done
+
+    real(DP), allocatable :: grown(:)
+    real(DP) :: dt
+    logical  :: clear
+    integer  :: n1, n2, off, i, j, k, id, iv
+    !---------------------------------------------------------------------------
+
+    done = .false.
+    if ( .not. allocated(dev_off) ) then
+       allocate( dev_off(size(FILE_HISTORY_vars)), dev_n1(size(FILE_HISTORY_vars)), dev_n2(size(FILE_HISTORY_vars)) )
+       allocate( dev_active(size(FILE_HISTORY_vars)) )
+       dev_off(:) = -1
+       dev_active(:) = .false.
+    endif
+    n1 = size(var,1)
+    n2 = size(var,2)
+    do iv = 1, FILE_HISTORY_var_inputs(itemid)%nvariants
+       id = FILE_HISTORY_var_inputs(itemid)%variants(iv)
+       if ( .not. FILE_HISTORY_vars(id)%taverage .or. FILE_HISTORY_vars(id)%fill_halo ) return
+       if ( .not. ( FILE_HISTORY_vars(id)%flag_clear .or. dev_active(id) ) ) return ! a sum started on the host
+       if ( dev_off(id) >= 0 .and. ( dev_n1(id) /= n1 .or. dev_n2(id) /= n2 ) ) return
+    enddo
+
+    do iv = 1, FILE_HISTORY_var_inputs(itemid)%nvariants
+       id = FILE_HISTORY_var_inputs(itemid)%variants(iv)
+       if ( dev_off(id) < 0 ) then ! a slot in the pool
+          if ( .not. allocated(dev_pool) ) then
+             allocate( dev_pool(max(n1*n2*8, 1024)) )
+             !$acc enter data create(dev_pool)
+          elseif ( dev_pool_used + n1*n2 > size(dev_pool) ) then
+             allocate( grown(2*size(dev_pool)+n1*n2) )
+             !$acc enter data create(grown)
+             !$acc parallel loop default(present)
+             do k = 1, dev_pool_used
+                grown(k) = dev_pool(k)
+             enddo
+             !$acc exit data delete(dev_pool)
+             deallocate( dev_pool )
+             allocate( dev_pool(size(grown)) )
+             !$acc enter data create(dev_pool)
+             !$acc parallel loop default(present)
+             do k = 1, dev_pool_used
+                dev_pool(k) = grown(k)
+             enddo
+             !$acc exit data delete(grown)
+             deallocate( grown )
+          endif
+          dev_off(id) = dev_pool_used
+          dev_n1(id) = n1
+          dev_n2(id) = n2
+          dev_pool_used = dev_pool_used + n1*n2
+       endif
+
+       dt = ( FILE_HISTORY_NOWSTEP - FILE_HISTORY_vars(id)%laststep_put ) * FILE_HISTORY_DTSEC
+       clear = FILE_HISTORY_vars(id)%flag_clear
+       if ( clear ) FILE_HISTORY_vars(id)%timesum = 0.0_DP
+       off = dev_off(id)
+       !$acc parallel loop async collapse(2) default(present)
+       do j = 1, n2
+       do i = 1, n1
+          if ( clear ) dev_pool(off+i+(j-1)*n1) = 0.0_DP
+          if ( dev_pool(off+i+(j-1)*n1) /= RMISS ) then
+             if ( var(i,j) /= UNDEF ) then
+                dev_pool(off+i+(j-1)*n1) = dev_pool(off+i+(j-1)*n1) + var(i,j) * dt
+             else
+                dev_pool(off+i+(j-1)*n1) = RMISS
+             end if
+          end if
+       enddo
+       enddo
+       dev_active(id) = .true.
+       FILE_HISTORY_vars(id)%timesum      = FILE_HISTORY_vars(id)%timesum + dt
+       FILE_HISTORY_vars(id)%laststep_put = FILE_HISTORY_NOWSTEP
+       FILE_HISTORY_vars(id)%flag_clear   = .false.
+    enddo
+    done = .true.
+
+    return
+  end function dev_put_2D
+
+  !-----------------------------------------------------------------------------
+  !> The sum of variant id from the GPU into varsum (truncated as FILE_HISTORY_Put_2D does)
+  subroutine dev_fetch( id )
+    implicit none
+    integer, intent(in) :: id
+
+    real(RP), allocatable :: work(:,:)
+    integer :: off, n1, n2, i, j, dimid
+    !---------------------------------------------------------------------------
+
+    if ( .not. allocated(dev_active) ) return
+    if ( .not. dev_active(id) .or. FILE_HISTORY_vars(id)%flag_clear ) return
+    off = dev_off(id)
+    n1 = dev_n1(id)
+    n2 = dev_n2(id)
+    !$acc update host(dev_pool(off+1:off+n1*n2))
+    allocate( work(n1,n2) )
+    do j = 1, n2
+    do i = 1, n1
+       work(i,j) = dev_pool(off+i+(j-1)*n1)
+    enddo
+    enddo
+    dimid = FILE_HISTORY_vars(id)%dimid
+    call FILE_HISTORY_truncate_2D( work(:,:),                       & ! (in)
+                                   FILE_HISTORY_dims(dimid)%name,   & ! (in)
+                                   FILE_HISTORY_vars(id)%zcoord,    & ! (in)
+                                   FILE_HISTORY_vars(id)%fill_halo, & ! (in)
+                                   FILE_HISTORY_vars(id)%varsum(:)  ) ! (out)
+    deallocate( work )
+
+    return
+  end subroutine dev_fetch
+#endif
 
 end module scale_file_history
 

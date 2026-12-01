@@ -4,6 +4,7 @@
 fname ||= ENV["fname"] # for ruby <= 1.8
 if /((?:ud|cd)(\d+)(?:[^\d]\w*)?)\.F90/ =~ fname
   @scheme = $1
+  @acc = %w(ud1 ud5).include?(@scheme)  # schemes ported to the GPU with OpenACC
   order = $2.to_i
   modname = "scale_atmos_dyn_fvm_flux_#{@scheme}"
   nh = (order+1)/2 - 1
@@ -22,7 +23,7 @@ else
 end
 class String
   def +(other)
-    if Fixnum === other
+    if Integer === other
       if /\A(\w+)?([+-]?\d+)?\Z/ =~ self
         off = $2.to_i + other
         if off == 0
@@ -45,7 +46,7 @@ class String
     end
   end
 end
-class Fixnum
+class Integer  # Fixnum before Ruby 2.4; Fixnum no longer exists from Ruby 3.2
   alias :_inspect :inspect
   def inspect
     0==self ? "" : self>0 ? "+"+_inspect : _inspect
@@ -435,7 +436,7 @@ contains
 
     integer :: KKS, KKE
     integer  :: k
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @scheme == "ud5" ? "\n!$acc data copy(valW) copyin(mflx, val, GSQRT, CDZ) async" : "" %>
 
     KKS = KS-1
     if( BND_D ) KKS = KS<%=nh%>
@@ -482,7 +483,7 @@ contains
        valW(KE<%=-k-1%>) = <%= flux("mflx(KE#{-(k+1)})", [[order-(nh-k-1)*2,[order,2].min].max,[order-(nh-k)*2,[order,2].min].max], 0, "KE"-(k+1), nil, nil, 1) %>
 <% end %>
        endif
-    return
+<%= @scheme == "ud5" ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux_ValueW_Z_<%=@scheme%>
 
   !-----------------------------------------------------------------------------
@@ -512,7 +513,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ) async" : "" %>
 
     KKS = KS-1
     if( BND_D ) KKS = KS<%=nh%>
@@ -530,7 +531,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mflx,val,flux,GSQRT,num_diff,EPS,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
 #ifdef DEBUG
@@ -552,7 +553,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
        if( BND_D ) then
 #ifdef DEBUG
@@ -593,7 +594,7 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_fluxZ_XYZ_<%=@scheme%>
 <% [
      ["X", 1, 0],
@@ -625,7 +626,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ) async" : "" %>
 
     KKS = KS
     KKE = KE
@@ -639,7 +640,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KKS,KKE,mflx,val,flux,GSQRT,num_diff)
-    do j = JJS<%=-j%>, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
     do k = KKS, KKE
 #ifdef DEBUG
@@ -659,7 +660,7 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYZ_<%=@scheme%>
 <% end %>
 <%# end X Y loop %>
@@ -692,7 +693,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ, FDZ) async" : "" %>
 
     ! note than z-index is added by -1
 
@@ -705,7 +706,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mom,val,flux,J33G,GSQRT,num_diff,DENS,FDZ,dtrk,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
 #ifdef DEBUG
@@ -729,7 +730,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
 #ifdef DEBUG
 <% if nh >= 1 %>
@@ -771,7 +772,7 @@ contains
 
     !$omp end parallel
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%>
 
 <% [
@@ -805,7 +806,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, #{dir}G, MAPF, CDZ) async" : "" %>
 
     KKS = KS
     if( BND_D ) KKS = KS<%=[nh,2].max%>
@@ -816,7 +817,7 @@ contains
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,KKS,KKE,mom,val,DENS,flux,<%=dir%>G,MAPF,BND_D,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
        vel = <%= interp("mom", uv, "XYZ") %> &
@@ -830,7 +831,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
        ! The flux at KS can be non-zero.
@@ -870,7 +871,7 @@ contains
 
     !$omp end parallel
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>
 <% end # J13, J23 loop %>
 
@@ -906,7 +907,7 @@ contains
     integer :: KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async" : "" %>
 
     KKE = KE
     if( BND_U ) KKE = KE-1
@@ -916,7 +917,7 @@ contains
     !$omp shared(CDZ,BND_U)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS<%=-j%>, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
     do k = KS, KKE
 #ifdef DEBUG
@@ -941,7 +942,7 @@ contains
 
     if( BND_U ) then
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS<%=-j%>, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
        flux(KE,i,j) = 0.0_RP
     enddo
@@ -954,7 +955,7 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>
 <% end # X Y loop %>
 
@@ -990,7 +991,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ) async" : "" %>
 
     KKS = KS-1
     if( BND_D ) KKS = KS<%=nh%>
@@ -1005,7 +1006,7 @@ contains
     if ( TwoD ) then
 
     !$omp do OMP_SCHEDULE_
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(i,vel)\n" : "" %>    do j = JJS, JJE
     do k = KKS, KKE
        i = IIS
 #ifdef DEBUG
@@ -1027,7 +1028,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(1) default(present) private(i,k,vel)\n" : "" %>    do j = JJS, JJE
        i = IIS
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
        ! The flux at KS-1 can be non-zero.
@@ -1062,7 +1063,7 @@ contains
 
 <% end %>
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
 #ifdef DEBUG
@@ -1086,7 +1087,7 @@ contains
 #endif
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
        ! The flux at KS-1 can be non-zero.
@@ -1129,7 +1130,7 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_fluxZ_<%=uv%>Z_<%=@scheme%>
 <% [
      ["J13", "UYZ", 2],
@@ -1162,7 +1163,7 @@ contains
     integer :: KKS, KKE
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, #{dir}G, MAPF, CDZ) async" : "" %>
 
     KKS = KS-1
     if( BND_D ) KKS = KS<%=nh%>
@@ -1177,7 +1178,7 @@ contains
     if ( TwoD ) then
 
     !$omp do OMP_SCHEDULE_
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(i,vel)\n" : "" %>    do j = JJS, JJE
     do k = KKS, KKE
        i = IIS
        vel = <%= interp("mom", xyz, "XYW") %> &
@@ -1189,7 +1190,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(1) default(present) private(i,k,vel)\n" : "" %>    do j = JJS, JJE
        i = IIS
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
        ! The flux at KS-1 can be non-zero.
@@ -1219,7 +1220,7 @@ contains
 <% end %>
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
     do k = KKS, KKE
        vel = <%= interp("mom", xyz, uv+"W") %> &
@@ -1233,7 +1234,7 @@ contains
     !$omp end do nowait
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    do j = JJS, JJE
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(k,vel)\n" : "" %>    do j = JJS, JJE
     do i = IIS, IIE
        ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
        ! The flux at KS-1 can be non-zero.
@@ -1267,7 +1268,7 @@ contains
 <% end %>
 
     !$omp end parallel
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>
 <% end # J13 J23 loop %>
 <% [
@@ -1301,7 +1302,7 @@ contains
 
     real(RP) :: vel
     integer  :: k, i, j
-    !---------------------------------------------------------------------------
+    !---------------------------------------------------------------------------<%= @acc ? "\n!$acc data copy(flux) copyin(mom, val, DENS, GSQRT, MAPF, num_diff, CDZ) async" : "" %>
 <% if uv=="UY" && dir=="X" %>
     ! note that x-index is added by -1
 <%
@@ -1332,7 +1333,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff,TwoD)
-    do j = JJS<%=-jj+jo%>, JJE<%=jo%>
+<%= @acc ? "    !$acc parallel loop async collapse(2) default(present) private(i,vel)\n" : "" %>    do j = JJS<%=-jj+jo%>, JJE<%=jo%>
     do k = KS, KE
        i = IIS
 #ifdef DEBUG
@@ -1358,7 +1359,7 @@ contains
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
     !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,MAPF,num_diff)
-    do j = JJS<%=-jj+jo%>, JJE<%=jo%>
+<%= @acc ? "    !$acc parallel loop async collapse(3) default(present) private(vel)\n" : "" %>    do j = JJS<%=-jj+jo%>, JJE<%=jo%>
     do i = IIS<%=-ii+io%>, IIE<%=io%>
     do k = KS, KE
 #ifdef DEBUG
@@ -1384,7 +1385,7 @@ contains
     end if
 <% end %>
 
-    return
+<%= @acc ? "    !$acc end data\n\n" : "" %>    return
   end subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>
 <% end %>
 <%# -- X Y loop ------- %>
