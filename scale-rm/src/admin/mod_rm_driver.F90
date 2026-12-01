@@ -339,6 +339,9 @@ contains
     call URBAN_admin_setup
     call LAKE_admin_setup
     call CPL_admin_setup
+#ifdef _OPENACC
+    call check_gpu_schemes( dynamics = .false. ) ! before the setup of the schemes
+#endif
 
     ! setup horizontal/vertical grid coordinates (cartesian,idealized)
     if ( ATMOS_do ) then
@@ -439,6 +442,9 @@ contains
     if ( LAND_do  ) call LAND_driver_setup
     if ( URBAN_do ) call URBAN_driver_setup
     if ( CPL_sw   ) call CPL_driver_setup
+#ifdef _OPENACC
+    call check_gpu_schemes( dynamics = .true. )  ! the schemes of the dynamics are read by ATMOS_DYN_driver_setup
+#endif
 
     call USER_setup
 
@@ -646,6 +652,88 @@ contains
 
     return
   end subroutine rm_driver
+
+#ifdef _OPENACC
+  !-----------------------------------------------------------------------------
+  !> The OpenACC and GPU builds run only the schemes ported to the GPU (doc/GPU_PORT.md). Other schemes would
+  !> work on outdated data on the CPU, so the model stops here and names the settings to change.
+  subroutine check_gpu_schemes( dynamics )
+    use scale_prc, only: &
+       PRC_abort
+    use mod_atmos_admin, only: &
+       ATMOS_DYN_TYPE,    &
+       ATMOS_PHY_MP_TYPE, &
+       ATMOS_PHY_AE_TYPE, &
+       ATMOS_PHY_CH_TYPE, &
+       ATMOS_PHY_RD_TYPE, &
+       ATMOS_PHY_SF_TYPE, &
+       ATMOS_PHY_TB_TYPE, &
+       ATMOS_PHY_BL_TYPE, &
+       ATMOS_PHY_CP_TYPE, &
+       ATMOS_PHY_LT_TYPE
+    use mod_atmos_dyn_driver, only: &
+       ATMOS_DYN_TINTEG_LARGE_TYPE,  &
+       ATMOS_DYN_TINTEG_SHORT_TYPE,  &
+       ATMOS_DYN_TINTEG_TRACER_TYPE, &
+       ATMOS_DYN_FVM_FLUX_TYPE,      &
+       ATMOS_DYN_FVM_FLUX_TRACER_TYPE
+    use mod_ocean_admin, only: &
+       OCEAN_DYN_TYPE
+    use mod_land_admin, only: &
+       LAND_DYN_TYPE
+    use mod_urban_admin, only: &
+       URBAN_DYN_TYPE
+    use mod_lake_admin, only: &
+       LAKE_DYN_TYPE
+    implicit none
+    logical, intent(in) :: dynamics ! check the schemes of the dynamics (else: physics, surface models)
+
+    character(len=*), parameter :: none = 'NONE OFF'
+    logical :: ok
+    !---------------------------------------------------------------------------
+
+    ok = .true.
+    if ( dynamics ) then
+       if ( index( ' '//none//' ', ' '//trim(ATMOS_DYN_TYPE)//' ' ) == 0 ) then
+          call check( 'ATMOS_DYN_TINTEG_LARGE_TYPE',    ATMOS_DYN_TINTEG_LARGE_TYPE,    'EULER' )
+          call check( 'ATMOS_DYN_TINTEG_SHORT_TYPE',    ATMOS_DYN_TINTEG_SHORT_TYPE,    'RK4' )
+          call check( 'ATMOS_DYN_TINTEG_TRACER_TYPE',   ATMOS_DYN_TINTEG_TRACER_TYPE,   'RK3WS2002' )
+          call check( 'ATMOS_DYN_FVM_FLUX_TYPE',        ATMOS_DYN_FVM_FLUX_TYPE,        'UD5 UD1' )
+          call check( 'ATMOS_DYN_FVM_FLUX_TRACER_TYPE', ATMOS_DYN_FVM_FLUX_TRACER_TYPE, 'UD5 UD1' )
+       endif
+    else
+       call check( 'ATMOS_DYN_TYPE',    ATMOS_DYN_TYPE,    'HEVE FVM-HEVE '//none )
+       call check( 'ATMOS_PHY_MP_TYPE', ATMOS_PHY_MP_TYPE, 'SDM KESSLER '//none )
+       call check( 'ATMOS_PHY_TB_TYPE', ATMOS_PHY_TB_TYPE, 'SMAGORINSKY '//none )
+       call check( 'ATMOS_PHY_RD_TYPE', ATMOS_PHY_RD_TYPE, none )
+       call check( 'ATMOS_PHY_SF_TYPE', ATMOS_PHY_SF_TYPE, none )
+       call check( 'ATMOS_PHY_BL_TYPE', ATMOS_PHY_BL_TYPE, none )
+       call check( 'ATMOS_PHY_CP_TYPE', ATMOS_PHY_CP_TYPE, none )
+       call check( 'ATMOS_PHY_CH_TYPE', ATMOS_PHY_CH_TYPE, none )
+       call check( 'ATMOS_PHY_AE_TYPE', ATMOS_PHY_AE_TYPE, none )
+       call check( 'ATMOS_PHY_LT_TYPE', ATMOS_PHY_LT_TYPE, none )
+       call check( 'OCEAN_DYN_TYPE',    OCEAN_DYN_TYPE,    none )
+       call check( 'LAND_DYN_TYPE',     LAND_DYN_TYPE,     none )
+       call check( 'URBAN_DYN_TYPE',    URBAN_DYN_TYPE,    none )
+       call check( 'LAKE_DYN_TYPE',     LAKE_DYN_TYPE,     none )
+    endif
+    if ( .not. ok ) then
+       LOG_ERROR("check_gpu_schemes",*) 'the schemes above have no GPU version; see doc/GPU_PORT.md'
+       call PRC_abort
+    endif
+
+    return
+  contains
+    subroutine check( name, val, allowed )
+      character(len=*), intent(in) :: name, val, allowed
+      if ( index( ' '//allowed//' ', ' '//trim(val)//' ' ) == 0 ) then
+         LOG_ERROR("check_gpu_schemes",*) trim(name)//' = "'//trim(val)//'" is not supported in the GPU build; ', &
+                                          'use one of: '//allowed
+         ok = .false.
+      endif
+    end subroutine check
+  end subroutine check_gpu_schemes
+#endif
 
   !-----------------------------------------------------------------------------
   subroutine restart_read

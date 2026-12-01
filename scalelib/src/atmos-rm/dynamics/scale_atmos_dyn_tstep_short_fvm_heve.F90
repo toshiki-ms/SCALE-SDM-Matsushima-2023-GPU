@@ -68,17 +68,18 @@ module scale_atmos_dyn_tstep_short_fvm_heve
   logical :: dir_momy(26)
   logical :: dir_rhot(26)
 
-  ! one stage of ATMOS_DYN_Tstep_short_fvm_heve_comp_comm in CUDA C (scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu)
+  ! one stage of ATMOS_DYN_Tstep_short_fvm_heve_comp_comm in CUDA C (scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu);
+  ! the switches are items of PARAM_ATMOS_DYN (read by mod_atmos_dyn_driver)
 #ifdef SCALE_CUDA
-  logical :: USE_CUDA   = .true.  !< use the CUDA version (UD5, walls at the bottom and the top, not TwoD)
+  logical, public :: ATMOS_DYN_use_cuda = .true.      !< use the CUDA version (UD5, walls at the bottom and the top, not TwoD)
 #else
-  logical :: USE_CUDA   = .false.
+  logical, public :: ATMOS_DYN_use_cuda = .false.
 #endif
-  logical :: CHECK_CUDA = .false. !< compute every stage with both versions and log the differences
-  logical :: OVERLAP_CUDA = .true. !< with other processes: compute the strips the halo exchange sends first, start
-                                   !< the exchange, then compute the inside while it runs
+  logical, public :: ATMOS_DYN_check_cuda = .false.   !< compute every stage with both versions and log the differences
+  logical, public :: ATMOS_DYN_overlap_cuda = .true.  !< with other processes: compute the strips the halo exchange sends
+                                                      !< first, start the exchange, then compute the inside while it runs
   logical :: cuda_ready = .false.
-  logical :: cuda_split = .false.  !< OVERLAP_CUDA in use (some neighbour is another process)
+  logical :: cuda_split = .false.  !< ATMOS_DYN_overlap_cuda in use (some neighbour is another process)
   integer :: cuda_ncheck = 0
 #ifdef SCALE_CUDA
   integer(c_intptr_t) :: cuda_stream  !< the OpenACC queue (see COMM_setup)
@@ -212,29 +213,12 @@ contains
   !> Setup
   subroutine ATMOS_DYN_Tstep_short_fvm_heve_setup
     implicit none
-
-    namelist / ATMOS_DYN_TSTEP_SHORT_FVM_HEVE / &
-       USE_CUDA,   &
-       CHECK_CUDA, &
-       OVERLAP_CUDA
-
-    integer :: ierr
     !---------------------------------------------------------------------------
 
-    !--- read namelist
-    rewind(IO_FID_CONF)
-    read(IO_FID_CONF,nml=ATMOS_DYN_TSTEP_SHORT_FVM_HEVE,iostat=ierr)
-    if( ierr < 0 ) then !--- missing
-       LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'Not found namelist. Default used.'
-    elseif( ierr > 0 ) then !--- fatal error
-       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'Not appropriate names in namelist ATMOS_DYN_TSTEP_SHORT_FVM_HEVE. Check!'
-       call PRC_abort
-    endif
-    LOG_NML(ATMOS_DYN_TSTEP_SHORT_FVM_HEVE)
-
 #ifndef SCALE_CUDA
-    if ( USE_CUDA .or. CHECK_CUDA ) then
-       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'USE_CUDA and CHECK_CUDA need the CUDA build (SCALE_ENABLE_CUDA=T)'
+    if ( ATMOS_DYN_use_cuda .or. ATMOS_DYN_check_cuda ) then
+       LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'ATMOS_DYN_use_cuda and ATMOS_DYN_check_cuda need the CUDA build ', &
+                                                            '(SCALE_ENABLE_CUDA=T)'
        call PRC_abort
     endif
 #endif
@@ -262,12 +246,12 @@ contains
 
     if ( .not. associated( ATMOS_DYN_FVM_fluxZ_XYW, ATMOS_DYN_FVM_fluxZ_XYW_ud5 ) ) then
        LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs ATMOS_DYN_FVM_FLUX_TYPE = "UD5"; ', &
-                                                                'set USE_CUDA = .false. in ATMOS_DYN_TSTEP_SHORT_FVM_HEVE'
+                                                                'set ATMOS_DYN_use_cuda = .false. in PARAM_ATMOS_DYN'
        call PRC_abort
     endif
     if ( .not. ( BND_D .and. BND_U ) .or. TwoD ) then
        LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs walls at the bottom and the top ', &
-                                                                'and no TwoD; set USE_CUDA = .false. in ATMOS_DYN_TSTEP_SHORT_FVM_HEVE'
+                                                                'and no TwoD; set ATMOS_DYN_use_cuda = .false. in PARAM_ATMOS_DYN'
        call PRC_abort
     endif
     if ( RP /= 8 ) then
@@ -275,17 +259,17 @@ contains
        call PRC_abort
     endif
     cuda_stream = acc_get_cuda_stream( acc_async_noval )
-    cuda_split = OVERLAP_CUDA .and. ( PRC_NUM_X > 1 .or. PRC_NUM_Y > 1 ) &
+    cuda_split = ATMOS_DYN_overlap_cuda .and. ( PRC_NUM_X > 1 .or. PRC_NUM_Y > 1 ) &
                  .and. IE - IS + 1 > 2 * ( IS - 1 ) .and. JE - JS + 1 > 2 * ( JS - 1 )
 
-    if ( CHECK_CUDA ) then
+    if ( ATMOS_DYN_check_cuda ) then
        allocate( chk_DENS(KA,IA,JA), chk_MOMZ(KA,IA,JA), chk_MOMX(KA,IA,JA), chk_MOMY(KA,IA,JA) )
        allocate( chk_RHOT(KA,IA,JA), chk_tflx(KA,IA,JA,3) )
        !$acc enter data create(chk_DENS, chk_MOMZ, chk_MOMX, chk_MOMY, chk_RHOT, chk_tflx)
     endif
 
-    LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'CUDA version of the HEVE short step: USE_CUDA, CHECK_CUDA = ', &
-                                                           USE_CUDA, CHECK_CUDA, ', strips first (overlap) = ', cuda_split
+    LOG_INFO("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'CUDA version of the HEVE short step: use, check = ', &
+                                                           ATMOS_DYN_use_cuda, ATMOS_DYN_check_cuda, ', strips first (overlap) = ', cuda_split
     cuda_ready = .true.
 
     return
@@ -333,7 +317,7 @@ contains
   end subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda
 
   !-----------------------------------------------------------------------------
-  !> CHECK_CUDA: compute the stage again with the CUDA version and log the largest differences
+  !> ATMOS_DYN_check_cuda: compute the stage again with the CUDA version and log the largest differences
   !> to the OpenACC version (relative to the largest value of each field over the inner domain)
   subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare( &
        DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
@@ -2259,9 +2243,9 @@ contains
     !---------------------------------------------------------------------------
 
 #ifdef SCALE_CUDA
-    if ( ( USE_CUDA .or. CHECK_CUDA ) .and. .not. cuda_ready ) &
+    if ( ( ATMOS_DYN_use_cuda .or. ATMOS_DYN_check_cuda ) .and. .not. cuda_ready ) &
        call ATMOS_DYN_Tstep_short_fvm_heve_cuda_init( BND_D, BND_U, TwoD )
-    if ( USE_CUDA .and. .not. CHECK_CUDA ) then
+    if ( ATMOS_DYN_use_cuda .and. .not. ATMOS_DYN_check_cuda ) then
        ! with other processes, the strips the exchange sends first; the inside after the exchange started
        call ATMOS_DYN_Tstep_short_fvm_heve_cuda( DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
                                                  DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
@@ -2694,7 +2678,7 @@ contains
     call COMM_vars( RHOT_RK(:,:,:), I_COMM_RHOT_RK, recv_dir = dir_rhot, pack=.false. )
 
 #ifdef SCALE_CUDA
-    if ( CHECK_CUDA ) &
+    if ( ATMOS_DYN_check_cuda ) &
        call ATMOS_DYN_Tstep_short_fvm_heve_cuda_compare( DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
                                                          DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
                                                          DENS, MOMZ, MOMX, MOMY, RHOT,                       &

@@ -1150,7 +1150,9 @@ __global__ void k_precipitation(int64_t ncol, int64_t nc, const int32_t* __restr
   prec[col] = w * fac * iarea[col];
 }
 
-int blocks_for(int64_t n, int threads) { return int((n + threads - 1) / threads); }
+// At least one block: a launch with no block is an error (e.g. a process left without SDs), and every
+// kernel checks its index range.
+int blocks_for(int64_t n, int threads) { return n > 0 ? int((n + threads - 1) / threads) : 1; }
 
 // Host threads for the conversions to the CPU block layout: the CPUs of this process
 // (SDM_IO_THREADS overrides), at most 64.
@@ -1845,12 +1847,14 @@ void sdm_gpu_compare_condensation(const float* sdr, const double* rhow_old, cons
   *max_rel_rhow = vmax > 0.0 ? dmax / vmax : dmax;
 }
 
-// Collision efficiency table (ecoll_t(22,0:16) of sdm_coales_main), Philox seed and MPI rank.
-void sdm_gpu_coalescence_setup(const float* ecoll_t, int seed, int rank) {
+// Collision efficiency table (ecoll_t(22,0:16) of sdm_coales_main), Philox seed, MPI rank and the counter of
+// the first coalescence step of this run (0 from the initial time; after a restart, the steps already made, so
+// that the random numbers of the run before are not used again).
+void sdm_gpu_coalescence_setup(const float* ecoll_t, int seed, int rank, int64_t first_step) {
   SDM_CUDA_CHECK(cudaMemcpy(S.ecoll, ecoll_t, sizeof(float) * 22 * 17, cudaMemcpyHostToDevice));
   S.seed = uint32_t(seed);
   S.rank = uint32_t(rank);
-  S.coal_step = 0;
+  S.coal_step = uint32_t(first_step);
 }
 
 // Stochastic coalescence for one microphysics step. dens, temp and pres are the fields after
@@ -1875,6 +1879,8 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
       *tm += double(n[s]) * double(r[s]) * double(r[s]) * double(r[s]);
     }
   };
+  // the cell index is built by the condensation; without it (MP_do_condensation = .false.) it is built here
+  if (!S.sorted) sort_by_cell();
   if (with_totals) totals(n_before, m_before);
   k_vterm_coefs<<<blocks_for(nc, th), th, 0, S.stream>>>(nc, dens, temp, pres, S.mf.vt);
   SDM_CUDA_CHECK(cudaMemsetAsync(S.events, 0, sizeof(unsigned long long), S.stream));

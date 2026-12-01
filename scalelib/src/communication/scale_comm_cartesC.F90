@@ -8967,7 +8967,7 @@ contains
     n = 0
     if ( bits /= 0 .and. graph_capturing /= 0 ) then
        LOG_ERROR("dev_post",*) 'halo exchange with another process inside the CUDA graph region ', graph_capturing, &
-                               '; switch the graph off (e.g. ATMOS_DYN_USE_GRAPH = .false. in PARAM_ATMOS_DYN)'
+                               '; switch the graph off (e.g. ATMOS_DYN_use_graph = .false. in PARAM_ATMOS_DYN)'
        call PRC_abort
     endif
     if ( bits /= 0 ) then
