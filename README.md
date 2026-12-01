@@ -53,11 +53,12 @@ Here, we briefly provide additional information necessary to use the developed m
 | Hardware | NVIDIA GPU of compute capability 9.0 (Hopper; tested on GH200) | any (x86-64, Arm including A64FX) |
 | Compilers | NVIDIA HPC SDK (`nvfortran`, `nvcc`; tested with 25.9) | C/Fortran compilers |
 | MPI | CUDA-aware MPI (tested with HPC-X 2.24 of the HPC SDK) | MPI |
-| Libraries | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran |
+| Libraries | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr history | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr history |
 | Tools | GNU make, rsync | GNU make, rsync |
 
 * The install paths of netCDF are found with nc-config and nf-config, or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually.
-* The SD files of the SDM are NetCDF-4 files, so netcdf-c must be built with HDF5.
+* The SD restart files of the SDM are NetCDF-4 files, so netcdf-c must be built with HDF5.
+* Built with c-blosc 1.x (`SCALE_BLOSC`, see [Installing c-blosc](#installing-c-blosc)), the model writes the history as Zarr stores by default ([Zarr output](#zarr-output)); built without it, as NetCDF files of each process. `FILE_HISTORY_FORMAT` selects either.
 * The CUDA C parts include `mpi.h`; its directory is found with `mpicc --showme:incdirs` of Open MPI (HPC-X of the NVIDIA HPC SDK). With another MPI, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
 * The CPU version is built with `SCALE_ENABLE_OPENMP=T` and the `SCALE_SYS` of the compiler:
 
@@ -67,6 +68,35 @@ Here, we briefly provide additional information necessary to use the developed m
 | Linux64-intel-classic-impi | Intel classic compilers (ifort, icc) and Intel MPI |
 | Linux64-nvidia | NVIDIA HPC SDK |
 | FUGAKU | Fujitsu compilers for A64FX ([doc/A64FX.md](doc/A64FX.md)) |
+
+### Installing c-blosc
+
+The Zarr stores need [c-blosc](https://github.com/Blosc/c-blosc) 1.x (tested with 1.21.7), the Blosc library that Zarr readers such as zarr-python use for the `blosc` codec.
+c-blosc2 (Blosc 2.x) is a different library, with another interface and data format; it cannot be used instead.
+c-blosc is built once with CMake (3.15 or later) and a C compiler. The compressors it uses (zstd, LZ4, zlib) come with its source, so nothing else needs to be installed.
+```
+# source of c-blosc 1.21.7 (on a computer without internet access, copy the file there)
+curl -LO https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.7.tar.gz
+tar xzf v1.21.7.tar.gz
+# configure:
+#   CMAKE_INSTALL_PREFIX                       the install directory (SCALE_BLOSC below)
+#   CMAKE_BUILD_TYPE=Release                   optimized library
+#   CMAKE_POSITION_INDEPENDENT_CODE=ON         -fPIC
+#   BUILD_TESTS, BUILD_BENCHMARKS, BUILD_FUZZERS=OFF   the library only
+#   DEACTIVATE_SNAPPY=ON                       without Snappy (it needs C++; not used)
+cmake -S c-blosc-1.21.7 -B build-blosc -DCMAKE_INSTALL_PREFIX=$HOME/opt/c-blosc -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_FUZZERS=OFF \
+      -DDEACTIVATE_SNAPPY=ON
+cmake --build build-blosc -j 8
+cmake --install build-blosc
+# check the header and the static library
+ls $HOME/opt/c-blosc/include/blosc.h $HOME/opt/c-blosc/lib*/libblosc.a
+# for the build of SCALE-SDM
+export SCALE_BLOSC=$HOME/opt/c-blosc
+```
+* The output of the first `cmake` includes `Using ZSTD internal sources`: the zstd compressor is built into the library.
+* The model links the static library `libblosc.a`, so any C compiler can be used for c-blosc; on Miyabi-G it was built with the system gcc and linked with the NVIDIA HPC SDK.
+* `make` of SCALE-SDM stops with a message when `SCALE_BLOSC` is a directory without `include/blosc.h`, or without `lib64/libblosc.a` or `lib/libblosc.a`. Without `SCALE_BLOSC`, Zarr is not built and the history is NetCDF.
 
 ## Quick start on GPUs
 
@@ -79,12 +109,13 @@ cd SCALE-SDM-Matsushima2023-GPU
 export SCALE_SYS=Linux64-nvidia
 export SCALE_ENABLE_OPENACC=T   # dynamics and physics in OpenACC
 export SCALE_ENABLE_CUDA=T      # CUDA C parts, including the SDM on the GPU
+export SCALE_BLOSC=$HOME/opt/c-blosc   # c-blosc 1.x: the history in Zarr (Installing c-blosc); without it, NetCDF
 cd scale-rm/test/case/matsu2023-sdm/warmbubble
 make -j 16
 mkdir -p LOCALTMP               # output directory of the configuration files
 # initialization and main simulation: 4 processes, each with its own GPU
 mpirun -n 4 ./scale-rm_pp init.miyabi-gpu.conf
-mpirun -n 4 ./scale-rm run.miyabi-gpu.conf
+mpirun -n 4 ./scale-rm run.miyabi-gpu.conf   # history: LOCALTMP/history.zarr (history.pe*.nc without c-blosc)
 
 # show the elapsed time for the main loop
 grep Main_Loop LOCALTMP/LOG.pe000000
@@ -97,31 +128,20 @@ The horizontally averaged liquid water content, drawn with `doc/figs/plot_fig7.p
 
 ## Zarr output
 
-The history and the SD history can be written as Zarr (v3) stores, `history.zarr` and `history_sd.zarr`, instead of NetCDF files of each process.
+The history and the SD history are written as Zarr (v3) stores, `history.zarr` and `history_sd.zarr` (`FILE_HISTORY_FORMAT = 'ZARR'`, the default when built with c-blosc).
+With `FILE_HISTORY_FORMAT = 'NETCDF'`, the default when built without c-blosc, they are NetCDF files of each process (`history.pe*.nc`, `history_sd.pe*.nc`) as before.
 A store holds the arrays of the whole domain; a chunk is the subdomain of one process at one output time.
 The arrays are sharded: a shard is one file with the chunks of one process, `N` output times of the history (option `zarr:time_shard=N`, default 1) or one step of the SD history, so that every process writes its own files.
 The chunks are compressed by Blosc (zstd, level 2, byte shuffle).
-The values and attributes are those of the NetCDF files; the stores are read by xarray (`xarray.open_zarr("history.zarr")`) or zarr-python.
-This works in the GPU and the CPU versions.
-
-Build with [c-blosc](https://github.com/Blosc/c-blosc) 1.x and give its install directory as `SCALE_BLOSC`:
-```
-# c-blosc, once (tested with 1.21.7)
-cmake -S c-blosc-1.21.7 -B build-blosc -DCMAKE_INSTALL_PREFIX=$HOME/opt/c-blosc -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-      -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_FUZZERS=OFF -DDEACTIVATE_SNAPPY=ON
-cmake --build build-blosc -j 8 && cmake --install build-blosc
-# SCALE-SDM, with the settings of the quick start
-export SCALE_BLOSC=$HOME/opt/c-blosc
-make -j 16
-```
-Without `SCALE_BLOSC` the model is built as before, and a Zarr output stops with an error.
+The values and attributes are those of the NetCDF files; the stores are read by xarray (`xarray.open_zarr("history.zarr")`) or zarr-python, and the figure scripts in `doc/figs` read either form.
+This works in the GPU and the CPU versions; Zarr is built with c-blosc 1.x ([Installing c-blosc](#installing-c-blosc)), and `'ZARR'` in a build without it stops with a message.
 
 Settings in the run configuration:
 ```
 &PARAM_FILE_HISTORY
- FILE_HISTORY_FORMAT  = 'ZARR',          ! default 'NETCDF': a NetCDF file per process
- FILE_HISTORY_OPTIONS = 'zarr:async=1&zarr:time_shard=4',  ! optional: compression and writes by the output thread,
-                                                         !           4 output times in a shard (fewer files)
+ FILE_HISTORY_FORMAT  = 'ZARR',                          ! the default with c-blosc; 'NETCDF': a NetCDF file per process
+ FILE_HISTORY_OPTIONS = 'zarr:async=1&zarr:time_shard=4', ! optional: compression and writes by the output thread,
+                                                          !           4 output times in a shard (fewer files)
  ...
 /
 ```
@@ -173,7 +193,7 @@ The other cases have not been run with the GPU version.
   Each part can be switched back to the CPU (OpenACC) version in its own namelist:
   `ATMOS_DYN_use_cuda` in `PARAM_ATMOS_DYN`, `ATMOS_PHY_TB_SMG_use_cuda` in `PARAM_ATMOS_PHY_TB_SMG` and `SDM_use_cuda` in `PARAM_ATMOS_PHY_MP_SDM` (for the SDM: back to the CPU).
 * A scheme that has no GPU version stops the GPU build at the start, with a message that names the setting.
-* History files are written by an output thread, overlapped with the computation, with `FILE_HISTORY_OPTIONS = 'netcdf:async=1'` in `PARAM_FILE_HISTORY`.
+* The history is written by an output thread, overlapped with the computation, with `FILE_HISTORY_OPTIONS = 'zarr:async=1&netcdf:async=1'` in `PARAM_FILE_HISTORY` (for either format).
 * The GPU version supports horizontal domain decomposition only (`PRC_NUM_Z = 1`) and the SDM with real-number positions (`SDM_Movement_Use_int = .false.`, `SDM_DCI_Order = 2`).
 * See [doc/GPU_PORT.md](doc/GPU_PORT.md) for the other options, the supported schemes and the limitations.
 
@@ -280,7 +300,7 @@ If you want to save SD information, add following line in run.conf.
 ```
 &HISTORY_ITEM name='SD' /
 ```
-Then, SDs only for cloud and rain droplets are stored in netcdf files on specified time interval.
+Then, SDs only for cloud and rain droplets are stored in the SD history (`history_sd.zarr`; NetCDF files with `FILE_HISTORY_FORMAT = 'NETCDF'`) on specified time interval.
 
 For large-scale problems on CPUs, hybrid type of 2D and 3D domain decompositions can be used (not with the GPU version).
 Following settings are required:

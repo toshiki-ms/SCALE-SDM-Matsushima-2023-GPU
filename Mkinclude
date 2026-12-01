@@ -100,11 +100,20 @@ ifeq ($(SCALE_COMPAT_NETCDF3),T)
    CFLAGS += -DNETCDF3
 endif
 
-# Zarr stores of the history (scalelib/src/file/scale_file_zarr.c, FILE_HISTORY_FORMAT = "ZARR"), chunks compressed
-# by blosc: built when SCALE_BLOSC (the install directory of c-blosc 1.x) is given; otherwise a Zarr store is refused
+# Zarr stores of the history (scalelib/src/file/scale_file_zarr.c), chunks compressed by blosc: built when SCALE_BLOSC
+# is the install directory of c-blosc 1.x (include/blosc.h, lib64/ or lib/libblosc.a); the history is then Zarr by
+# default (FILE_HISTORY_FORMAT = "ZARR"). Without SCALE_BLOSC, Zarr is not built and the history is NetCDF.
 ifneq ($(strip $(SCALE_BLOSC)),)
+   BLOSC_LIB := $(firstword $(wildcard $(SCALE_BLOSC)/lib64/libblosc.a $(SCALE_BLOSC)/lib/libblosc.a))
+   ifeq ($(wildcard $(SCALE_BLOSC)/include/blosc.h),)
+      $(error $(SCALE_BLOSC)/include/blosc.h not found: SCALE_BLOSC must be the install directory of c-blosc 1.x)
+   endif
+   ifeq ($(BLOSC_LIB),)
+      $(error libblosc.a not found in $(SCALE_BLOSC)/lib64 or $(SCALE_BLOSC)/lib)
+   endif
    CFLAGS            += -DSCALE_ZARR -I$(SCALE_BLOSC)/include
-   SCALE_NETCDF_LIBS += $(firstword $(wildcard $(SCALE_BLOSC)/lib64/libblosc.a $(SCALE_BLOSC)/lib/libblosc.a)) -lpthread
+   FFLAGS            += -DSCALE_ZARR
+   SCALE_NETCDF_LIBS += $(BLOSC_LIB) -lpthread
 endif
 
 # Math library setting

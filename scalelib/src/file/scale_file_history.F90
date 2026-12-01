@@ -394,7 +394,7 @@ contains
     character(len=H_SHORT) :: FILE_HISTORY_OUTPUT_WAIT_TUNIT         !> Time unit
     real(DP)               :: FILE_HISTORY_OUTPUT_SWITCH_TINTERVAL   !> Time interval to switch output file
     character(len=H_SHORT) :: FILE_HISTORY_OUTPUT_SWITCH_TUNIT       !> Time unit
-    character(len=H_SHORT) :: FILE_HISTORY_FORMAT                    !> 'NETCDF' (a file per process, or shared with FILE_HISTORY_AGGREGATE) or 'ZARR'
+    character(len=H_SHORT) :: FILE_HISTORY_FORMAT                    !> 'ZARR' (one store; the default when built with c-blosc) or 'NETCDF' (a file per process, or shared with FILE_HISTORY_AGGREGATE)
 
     namelist / PARAM_FILE_HISTORY / &
        FILE_HISTORY_TITLE,                     &
@@ -485,7 +485,11 @@ contains
     FILE_HISTORY_OUTPUT_SWITCH_TUNIT       = 'SEC'     !> Time unit
 
     FILE_HISTORY_AGGREGATE                 = FILE_AGGREGATE
-    FILE_HISTORY_FORMAT                    = 'NETCDF'
+#ifdef SCALE_ZARR
+    FILE_HISTORY_FORMAT                    = 'ZARR'   ! built with c-blosc (SCALE_BLOSC)
+#else
+    FILE_HISTORY_FORMAT                    = 'NETCDF' ! built without Zarr
+#endif
 
     !--- read namelist
     FILE_HISTORY_TITLE       = title
@@ -515,6 +519,11 @@ contains
     case ( 'NETCDF' )
        FILE_HISTORY_ZARR = .false.
     case ( 'ZARR' )
+#ifndef SCALE_ZARR
+       LOG_ERROR("FILE_HISTORY_Setup",*) 'FILE_HISTORY_FORMAT = ZARR, but SCALE was built without Zarr: ', &
+                                          'build with SCALE_BLOSC (c-blosc 1.x), or set FILE_HISTORY_FORMAT = NETCDF'
+       call PRC_abort
+#endif
        FILE_HISTORY_ZARR      = .true.
        FILE_HISTORY_AGGREGATE = .true. ! one store with the global arrays, written by all processes
     case default

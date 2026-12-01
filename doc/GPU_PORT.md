@@ -60,6 +60,7 @@ When the SDM runs on the CPU in a GPU-enabled build, the fluid fields are copied
 | NVIDIA HPC SDK (`nvfortran`, `nvcc`) | 25.9 (CUDA 13.0) |
 | CUDA-aware MPI | HPC-X 2.24 (Open MPI 4.1) bundled with the HPC SDK |
 | netCDF-C, netCDF-Fortran | 4.9.2, 4.6.1 |
+| c-blosc 1.x (Zarr history; README.md, Installing c-blosc) | 1.21.7 |
 | Optional: HDF5 1.10.2 or later and libdeflate (multithreaded compression of SD restart files) | HDF5 1.14.6 |
 
 The target GPU is set by `-gpu=cc90` in `FFLAGS_OPENACC` (`sysdep/Makedef.Linux64-nvidia`) and by `-arch=sm_90` in `NVCCFLAGS` (`Mkinclude`; can be overridden from the environment).
@@ -83,6 +84,7 @@ export SCALE_ENABLE_OPENACC=T          # OpenACC (the OpenACC and GPU builds do 
 export SCALE_ENABLE_CUDA=T             # CUDA C parts, including the SDM on the GPU
 export SCALE_NETCDF_INCLUDE="-I$(nc-config --includedir) -I$(nf-config --includedir)"
 export SCALE_NETCDF_LIBS="$(nf-config --flibs) $(nc-config --libs)"
+export SCALE_BLOSC=<install directory of c-blosc 1.x>   # Zarr history (README.md, Installing c-blosc); without it, NetCDF
 # optional, for the multithreaded compression of SD restart files
 # export SCALE_HDF5_INCLUDE="-I<hdf5>/include"
 # export SCALE_HDF5_LIBS="-L<hdf5>/lib -lhdf5 -ldeflate -lpthread"
@@ -105,7 +107,7 @@ make -j 16
 - Each case directory has the configuration files of the paper (`init.conf`, `run.conf`, written for A64FX) and the files used on Miyabi-G:
   `init.miyabi-cpu.conf`, `run.miyabi-cpu.conf` (CPU version on the Grace CPU), `init.miyabi-gpu.conf`, `run.miyabi-gpu.conf` (GPU version).
   The header of each of these files lists its differences from the A64FX file (process layout, no Fujitsu-specific settings, GPU options); use them as a starting point on other systems.
-- In the GPU build the SDM runs on the GPU by default (`SDM_use_cuda`). The GPU files also write the history with an output thread (`netcdf:async=1`).
+- In the GPU build the SDM runs on the GPU by default (`SDM_use_cuda`). Built with c-blosc, the history is written as Zarr stores (`FILE_HISTORY_FORMAT = 'ZARR'` by default); the GPU files write it with an output thread (`zarr:async=1&netcdf:async=1`).
   `SCMS/50m_sdm/run.miyabi-gpu.conf` runs on 4 GPUs (2×2 processes).
 - With the SD history, SDM blocks may span at most 16 cells in each direction: `IMAX/nbx`, `JMAX/nby` and `KMAX/nbz` of a process at most 16.
   The SD history stores positions as 16-bit integers relative to the block centre (4096 per cell), so larger blocks overflow.
@@ -127,7 +129,9 @@ Every part with a CUDA C version has the same two items in its own namelist: `*_
 | `PARAM_ATMOS_PHY_MP_SDM` | `SDM_use_cuda` | `.true.` in the GPU build | Run the SDM on the GPU, with the super-droplets kept in GPU memory; `.false.` runs it on the CPU |
 | | `SDM_check_cuda` | `.false.` | Check mode: the SDM runs on the CPU, each of its processes is also computed on the GPU from the same input, and the differences are written to the LOG |
 | | `SDM_cuda_seed` | `20231102` | Seed of the Philox random numbers of the GPU SDM. Their counter continues after a restart (it starts from the start time divided by the time step of the microphysics) |
-| `PARAM_FILE_HISTORY` | `netcdf:async=1` in `FILE_HISTORY_OPTIONS` | not set | Write the history with an output thread, overlapped with the computation |
+| `PARAM_FILE_HISTORY` | `FILE_HISTORY_FORMAT` | `'ZARR'` when built with c-blosc (`SCALE_BLOSC`), otherwise `'NETCDF'` | The history and the SD history in Zarr stores (`history.zarr`, `history_sd.zarr`); `'NETCDF'`: NetCDF files of each process |
+| | `zarr:async=1`, `netcdf:async=1` in `FILE_HISTORY_OPTIONS` | not set | Write the history with an output thread, overlapped with the computation |
+| | `zarr:time_shard=N` in `FILE_HISTORY_OPTIONS` | 1 | Output times in one shard (one file per process and variable) |
 | `PARAM_FILE_PARTICLE` | `FILE_PARTICLE_PARALLEL_CHUNKS` | `.true.` when built with HDF5 | Compress and decompress SD restart files with several threads |
 
 The `*_use_cuda` and `*_check_cuda` items stop the model with a message when they are set to `.true.` in a build without `SCALE_ENABLE_CUDA`.
@@ -145,7 +149,7 @@ The SDM on the GPU needs `SDM_Movement_Use_int = .false.` and `SDM_DCI_Order = 2
 | Checks without waiting | Range checks, CFL check and the statistics of W, U, V are computed by two-stage CUDA reductions, copied asynchronously to pinned host memory and evaluated at the end of the step. The OpenACC build evaluates them at once with OpenACC reductions. Surface precipitation and time-averaged 2-D history items are computed on the GPU | `mod_atmos_vars.F90`, `scale_statistics.F90`, `scale_statistics_cuda.cu`, `scale_file_history.F90` |
 | SDM | Super-droplet attributes are kept on the GPU as a structure of arrays. Motion (RK2, terminal velocity), condensation (Newton iteration per super-droplet), coalescence (list of cloudy cells, one warp per cell, Philox random numbers), boundary conditions, exchange with neighbouring processes (CUDA-aware MPI) and a stable radix sort by cell (cub). The coupling with the fluid (velocities, condensation coefficients, tendencies) is an OpenACC version of the formulas of the CPU version | `contrib/SDM/gpu/sdm_gpu.cu`, `contrib/SDM/sdm_gpu.F90`, `contrib/SDM/scale_atmos_phy_mp_sdm.F90` |
 | SDM output | Grid quantities (QC, QR, NC, SND, ...) are summed per cell on the GPU. For the SD history, the super-droplets to be written are selected on the GPU and copied in the block order of the CPU version. All super-droplets are copied to the CPU layout only for restart files | `sdm_gpu.cu`, `scale_atmos_phy_mp_sdm.F90`, `sdm_file.F90` |
-| File output | netCDF writes are queued to an output thread (`netcdf:async=1`). The SD history is written by the same thread | `scale_file_netcdf.c`, `scale_file.F90` |
+| File output | The history in one Zarr store: chunks of one process and output time, sharded and compressed by Blosc, written by their process; compression and writes are queued to an output thread (`zarr:async=1`). netCDF writes likewise (`netcdf:async=1`). The SD history is written by the same thread | `scale_file_zarr.c`, `scale_file_netcdf.c`, `scale_file.F90`, `sdm_file.F90` |
 | SD restart files | Optional multithreaded compression with direct HDF5 chunk I/O | `contrib/SDM/sdm_h5chunk.c`, `sdm_file.F90` |
 | Build | `SCALE_ENABLE_CUDA=T` compiles the `.cu` files with `nvcc` into the same libraries and defines the macro `SCALE_CUDA` for the Fortran code. The files generated from the ERB templates (`scale_file.F90`, `scale_file_history.F90`, `scale_atmos_dyn_fvm_flux*.F90`) are part of the source tree and are not regenerated by the build; after editing a template, run `make erb` in `scalelib/src` | `Mkinclude`, `scalelib/src/Makefile`, `contrib/SDM/Makefile` |
 
@@ -202,7 +206,7 @@ The results of the GPU version also depend on the domain decomposition, but not 
 The figures below compare results of the GPU version with figures of the paper (A64FX).
 The two versions use different random numbers and round differently, so the comparison is statistical, not bitwise.
 The images from the paper are from Matsushima et al. (2023) and its supplement (https://doi.org/10.5281/zenodo.8103378), both CC BY 4.0.
-The scripts are in `doc/figs` (Python with NumPy, netCDF4, xarray, dask and Matplotlib).
+The scripts are in `doc/figs` (Python with NumPy, netCDF4, xarray, dask, zarr and Matplotlib); they read the Zarr stores or the NetCDF files.
 In Figs. 6 and 9 the GPU panels are drawn with the panel sizes and positions of the published figure (`--layout paper`), so that both line up.
 
 ### Warm bubble: liquid water content (Fig. 7 of the paper)
