@@ -39,6 +39,11 @@ module scale_file
   public :: FILE_opened
   public :: FILE_single
   public :: FILE_create
+  public :: FILE_set_zarr_chunk
+  public :: FILE_zarr_def_dim
+  public :: FILE_zarr_def_var
+  public :: FILE_zarr_write
+  public :: FILE_zarr_flush
   public :: FILE_get_dimLength
   public :: FILE_set_option
   public :: FILE_def_axis
@@ -287,7 +292,7 @@ contains
        fid, existed,               &
        rankid, single, aggregate,  &
        time_units, calendar,       &
-       append                      )
+       append, zarr                )
     implicit none
 
     character(len=*), intent(in)  :: basename
@@ -304,6 +309,7 @@ contains
     character(len=*), intent(in), optional :: time_units
     character(len=*), intent(in), optional :: calendar
     logical,          intent(in), optional :: append
+    logical,          intent(in), optional :: zarr   !< a Zarr store written by all processes (with aggregate)
 
     character(len=FILE_HMID)   :: time_units_
     character(len=FILE_HSHORT) :: calendar_
@@ -349,10 +355,11 @@ contains
        return
     end if
 
-    call FILE_get_fid( basename, mode,     & ! [IN]
-                       rankid_, single_,   & ! [IN]
-                       fid, existed,       & ! [OUT]
-                       aggregate=aggregate ) ! [IN]
+    call FILE_get_fid( basename, mode,      & ! [IN]
+                       rankid_, single_,    & ! [IN]
+                       fid, existed,        & ! [OUT]
+                       aggregate=aggregate, & ! [IN]
+                       zarr=zarr            ) ! [IN]
 
     if( existed ) return
 
@@ -377,6 +384,144 @@ contains
 
     return
   end subroutine FILE_create
+
+  !-----------------------------------------------------------------------------
+  !> chunk length of a dimension in the Zarr stores created afterwards (default: the whole length),
+  !> and the shard length (a multiple of the chunk; default: one chunk)
+  subroutine FILE_set_zarr_chunk( &
+       dim_name, &
+       len,      &
+       shard     )
+    implicit none
+
+    character(len=*), intent(in) :: dim_name
+    integer,          intent(in) :: len
+    integer,          intent(in), optional :: shard
+
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    error = file_zarr_set_chunk_c( cstr(dim_name), len )
+    if ( error == FILE_SUCCESS_CODE ) then
+       if ( present(shard) ) then
+          error = file_zarr_set_shard_c( cstr(dim_name), shard )
+       else
+          error = file_zarr_set_shard_c( cstr(dim_name), 0 )
+       end if
+    end if
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_set_zarr_chunk",*) 'failed to set the Zarr chunk of ', trim(dim_name), len
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_set_zarr_chunk
+
+  !-----------------------------------------------------------------------------
+  !> a dimension of a Zarr store written directly (the SD history); len 0: grows with the writes
+  subroutine FILE_zarr_def_dim( &
+       fid,  &
+       name, &
+       len   )
+    implicit none
+
+    integer,          intent(in) :: fid
+    character(len=*), intent(in) :: name
+    integer,          intent(in) :: len
+
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    error = file_zarr_def_dim_c( FILE_files(fid)%fid, cstr(name), len )
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_zarr_def_dim",*) 'failed to define the dimension ', trim(name), ' of ', trim(FILE_files(fid)%name)
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_zarr_def_dim
+
+  !-----------------------------------------------------------------------------
+  !> an array of a Zarr store written directly: dimensions dims (Fortran order) and a time dimension
+  !> if tint > 0; fill value fill, also as the attributes _FillValue and missing_value if fill_attr
+  subroutine FILE_zarr_def_var( &
+       fid, name, dtype, dims, &
+       tint, fill, fill_attr,  &
+       vid                     )
+    implicit none
+
+    integer,          intent(in)  :: fid
+    character(len=*), intent(in)  :: name
+    integer,          intent(in)  :: dtype
+    character(len=*), intent(in)  :: dims(:)
+    real(DP),         intent(in)  :: tint
+    real(DP),         intent(in)  :: fill
+    logical,          intent(in)  :: fill_attr
+    integer,          intent(out) :: vid
+
+    type(c_ptr) :: dims_(size(dims))
+    character(len=FILE_HSHORT), allocatable, target :: cptr(:)
+    integer :: n, fa
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    allocate( cptr(size(dims)) )
+    do n = 1, size(dims)
+       cptr(n) = cstr(dims(n))
+       dims_(n) = c_loc(cptr(n))
+    end do
+    fa = 0
+    if ( fill_attr ) fa = 1
+    error = file_zarr_def_var_c( vid, FILE_files(fid)%fid, cstr(name), dtype, dims_, size(dims), tint, fill, fa )
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_zarr_def_var",*) 'failed to define ', trim(name), ' in ', trim(FILE_files(fid)%name)
+       call PRC_abort
+    end if
+    deallocate( cptr )
+
+    return
+  end subroutine FILE_zarr_def_var
+
+  !-----------------------------------------------------------------------------
+  !> write data (address of an array: sprec 4 real(SP), 8 real(DP), 0 of the type of the variable)
+  !> at start with count (Fortran order), the first dimension filled up to pad; returns the error code
+  !> and does not stop, so that it may be called by the output worker
+  function FILE_zarr_write( &
+       fid, vid, data, sprec, &
+       t_start, t_end,        &
+       start, count, pad      ) result(error)
+    implicit none
+
+    integer,     intent(in) :: fid
+    integer,     intent(in) :: vid
+    type(c_ptr), intent(in) :: data
+    integer,     intent(in) :: sprec
+    real(DP),    intent(in) :: t_start
+    real(DP),    intent(in) :: t_end
+    integer,     intent(in) :: start(:)
+    integer,     intent(in) :: count(:)
+    integer,     intent(in) :: pad
+    integer                 :: error
+    !---------------------------------------------------------------------------
+
+    error = file_zarr_write_c( FILE_files(fid)%fid, vid, data, sprec, t_start, t_end, size(start), start, count, pad )
+
+    return
+  end function FILE_zarr_write
+
+  !-----------------------------------------------------------------------------
+  !> metadata of a Zarr store (the first call of a store is collective); returns the error code
+  function FILE_zarr_flush( fid ) result(error)
+    implicit none
+
+    integer, intent(in) :: fid
+    integer             :: error
+    !---------------------------------------------------------------------------
+
+    error = file_flush_c( FILE_files(fid)%fid )
+
+    return
+  end function FILE_zarr_flush
 
   !-----------------------------------------------------------------------------
   subroutine FILE_get_var_num( &
@@ -5367,7 +5512,8 @@ contains
       fid,       &
       existed,   &
       aggregate, &
-      postfix    )
+      postfix,   &
+      zarr       )
     use scale_prc, only: &
        PRC_LOCAL_COMM_WORLD, &
        PRC_COMM_NULL
@@ -5383,6 +5529,7 @@ contains
 
     logical,          intent( in), optional :: aggregate
     character(len=*), intent( in), optional :: postfix
+    logical,          intent( in), optional :: zarr
 
     character(len=FILE_HSHORT) :: rwname(0:2)
     data rwname / 'READ','WRITE','APPEND' /
@@ -5391,6 +5538,7 @@ contains
     integer                   :: n
 
     logical :: aggregate_
+    logical :: zarr_
     integer :: cfid
     integer :: error
     integer :: mpi_comm
@@ -5435,12 +5583,27 @@ contains
        return
     end if
 
-    error = file_open_c( cfid,                       & ! (out)
-                         cstr(fname), mode, mpi_comm ) ! (in)
+    zarr_ = .false.
+    if ( present(zarr) ) zarr_ = zarr
 
-    if ( error /= FILE_SUCCESS_CODE ) then
-       LOG_ERROR("FILE_get_fid",*) 'failed to open file :'//trim(fname)//'.nc'
-       call PRC_abort
+    if ( zarr_ ) then
+       if ( .not. aggregate_ .or. mode /= FILE_FWRITE ) then
+          LOG_ERROR("FILE_get_fid",*) 'a Zarr store is only created, by all processes (aggregate): '//trim(fname)
+          call PRC_abort
+       end if
+       error = file_create_zarr_c( cfid,                 & ! (out)
+                                   cstr(fname), mpi_comm ) ! (in)
+       if ( error /= FILE_SUCCESS_CODE ) then
+          LOG_ERROR("FILE_get_fid",*) 'failed to create Zarr store :'//trim(fname)//'.zarr'
+          call PRC_abort
+       end if
+    else
+       error = file_open_c( cfid,                       & ! (out)
+                            cstr(fname), mode, mpi_comm ) ! (in)
+       if ( error /= FILE_SUCCESS_CODE ) then
+          LOG_ERROR("FILE_get_fid",*) 'failed to open file :'//trim(fname)//'.nc'
+          call PRC_abort
+       end if
     end if
 
     FILE_nfiles = FILE_nfiles + 1

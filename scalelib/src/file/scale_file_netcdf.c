@@ -1,4 +1,5 @@
 #include "scale_file.h"
+#include "scale_file_zarr.h"
 #ifndef MPI_INCLUDED
 #define MPI_INCLUDED
 #endif
@@ -100,6 +101,7 @@ typedef struct {
 #endif
   int shared_mode;
   int async;        // writes go to the output worker (option "async")
+  zfile_t *zarr;    // a Zarr store (scale_file_zarr.c) instead of a NetCDF file
   char fname[256];  // used for debugging, to be deleted
 } fileinfo_t;
 
@@ -151,7 +153,7 @@ static int nt = 0;
 #define AIO_MAX_BYTES ((size_t)1 << 30)  /* queued data beyond this: wait for the worker */
 #define AIO_STACK_BYTES ((size_t)256 << 20) /* stack of the worker (Fortran automatic arrays of a queued call) */
 
-enum { AIO_PUT_VAR1_DOUBLE, AIO_PUT_VARA, AIO_SYNC, AIO_CALL };
+enum { AIO_PUT_VAR1_DOUBLE, AIO_PUT_VARA, AIO_SYNC, AIO_CALL, AIO_JOB };
 
 typedef struct aio_op {
   int kind, ncid, varid, precision;
@@ -162,6 +164,8 @@ typedef struct aio_op {
   void *data;
   size_t bytes;
   int (*fn)( void );        /* AIO_CALL */
+  int (*job)( void* );      /* AIO_JOB: called with arg, which it frees */
+  void *arg;
   struct aio_op *next;
 } aio_op_t;
 
@@ -204,6 +208,9 @@ static void *aio_worker( void *arg )
       break;
     case AIO_CALL:
       status = op->fn();
+      break;
+    case AIO_JOB:
+      status = op->job(op->arg);
       break;
     }
 
@@ -256,6 +263,10 @@ int file_aio_drain_c( void )
   status = aio_status;
   aio_status = NC_NOERR;
   pthread_mutex_unlock(&aio_mutex);
+  if ( status == ZARR_JOB_ERROR ) {
+    fprintf(stderr, "Error: in the output worker (Zarr chunk; see above)\n");
+    return ERROR_CODE;
+  }
   if ( status != NC_NOERR ) {
     fprintf(stderr, "Error: in the output worker: %s\n", nc_strerror(status));
     return ERROR_CODE;
@@ -278,6 +289,15 @@ int file_aio_call_c( int (*fn)( void ) )
 {
   aio_op_t *op = aio_new(AIO_CALL, 0, 0);
   op->fn = fn;
+  return aio_push(op);
+}
+
+int file_aio_job_c( int (*job)( void* ), void *arg, size_t bytes )
+{
+  aio_op_t *op = aio_new(AIO_JOB, 0, 0);
+  op->job = job;
+  op->arg = arg;
+  op->bytes = bytes;
   return aio_push(op);
 }
 
@@ -399,6 +419,7 @@ int file_open_c(       int  *fid,      // (out)
   files[nfile]->ncid = ncid;
   files[nfile]->deflate_level = DEFAULT_DEFLATE_LEVEL;
   files[nfile]->async = 0;
+  files[nfile]->zarr = NULL;
 #if defined(NETCDF3) || defined(PNETCDF)
   if ( mode == File_FWRITE )
     files[nfile]->defmode = 1;
@@ -415,11 +436,59 @@ int file_open_c(       int  *fid,      // (out)
   return SUCCESS_CODE;
 }
 
+/* a Zarr store shared by the processes of icomm (scale_file_zarr.c) */
+int file_create_zarr_c(       int  *fid,   // (out)
+                        const char *fname, // (in)
+                        const int   icomm) // (in)
+{
+  zfile_t *z;
+  if ( nfile >= FILE_MAX ) {
+    fprintf(stderr, "exceed max number of file limit\n");
+    return ERROR_CODE;
+  }
+  if ( zarr_create(&z, fname, MPI_Comm_f2c(icomm)) != SUCCESS_CODE ) return ERROR_CODE;
+  files[nfile] = (fileinfo_t*) calloc(1, sizeof(fileinfo_t));
+  files[nfile]->ncid = -1 - nfile;  /* matches no NetCDF id */
+  files[nfile]->zarr = z;
+  strcpy(files[nfile]->fname, fname);
+  *fid = nfile;
+  nfile++;
+  return SUCCESS_CODE;
+}
+
+#define ZARR_FILE(fid) \
+  if ( fid < 0 || fid >= nfile || files[fid] == NULL || files[fid]->zarr == NULL ) { \
+    fprintf(stderr, "Error: file %d is not a Zarr store\n", fid); \
+    return ERROR_CODE; \
+  }
+
+int file_zarr_def_dim_c( const int fid, const char *name, const int len )
+{
+  ZARR_FILE(fid)
+  return zarr_def_dim(files[fid]->zarr, name, len);
+}
+
+int file_zarr_def_var_c( int *vid, const int fid, const char *name, const int dtype, const char **dims,
+                         const int ndims, const double tint, const double fill, const int fill_attr )
+{
+  ZARR_FILE(fid)
+  return zarr_def_var(files[fid]->zarr, vid, name, dtype, dims, ndims, tint, fill, fill_attr);
+}
+
+int file_zarr_write_c( const int fid, const int vid, const void *data, const int sprec, const double t_start,
+                       const double t_end, const int ndims, const int *start, const int *count,
+                       const int pad )
+{
+  ZARR_FILE(fid)
+  return zarr_write_typed(files[fid]->zarr, vid, data, sprec, t_start, t_end, ndims, start, count, pad);
+}
+
 int file_get_dim_length_c(       int  *len,     // (out)
 			   const int   fid,     // (in)
 			   const char *dimname) // (in)
 			       
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid, dimid;
 
@@ -446,6 +515,7 @@ int file_set_option_c( const int   fid,      // (in)
 		       const char *key,      // (in)
 		       const char *val)      // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return strcmp(filetype, "zarr") == 0 ? zarr_set_option(files[fid]->zarr, key, val) : SUCCESS_CODE;
   if ( strcmp(filetype, "netcdf") != 0 ) return SUCCESS_CODE;
 
   if ( strcmp(key, "deflate_level") == 0 ) {
@@ -464,6 +534,7 @@ int file_set_option_c( const int   fid,      // (in)
 int file_get_nvars_c(       int *nvars, // (out)
 		      const int  fid)   // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid;
   int ndims, ngatts, unlimdim;
@@ -484,6 +555,7 @@ int file_get_varname_c(       char *name, // (out)
 			const int   vid,  // (in)
 			const int   len ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid, varid;
   char buf[MAX_NC_NAME+1];
@@ -511,6 +583,7 @@ int file_get_datainfo_c(       datainfo_t *dinfo,   // (out)
 			 const int         step,    // (in)
 			 const bool        suppress)// (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid, varid;
   nc_type xtype;
@@ -805,6 +878,7 @@ int file_get_step_size_c( int        *len,     // (out)
 			  const int   fid,     // (in)
 			  const char *varname) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid, varid;
 
@@ -1031,6 +1105,7 @@ int file_get_attribute_text_c(       char *value,    // (out)
 			       const bool  suppress, // (in)
 			       const int   len)      // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1079,6 +1154,7 @@ int file_get_attribute_int_c(       int  *value,    // (out)
 			      const bool  suppress, // (in)
 			      const int   len)      // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1123,6 +1199,7 @@ int file_get_attribute_float_c(       float *value,    // (out)
 				const bool   suppress, // (in)
 				const int    len)      // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1167,6 +1244,7 @@ int file_get_attribute_double_c(       double *value,    // (out)
 				 const bool    suppress, // (in)
 				 const int     len)      // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1209,6 +1287,7 @@ int file_set_attribute_text_c( const int   fid,   // (in)
 			       const char *key,   // (in)
 			       const char *val)   // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_set_attribute(files[fid]->zarr, vname, key, File_TEXT, val, 1);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1252,6 +1331,7 @@ int file_set_attribute_int_c( const int   fid,   // (in)
 			      const int  *value, // (in)
 			      const int   len )  // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_set_attribute(files[fid]->zarr, vname, key, File_INTEGER4, value, len);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1296,6 +1376,7 @@ int file_set_attribute_float_c( const int    fid,   // (in)
 				const float *value, // (in)
 				const int    len )  // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_set_attribute(files[fid]->zarr, vname, key, File_REAL4, value, len);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1339,6 +1420,7 @@ int file_set_attribute_double_c( const int     fid,   // (in)
 				 const double *value, // (in)
 				 const int     len )  // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_set_attribute(files[fid]->zarr, vname, key, File_REAL8, value, len);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1375,6 +1457,7 @@ int file_set_attribute_double_c( const int     fid,   // (in)
 int file_add_associatedvariable_c( const int   fid,   // (in)
 				   const char *vname) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_add_associatedvariable(files[fid]->zarr, vname);
   AIO_DRAIN
   int ncid, varid;
   int ret;
@@ -1400,6 +1483,7 @@ int file_set_tunits_c( const int   fid,         // (in)
 		       const char *time_units, // (in)
 		       const char *calendar)   // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_set_tunits(files[fid]->zarr, time_units, calendar);
   AIO_DRAIN
   strcpy(files[fid]->time_units, time_units);
   strcpy(files[fid]->calendar, calendar);
@@ -1417,6 +1501,7 @@ int file_put_axis_c( const int  fid,        // (in)
 		     const int   size,       // (in)
 		     const int   precision)  // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_put_axis(files[fid]->zarr, name, desc, units, dim_name, dtype, val, size, precision);
   AIO_DRAIN
   int ncid, dimid, varid;
   nc_type xtype = -1;
@@ -1466,6 +1551,7 @@ int file_def_axis_c( const int   fid,      // (in)
 		     const int   dim_size, // (in)
 		     const int   bounds)   // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_def_axis(files[fid]->zarr, name, desc, units, dim_name, dtype, dim_size, bounds);
   AIO_DRAIN
   int ncid, dimid, varid;
   nc_type xtype = -1;
@@ -1530,6 +1616,7 @@ int file_write_axis_c( const int     fid,       // (in)
 		       const int *start,     // (in)
 		       const int *count)     // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_axis(files[fid]->zarr, name, val, precision, start, count);
   AIO_DRAIN
   int ncid, varid;
   int ret;
@@ -1580,6 +1667,7 @@ int file_put_associatedcoordinate_c( const int    fid,       // (in)
 				     const void  *val,       // (in)
 				     const int    precision) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_put_associatedcoordinate(files[fid]->zarr, name, desc, units, dim_names, ndims, dtype, val, precision);
   AIO_DRAIN
   int ncid, *dimids, varid;
   nc_type xtype = -1;
@@ -1632,6 +1720,7 @@ int file_def_associatedcoordinate_c( const int    fid,       // (in)
 				     const int    ndims,     // (in)
 				     const int    dtype)     // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_def_associatedcoordinate(files[fid]->zarr, name, desc, units, dim_names, ndims, dtype);
   AIO_DRAIN
   int ncid, varid;
   nc_type xtype = -1;
@@ -1683,6 +1772,7 @@ int file_write_associatedcoordinate_c( const int   fid,       // (in)
 				       const int  *start,     // (in)
 				       const int  *count)     // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_associatedcoordinate(files[fid]->zarr, name, val, ndims, precision, start, count);
   AIO_DRAIN
   int ncid, varid;
   int ret;
@@ -1738,6 +1828,7 @@ int file_add_variable_c(       int    *vid,     // (out)
 			 const double  tint,    // (in)
 			 const bool    tavg)    // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_add_variable(files[fid]->zarr, vid, varname, desc, units, stdname, dims, ndims, dtype, tint, tavg);
   AIO_DRAIN
   int ncid, varid, acid, *acdimids;
   int dimids[NC_MAX_DIMS], dimid;
@@ -1997,6 +2088,7 @@ int file_add_variable_c(       int    *vid,     // (out)
 
 int file_enddef_c( const int fid ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return SUCCESS_CODE;
   AIO_DRAIN
   int ncid;
 
@@ -2009,6 +2101,7 @@ int file_enddef_c( const int fid ) // (in)
 
 int file_redef_c( const int fid ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return SUCCESS_CODE;
   AIO_DRAIN
   int ncid;
 
@@ -2022,6 +2115,7 @@ int file_redef_c( const int fid ) // (in)
 int file_attach_buffer_c( const int     fid,         // (in)
 			  const int64_t buf_amount ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return SUCCESS_CODE;
   AIO_DRAIN
   int ncid;
 
@@ -2036,6 +2130,7 @@ int file_attach_buffer_c( const int     fid,         // (in)
 
 int file_detach_buffer_c( const int fid ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return SUCCESS_CODE;
   AIO_DRAIN
   int ncid;
 
@@ -2050,6 +2145,7 @@ int file_detach_buffer_c( const int fid ) // (in)
 
 int file_flush_c( const int fid ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_flush(files[fid]->zarr);
   int ncid;
 
   if ( files[fid] == NULL ) return ALREADY_CLOSED_CODE;
@@ -2076,6 +2172,7 @@ int file_write_data_c( const int     fid,       // (in)
 		       const int    *start,     // (in)
 		       const int    *count)     // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_data(files[fid]->zarr, vid, var, t_start, t_end, ndims, precision, start, count);
   int ncid, varid;
   MPI_Offset *str, *cnt;
   int ret;
@@ -2230,6 +2327,13 @@ int file_write_data_c( const int     fid,       // (in)
 int file_close_c( const int  fid,    // (in)
 		  const bool abort ) // (in)
 {
+  if ( files[fid] != NULL && files[fid]->zarr ) {  /* chunk writes queued for the worker first */
+    int ret = file_aio_drain_c();
+    int ret_z = zarr_close(files[fid]->zarr, abort);
+    free(files[fid]);
+    files[fid] = NULL;
+    return ret != SUCCESS_CODE ? ret : ret_z;
+  }
   AIO_DRAIN
   int ncid;
   int i;

@@ -4,26 +4,27 @@ plane of the warm-bubble case, coloured by their initial y coordinate (Y).
 Usage:
   python plot_fig6.py --out PNG [--times 600 1200] [--yrange 0 5000] [--Yrange 1000 4000] RUN_DIR
 
-RUN_DIR holds the SD history history_sd.pe*.nc of a run with SDM_FLAG_tracking = .true.,
+RUN_DIR holds the SD history (history_sd.pe*.nc or history_sd.zarr) of a run with SDM_FLAG_tracking = .true.,
 SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED = .false. and an output at t = 0 (HISTORY_ITEM name='SD').
 An SD is identified by (IRank, ID); its Y is its y at the first output time. Positions are decoded
 as in sdm_history_write: the SDs of block b are stored one after the other (NSDB(step, b)), and
 coordinate = Offset(b) + value * scale_factor / QGRID.
 """
 import argparse
-import glob
 import os
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import netCDF4
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import history_io  # noqa: E402  (the NetCDF files of each process or the Zarr stores)
 
-def read_step(path, step):
-    with netCDF4.Dataset(path) as d:
-        d.set_auto_maskandscale(False)
+
+def read_step(src, step):
+    with history_io.open_sd(src) as d:
         nsdb = np.asarray(d["NSDB"][step, :], dtype=np.int64)
         n = int(nsdb.sum())
         blk = np.repeat(np.arange(len(nsdb)), nsdb)
@@ -50,10 +51,8 @@ def main():
     ap.add_argument("run")
     a = ap.parse_args()
 
-    files = sorted(glob.glob(os.path.join(a.run, "history_sd.pe*.nc")))
-    if not files:
-        raise SystemExit(f"no history_sd.pe*.nc in {a.run}")
-    with netCDF4.Dataset(files[0]) as d:
+    files = history_io.sd_sources(a.run)
+    with history_io.open_sd(files[0]) as d:
         times = np.asarray(d["time"][:])
     steps = [int(np.argmin(abs(times - t))) for t in a.times]
 

@@ -44,6 +44,7 @@ module scale_file_history_cartesC
   !++ Private procedures
   !
   private :: FILE_HISTORY_CARTESC_set_dims
+  private :: FILE_HISTORY_CARTESC_zarr_chunks
   private :: FILE_HISTORY_CARTESC_set_axes
   private :: FILE_HISTORY_CARTESC_set_axes_attributes
 
@@ -253,6 +254,8 @@ contains
 
     call FILE_HISTORY_Set_NowDate( TIME_NOWDATE, TIME_NOWSUBSEC, TIME_NOWSTEP )
 
+    call FILE_HISTORY_CARTESC_zarr_chunks
+
     call FILE_HISTORY_CARTESC_set_dims
 
     call FILE_HISTORY_CARTESC_set_axes
@@ -265,6 +268,53 @@ contains
 
     return
   end subroutine FILE_HISTORY_CARTESC_setup
+
+  !-----------------------------------------------------------------------------
+  !> chunks of the Zarr history store: the subdomain of one process, so that every process
+  !> writes the chunk files of its own subdomain
+  subroutine FILE_HISTORY_CARTESC_zarr_chunks
+    use scale_prc, only: &
+       PRC_abort
+    use scale_prc_cartesC, only: &
+       PRC_NUM_X,      &
+       PRC_NUM_Y,      &
+       PRC_NUM_Z,      &
+       PRC_PERIODIC_X, &
+       PRC_PERIODIC_Y
+    use scale_file, only: &
+       FILE_set_zarr_chunk
+    use scale_file_history, only: &
+       FILE_HISTORY_ZARR
+    implicit none
+    !---------------------------------------------------------------------------
+
+    if ( .not. FILE_HISTORY_ZARR ) return
+
+    if ( FILE_HISTORY_CARTESC_BOUNDARY ) then
+       LOG_ERROR("FILE_HISTORY_CARTESC_zarr_chunks",*) 'FILE_HISTORY_CARTESC_BOUNDARY is not supported with FILE_HISTORY_FORMAT = "ZARR"'
+       call PRC_abort
+    end if
+    if ( PRC_NUM_Z > 1 ) then
+       LOG_ERROR("FILE_HISTORY_CARTESC_zarr_chunks",*) 'FILE_HISTORY_FORMAT = "ZARR" needs PRC_NUM_Z = 1'
+       call PRC_abort
+    end if
+    ! the half levels of a non-periodic direction have one point more than the subdomains,
+    ! so that a process would write parts of the chunks of its neighbour
+    if ( ( .not. PRC_PERIODIC_X .and. PRC_NUM_X > 1 ) .or. ( .not. PRC_PERIODIC_Y .and. PRC_NUM_Y > 1 ) ) then
+       LOG_ERROR("FILE_HISTORY_CARTESC_zarr_chunks",*) 'FILE_HISTORY_FORMAT = "ZARR" needs periodic boundaries ', &
+                                                         'in a direction divided among processes (PRC_NUM_X, PRC_NUM_Y)'
+       call PRC_abort
+    end if
+
+    call FILE_set_zarr_chunk( 'x',  IMAX )
+    call FILE_set_zarr_chunk( 'xh', IMAX )
+    call FILE_set_zarr_chunk( 'y',  JMAX )
+    call FILE_set_zarr_chunk( 'yh', JMAX )
+
+    LOG_INFO("FILE_HISTORY_CARTESC_zarr_chunks",*) 'Zarr history: one store, chunks of one process (x ', IMAX, ', y ', JMAX, ') and one record'
+
+    return
+  end subroutine FILE_HISTORY_CARTESC_zarr_chunks
 
   !-----------------------------------------------------------------------------
   !> Setup
@@ -1124,6 +1174,8 @@ contains
           YAG     = JMAXG
           XAGH    = XAG
           YAGH    = YAG
+          ZAG     = km  ! z is not divided in a shared file (rank 0 writes the z axes)
+          ZAGH    = kmh
 
           if ( .NOT. PRC_PERIODIC_X ) then
              XAGH = XAGH + 1
