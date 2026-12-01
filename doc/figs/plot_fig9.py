@@ -101,7 +101,7 @@ def main():
     reff = sorted(glob.glob(os.path.join(a.refstate, "refstate.pe*.nc")))
 
     # grid fields (full values = difference + reference state)
-    g = read_grid(hist, ["DENS", "RHOT", "QV", "QH_sd", "MOMZ"], a.time, a.npx, a.npy)
+    g = read_grid(hist, ["DENS", "RHOT", "QV", "QH_sd", "QC_sd", "QR_sd", "MOMZ"], a.time, a.npx, a.npy)
     ref = read_ref(reff, ["DENS_ref", "POTT_ref", "QV_ref"])
     nz, ny, nx = g["DENS"].shape
     if ref["DENS_ref"].shape[0] != nz:
@@ -109,7 +109,7 @@ def main():
     dens = g["DENS"] + ref["DENS_ref"]
     rhot = g["RHOT"] + ref["POTT_ref"] * ref["DENS_ref"]
     qv = g["QV"] + ref["QV_ref"]
-    ql = g["QH_sd"]
+    ql = g["QH_sd"] + g["QC_sd"] + g["QR_sd"]  # liquid water: haze, cloud and rain
     qd = 1.0 - qv - ql
     rtot = RDRY * qd + RVAP * qv
     cptot = CPDRY * qd + CPVAP * qv + CL * ql
