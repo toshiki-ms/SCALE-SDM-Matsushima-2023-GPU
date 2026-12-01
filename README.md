@@ -95,6 +95,40 @@ The horizontally averaged liquid water content, drawn with `doc/figs/plot_fig7.p
 
 ![Horizontally averaged LWC of the warm bubble: paper (A64FX) and GPU version](doc/figs/fig7_warmbubble_lwc.png)
 
+## Zarr output
+
+The history and the SD history can be written as Zarr (v3) stores, `history.zarr` and `history_sd.zarr`, instead of NetCDF files of each process.
+A store holds the arrays of the whole domain; a chunk is the subdomain of one process at one output time.
+The arrays are sharded: a shard is one file with the chunks of one process, `N` output times of the history (option `zarr:time_shard=N`, default 1) or one step of the SD history, so that every process writes its own files.
+The chunks are compressed by Blosc (zstd, level 2, byte shuffle).
+The values and attributes are those of the NetCDF files; the stores are read by xarray (`xarray.open_zarr("history.zarr")`) or zarr-python.
+This works in the GPU and the CPU versions.
+
+Build with [c-blosc](https://github.com/Blosc/c-blosc) 1.x and give its install directory as `SCALE_BLOSC`:
+```
+# c-blosc, once (tested with 1.21.7)
+cmake -S c-blosc-1.21.7 -B build-blosc -DCMAKE_INSTALL_PREFIX=$HOME/opt/c-blosc -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+      -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF -DBUILD_FUZZERS=OFF -DDEACTIVATE_SNAPPY=ON
+cmake --build build-blosc -j 8 && cmake --install build-blosc
+# SCALE-SDM, with the settings of the quick start
+export SCALE_BLOSC=$HOME/opt/c-blosc
+make -j 16
+```
+Without `SCALE_BLOSC` the model is built as before, and a Zarr output stops with an error.
+
+Settings in the run configuration:
+```
+&PARAM_FILE_HISTORY
+ FILE_HISTORY_FORMAT  = 'ZARR',          ! default 'NETCDF': a NetCDF file per process
+ FILE_HISTORY_OPTIONS = 'zarr:async=1&zarr:time_shard=4',  ! optional: compression and writes by the output thread,
+                                                         !           4 output times in a shard (fewer files)
+ ...
+/
+```
+* The SD history follows `FILE_HISTORY_FORMAT`. `history_sd.zarr` has the variables of the NetCDF file of a process with the process as one more dimension, e.g. `X(process, step, index)`, `NSD(time, process)` and `range(time, process, nv)`; as in the NetCDF files, the SDs of process `p` at output time `t` are in the steps `range[t, p, 0]` to `range[t, p, 1]`, numbered from 1.
+* A horizontal direction divided among processes must be periodic (`PRC_PERIODIC_X`, `PRC_PERIODIC_Y`); `PRC_NUM_Z = 1` and `FILE_HISTORY_CARTESC_BOUNDARY = .false.` are needed.
+* The initial and restart files stay NetCDF.
+
 ## Numerical experiments for Matsushima et al., 2023
 
 ### List of configuration files
