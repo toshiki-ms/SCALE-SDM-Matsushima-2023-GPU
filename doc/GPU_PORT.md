@@ -138,6 +138,15 @@ Changes to the original code that also concern the CPU version:
 - `sdm_shifta.h`: a replacement for `SHIFTA`, which nvfortran does not provide.
 - `scale_prof.F90`: a Fortran interface to the Fujitsu Power API (`module pwrf`), for systems that provide only the C library `libpwr`.
 - `shallowcloud/bomex-50m/Makefile`: a build directory for BOMEX (the relative paths of `shallowcloud/bomex-2m/Makefile` do not match its location).
+- `scale_atmos_grid_cartesC_gconv.F90`: two OpenMP loops were collapsed over loops whose bounds depend on the outer loop variables, which OpenMP does not allow. With ifx, the initial profiles were not copied between the 2-D and 3-D process layouts, and the initialization stopped. Only the inner loop is parallel now.
+- `mod_mkinit.F90` of the warm bubble, shallow cloud and SCMS cases: the saturation mixing ratio of the environment is computed on the inner levels only (the halo levels of its inputs are not set).
+- `scale_atmos_dyn_fvm_flux_*.F90` and their template `scale_atmos_dyn_fvm_flux_udcd.F90.erb`: in the momentum fluxes `fluxY_UYZ` and `fluxX_XVZ`, a check of the debug build (`SCALE_DEBUG=T`) tested a neighbouring momentum that the interpolation does not use (`i-1` instead of `i+1`, `j-1` instead of `j+1`), and stopped the run at the first step. It now tests the neighbour that is used. The check is compiled only in the debug build.
+- Values read before they are set (normal builds behave as before; builds that set unset variables to NaN, such as ifx with `-init=snan`, stopped there):
+  - `scale_time.F90` and `mod_atmos_vars.F90`: as in current SCALE, the time steps start at 0, and the CFL check is skipped when the time step of the dynamics is not set (initialization).
+  - `scale_atmos_refstate.F90`: the time of the last update of the reference state starts at 0.
+  - `scale_atmos_phy_mp_sdm.F90`: the normalization of the vertical distribution of the initial super-droplets divides only the levels already set.
+  - `scale_atmos_phy_mp_sdm.F90`: the work array for the fall velocity starts at 0. The fall velocity is not computed for invalid super-droplets, but the advection reads it for them and discards the result.
+  - `sdm_condensation_water.f90`: in the condensation of droplets that need substeps, the growth tendency starts at 0 for each droplet. It is computed only when the supersaturation is below the critical one, but the conditions that use it may read it in the other case too.
 
 ## 7. Verification
 
@@ -147,6 +156,11 @@ Changes to the original code that also concern the CPU version:
 | OpenACC version and CPU version (SDM on the CPU in both) | Differences of about 1e-7 of the maximum after 50 s | Warm bubble, CPU version with one thread (same SDM random numbers) |
 | CPU version: original and modified code | Bitwise identical with nvfortran. With the Fujitsu compiler (`-Kfast`), differences of about 1e-8 of the maximum after 50 s (RHOT and QHYD_sd identical) | Warm bubble, same number of threads; SCMS and BOMEX also run on A64FX |
 | GPU version: repeated runs, number of processes per GPU, SD tracking on or off, `COMM_USE_MPI_PC` on or off | Bitwise identical | Warm bubble, BOMEX, SCMS |
+| CPU version with ifx (Intel oneAPI 2024.0, `Linux64-intel-impi`) and with nvfortran | Maxima of QC_sd identical up to 600 s; domain mean of QHYD_sd within 1% up to 1800 s | Warm bubble, 1800 s, 4 processes × 18 threads (Intel Xeon Platinum 8360Y and NVIDIA Grace) |
+| Debug build with ifx (`SCALE_QUICKDEBUG=T`: unset reals are set to NaN, and floating-point exceptions and out-of-bounds indices stop the run) | Runs to the end | Warm bubble, 1800 s, 4 processes × 1 and × 18 threads; BOMEX, 60 s |
+| Debug build with ifx (`SCALE_DEBUG=T`: `-O0`, `-check all` and the checks of the code for unset values) | No stop up to 694 s (the run was ended there because it is slow) | Warm bubble, 4 processes × 18 threads |
+
+To compare initial states, set `RANDOM_FIX = .true.` in `PARAM_RANDOM` of `init.conf`. The `init.conf` of the cases set `RANDOM_FIX` only in `PARAM_RANDOM_MT`, which is read by the SDM, so the random perturbations of the initial state are seeded from the clock and differ from run to run.
 
 Reasons why the GPU and CPU versions are not bitwise identical:
 

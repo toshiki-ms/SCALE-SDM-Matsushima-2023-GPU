@@ -1,7 +1,10 @@
-# Numerical model for Matsushima et al., 2023: Overcoming computational challenges to realize meter-to-submeter-scale resolution in cloud simulations using super-droplet method
+# Numerical model for Matsushima et al., 2023 (GPU version): Overcoming computational challenges to realize meter-to-submeter-scale resolution in cloud simulations using super-droplet method
 
 * Authors: Toshiki Matsushima (toshiki[at]gfd-dennou.org), Seiya Nishizawa, Shin-ichiro Shima
-* Date: 2023/6/20
+* Date: 2023/6/20 (the version of the paper, https://doi.org/10.5281/zenodo.8103369)
+* Updated: 2026/12/1 (GPU version)
+* Base: SCALE 5.4.5, more precisely the SCALE development code of June 2022 (version number 5.4.5 in scalelib/src/VERSION).
+  The code has diverged from the official SCALE releases (the latest is 5.5.5 as of 2026/12/1), so use this repository, not a SCALE release, for this model.
 
 
 ## General description
@@ -9,6 +12,15 @@
 [SCALE](https://scale.riken.jp/) (Scalable Computing for Advanced Library and Environment) is a basic library for weather and climate model of the earth and planets aimed to be widely used in various models (Nishizawa et al., 2015; Sato et al., 2015).
 Currently, the super-droplet method (SDM) (Shima et al., 2009) is experimentally supported in SCALE.
 Matsushima et al., 2023 have made modifications and developed the new codes in SCALE related to the SDM, to improve physical and computational performances of the numerical model.
+
+This repository holds that model and its GPU version.
+On NVIDIA GPUs, the dynamics and physics use OpenACC, with CUDA C for the most expensive parts, and the SDM is rewritten in CUDA C.
+The numerical methods are those of the paper, and the CPU version can still be built from the same source.
+
+| Document | Contents |
+|---|---|
+| [doc/GPU_PORT.md](doc/GPU_PORT.md) | GPU version: requirements, build, run, namelist options, implementation, verification, comparison with the figures of the paper, performance |
+| [doc/A64FX.md](doc/A64FX.md) | A64FX (FX1000, Fugaku), used in the paper: build options, Fujitsu MPI, Power API, I/O on Fugaku |
 
 A general description and user guide for SCALE are available at [https://scale.riken.jp/documents/](https://scale.riken.jp/documents/).
 Here, we briefly provide additional information necessary to use the developed model.
@@ -24,37 +36,54 @@ Here, we briefly provide additional information necessary to use the developed m
     * Shima et al., 2020      : [https://github.com/Shima-Lab/SCALE-SDM_mixed-phase_Shima2019](https://github.com/Shima-Lab/SCALE-SDM_mixed-phase_Shima2019)
     * Matsushima et al., 2021 : [https://zenodo.org/record/4388632#.Y3NV99LP10I](https://zenodo.org/record/4388632#.Y3NV99LP10I)
 
-* Dependencies
-  * C/Fortran compilers with MPI
-  * netcdf-c
-    * check nc-config for install path
-  * netcdf-fortran
-    * check nf-config for install path
-    * or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually
-  * gpview [GPhys/Ruby-DCL](http://ruby.gfd-dennou.org/index.htm.en) for quick look
+## Requirements
 
-## Quick sample for intel compiler and on x86-64 architecture
+| Item | GPU version | CPU version |
+|---|---|---|
+| Hardware | NVIDIA GPU of compute capability 9.0 (Hopper; tested on GH200) | any (x86-64, Arm including A64FX) |
+| Compilers | NVIDIA HPC SDK (`nvfortran`, `nvcc`; tested with 25.9) | C/Fortran compilers |
+| MPI | CUDA-aware MPI (tested with HPC-X 2.24 of the HPC SDK) | MPI |
+| Libraries | netcdf-c, netcdf-fortran | netcdf-c, netcdf-fortran |
 
+* The install paths of netCDF are found with nc-config and nf-config, or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually.
+* The CPU version is built with `SCALE_ENABLE_OPENMP=T` and the `SCALE_SYS` of the compiler:
+
+| SCALE_SYS | Compilers |
+|---|---|
+| Linux64-intel-impi | Intel oneAPI (ifx, icx) and Intel MPI; checked with oneAPI 2024.0, the optimization options have not been tuned for ifx |
+| Linux64-intel-classic-impi | Intel classic compilers (ifort, icc) and Intel MPI |
+| Linux64-nvidia | NVIDIA HPC SDK |
+| FUGAKU | Fujitsu compilers for A64FX ([doc/A64FX.md](doc/A64FX.md)) |
+
+* gpview of [GPhys/Ruby-DCL](http://ruby.gfd-dennou.org/index.htm.en) is useful for a quick look.
+
+## Quick start on GPUs
+
+The warm bubble of the paper on four GPUs (one MPI process per GPU).
+The configuration files `*.miyabi-gpu.conf` were used on Miyabi-G, the GPU nodes of the Miyabi supercomputer at JCAHPC (University of Tsukuba and the University of Tokyo; one NVIDIA GH200 per node).
 ```
 # set environment
-export SCALE_SYS=Linux64-intel-impi
-cd ~/scale-rm/test/case/sdm/100m_2D_SDM/
-make -j 4
+export SCALE_SYS=Linux64-nvidia
+export SCALE_ENABLE_OPENACC=T   # dynamics and physics in OpenACC
+export SCALE_ENABLE_CUDA=T      # CUDA C parts, including the SDM on the GPU
+cd ~/scale-rm/test/case/matsu2023-sdm/warmbubble
+make -j 16
+mkdir -p LOCALTMP               # output directory of the configuration files
 # initialization
-mpirun -n 4 ./scale-rm_pp init.conf
+mpirun -n 4 ./scale-rm_pp init.miyabi-gpu.conf
 # main simulation
-mpirun -n 4 ./scale-rm run.conf
+mpirun -n 4 ./scale-rm run.miyabi-gpu.conf
 
-# show the elased time for main loop
-grep Main_Loop LOG.pe000000
+# show the elapsed time for the main loop
+grep Main_Loop LOCALTMP/LOG.pe000000
 # plot simulated mixing ratio of liquid water in the SDM
-gpview history.pe00000*@QHYD_sd --mean x --nocont --anim time --Ga
+gpview LOCALTMP/history.pe00000*@QHYD_sd --mean x --nocont --anim time --Ga
 ```
 
-![Mixing ratio of liquid water at $t=1800.0$](./img/qhyd_0180.png) 
+The main loop of the 1800-s simulation took about 7 s on four GH200.
+The horizontally averaged liquid water content agrees with Fig. 7 of the paper:
 
-It took about 3 minutes on Intel Xeon Gold 6230R.
-You can run the simulations using the 2-moment bulk method in ~/scale-rm/test/case/sdm/100m_2D_SN14, and get comparable elapsed time with the SDM.
+![Horizontally averaged LWC of the warm bubble: paper (A64FX) and GPU version](doc/figs/fig7_warmbubble_lwc.png)
 
 ## Numerical experiments for Matsushima et al., 2023
 
@@ -78,49 +107,39 @@ Minimum config files are in following folder:
   * ~/shallowcloud/bomex-2m/24x16x24
   * ~/shallowcloud/bomex-2m/48x16x48
 
-Each contains config files, and hostfiles for 2m resolution experiments
+`init.conf` and `run.conf` are the files of the paper, for A64FX ([doc/A64FX.md](doc/A64FX.md)); the 2 m cases also have hostfiles.
+The warm bubble, SCMS 50 m and BOMEX 50 m also have the files used on Miyabi-G:
 
-### How to compile
+| Case | Build directory | GPU version | CPU version |
+|---|---|---|---|
+| warm bubble | warmbubble | {init,run}.miyabi-gpu.conf (1×4 processes) | {init,run}.miyabi-cpu.conf |
+| SCMS 50 m | SCMS/50m_sdm | {init,run}.miyabi-gpu.conf (2×2 processes) | {init,run}.miyabi-cpu.conf |
+| BOMEX 50 m | shallowcloud/bomex-50m | {init,run}.miyabi-gpu.conf (2×2 processes) | {init,run}.miyabi-cpu.conf |
 
-Set environment for FX1000 or FUGAKU.
-```
-export SCALE_SYS=FUGAKU
-```
+The header of each Miyabi file lists its differences from the A64FX file; use them as a starting point on other systems.
+The other cases have not been run with the GPU version.
 
-If you use low-precision format for I/O and optimized MPI communication, add "-DFJMPI_A64FX -DA64FX" to FFLAGS_FAST in  ~/sysdep/Makedef.FUGAKU.
-To enable optimized communication, following settings should be included in run.conf.
+### Running on GPUs
+
+* Build with `SCALE_ENABLE_OPENACC=T` and `SCALE_ENABLE_CUDA=T`, and run one MPI process per GPU.
+* The SDM runs on the GPU with the following lines in run.conf; without them it runs on the CPU:
 ```
-&PARAM_COMM_cartesC
- COMM_USE_FJMPI_PC = .true.,
+&PARAM_ATMOS_PHY_MP_SDM_gpu
+ SDM_GPU_run = .true.,
 /
 ```
-
-If you control power management for FX1000, add "-DPWRAPI -DPWRAPI_FX" to FFLAGS_FAST in  ~/sysdep/Makedef.FUGAKU.
-The Fortran interface to the Power API (module pwrf) is in scale_prof.F90; link the Power API library, e.g. add "-L/opt/FJSVtcs/pwrm/aarch64/lib64 -lpwr" to SCALE_MATHLIB_LIBS.
-To manage Power Knob, the following settings should be included in run.conf 
-
-```
-&PARAM_PROF
- PROF_PWR_CNTXT = "FX1000",
- PROF_PWR_freq = 2000000000,  ! 2000000000 for 2.0 GHz and 2200000000 for 2.2 GHz
- PROF_PWR_eco_mode = 0,       ! set 1 to change to eco mode 
-/
-```
-
-### Configuration for I/O
-
-In large-scale computers, a multi-layered storage system is often implemented to enhance I/O performance. For instance, FUGAKU features two file systems: the LLIO (Lightweight Layered IO Accelerator) serving as the first layer of storage, and the FEFS (Fujitsu Exabyte Filesystem) functioning as the second layer. Users can only access the FEFS after the job is completed. Given that the FEFS, which comprises HDD, is slow, efficiently using the LLIO – made up of high-speed SSD and exclusively accessible from the compute node – is crucial for optimized I/O.
-
-The LLIO offers three types of regions: the node temporary area (for intra-node sharing), the shared temporary area (for intra-job sharing), and the 2nd-layer cache area (for 2nd-layer file system transparency). In this study, we used both the node temporary area and the 2nd-layer cache area for simulations. To utilize these areas, configuration files might include the terms LOCALTMP and JOBDIR, respectively. To improve I/O performance during job execution, replace these terms with appropriate paths. As the output files in the node temporary areas are deleted after the job is finished, users must transfer data to the FEFS once the job is terminated.
-
-Reference: [FUJITSU Webpage](https://www.fujitsu.com/global/about/resources/publications/technicalreview/2020-03/article05.html)
+* History files are written by an output thread, overlapped with the computation, with `FILE_HISTORY_OPTIONS = 'netcdf:async=1'` in `PARAM_FILE_HISTORY`.
+* The GPU version supports horizontal domain decomposition only (`PRC_NUM_Z = 1`) and the SDM with real-number positions (`SDM_Movement_Use_int = .false.`, `SDM_DCI_Order = 2`).
+* See [doc/GPU_PORT.md](doc/GPU_PORT.md) for the other options, the supported schemes and the limitations.
 
 ### Preparation for init/run
+
+The configuration files write into the directories LOCALTMP (and JOBDIR in some files); create them in the run directory or replace these terms with other paths.
 
 For the SCMS case experiment, sounding file is necessary for initialization.
 Copy sounding.txt from ../profile to job directory.
 
-When you use the SDM for simulations, 
+When you use the SDM for simulations,
 Following lines must be included in init.conf and run.conf
 ```
 &PARAM_ATMOS
@@ -134,7 +153,7 @@ You should add following lines to initialize pseudo random number in init.conf:
 &PARAM_RANDOM_MT
  RANDOM_OUT_BASENAME = "init_rn",  ! basename of state file to generate random number.
  ! set true if you fix the seeds so that the results does not change with every execution.
- RANDOM_FIX=.true.,                
+ RANDOM_FIX=.true.,
 /
 ```
 and in run.conf:
@@ -143,7 +162,7 @@ and in run.conf:
 ! basename of state file to generate random number
  RANDOM_IN_BASENAME = "init_rn_00000101-000000.000",
 ! basename of state file to generate random number for restart
- RANDOM_OUT_BASENAME = "restart_rn",                 
+ RANDOM_OUT_BASENAME = "restart_rn",
 /
 ```
 
@@ -157,7 +176,7 @@ Following lines are basic parameters to use the SDM in run.conf.
 ! MP_do_condensation = .false.,    ! flag to calculate condensation/evaporation
 ! SDM_FLAG_tracking  = .true.      ! flag to track particle ID
  sdm_sdnmlvol     = 8.d0,          ! volume to specify SD number density
- sdm_inisdnc      = 128.0d0,       ! number of average SDs per sdm_sdnmlvol 
+ sdm_inisdnc      = 128.0d0,       ! number of average SDs per sdm_sdnmlvol
  sdm_zupper       = 3072.d0,       ! upper bound to initialize SDs
  sdm_extbuf       = 36,            ! extra buffer ratio for SD arrays
 /
@@ -166,7 +185,7 @@ Following settings should be carefully chosen if computational performance is cr
 ```
 &PARAM_ATMOS_PHY_MP_SDM_performance
 ! if false, do not calculate collision/coalescence in no-cloudy grids
- SDM_Do_coalescence_noncloudy_grids = .false.,  
+ SDM_Do_coalescence_noncloudy_grids = .false.,
  SDM_DCI_Order=2, ! set 1 to use 1st order CVI and 2 to use 2nd order CVI for SD movement
 ! set so that number of grids per block is less than or equal to 8
  nbz=256,       ! number of blocks for z direction
@@ -180,9 +199,12 @@ Following settings should be carefully chosen if computational performance is cr
  nby_bz = 1,    ! number of grouped blocks in y direction to sort SDs for z direction
  SDM_Use_qmc = .true.,       ! use Sobol sequences to initialize SD attributes
  ! if true, SDs are initialized so that SD number density is proportional to the air density
- SDM_init_use_dens = .true., 
+ SDM_init_use_dens = .true.,
 /
 ```
+The GPU version does not use the blocks for its computation, but the SD history and restart files are written in the block layout:
+a block may span at most 16 cells in each horizontal direction, because the SD history stores positions as 16-bit integers relative to the block centre.
+
 If you want to change aerosol number concentrations, following lines should be included in run.conf
 ```
 # van Zanten et al. (2011)
@@ -205,7 +227,7 @@ Also following lines should be included in run.conf:
  nal = 11,
  index = 8,                    ! index=1--11. 1 for alpha=0, 11 for alpha=1
 ! use stochastic rounding to cast multiplicity from real to integer type.
- rounding_mode = "stochastic", 
+ rounding_mode = "stochastic",
 /
 ```
 
@@ -215,7 +237,7 @@ If you want to save SD information, add following line in run.conf.
 ```
 Then, SDs only for cloud and rain droplets are stored in netcdf files on specified time interval.
 
-For large-scale problems, hybrid type of 2D and 3D domain decompositions can be used.
+For large-scale problems on CPUs, hybrid type of 2D and 3D domain decompositions can be used (not with the GPU version).
 Following settings are required:
 ```
 &PARAM_PRC_CARTESC
@@ -243,27 +265,6 @@ For grid conversion, IMAX, JMAX should be a multiple of PRC_NUM_XL and PRC_NUM_Y
 
 For simplicity, we nullified terrain-following coordinates and explicit numerical diffusion. As a result, there is currently no guarantee that this model will run for other cases. Additionally, due to modifications made for 3D domain decomposition, the history item for certain variables might not be computed. Variables such as RHOT and QV are output as perturbations from the reference state.
 
-## GPU version
-
-The model also runs on NVIDIA GPUs. It was tested on Miyabi-G, the GPU nodes of the Miyabi supercomputer at JCAHPC (University of Tsukuba and the University of Tokyo; one NVIDIA GH200 per node), with the NVIDIA HPC SDK 25.9 and CUDA-aware MPI.
-The dynamics and physics use OpenACC, with CUDA C for the most expensive parts, and the SDM is rewritten in CUDA C (contrib/SDM/gpu).
-The numerical methods are unchanged, and the CPU version can still be built from the same source.
-Requirements, build and run instructions, namelist options, verification and performance are described in doc/GPU_PORT.md.
-
-```
-export SCALE_SYS=Linux64-nvidia
-export SCALE_ENABLE_OPENACC=T  # dynamics and physics in OpenACC
-export SCALE_ENABLE_CUDA=T     # CUDA C parts, including the SDM on the GPU
-cd ~/scale-rm/test/case/matsu2023-sdm/SCMS/50m_sdm
-make -j 16
-```
-
-| Case | Config files used on Miyabi-G (CPU / GPU version) |
-|---|---|
-| warm bubble | warmbubble/{init,run}.miyabi-{cpu,gpu}.conf |
-| SCMS 50 m | SCMS/50m_sdm/{init,run}.miyabi-{cpu,gpu}.conf |
-| BOMEX 50 m | shallowcloud/bomex-50m/{init,run}.miyabi-{cpu,gpu}.conf |
-
 ## Adiabatic parcel model
 
 To run the adiabatic parcel model, copy the directory ~/parcel from from supplement-matsu2022/Adiabatic_parcel_model to ~/scalelib/test/analysis.
@@ -272,11 +273,10 @@ If you want to change configurations, modify the parameters in run.conf
 ```
 &PARAM_PARCEL
  flag_sf = 0,            ! set 1 to include the effect of supersaturation fluctuation
-! rounding mode 0 (nearest) 1 (mode1 stochastic rounding) 2 (mode2 stochastic rounding) 
- flag_round = 2,         
- flag_twomey = 2,        ! flag for CCN, 1 (ammonium sulfate) 2 (NaCl) 
+! rounding mode 0 (nearest) 1 (mode1 stochastic rounding) 2 (mode2 stochastic rounding)
+ flag_round = 2,
+ flag_twomey = 2,        ! flag for CCN, 1 (ammonium sulfate) 2 (NaCl)
  filename = "parcel.nc"  ! output filename
 /
 ```
 For detail settings, see the code (parcel.f90).
-

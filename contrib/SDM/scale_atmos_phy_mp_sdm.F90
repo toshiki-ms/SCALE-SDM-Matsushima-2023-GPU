@@ -976,7 +976,7 @@ contains
                endif
             enddo
             if( CDF(KE1) /= 0 ) then
-               CDF = CDF / CDF(KE1)
+               CDF(1:KE1) = CDF(1:KE1) / CDF(KE1)
             endif
             CDF(KE1+1:KA1) = 1
 
@@ -985,7 +985,7 @@ contains
                CDF2(k) = CDF2(k-1) + ATMOS_REFSTATE1D_DENS(k) * ( GRID_FZ(k) - GRID_FZ(k-1) )
             enddo
             if( CDF2(KE1) /= 0 ) then
-               CDF2 = CDF2 / CDF2(KE1)
+               CDF2(1:KE1) = CDF2(1:KE1) / CDF2(KE1)
             endif
             CDF2(KE1+1:KA1) = 1
 
@@ -1000,7 +1000,7 @@ contains
                endif
             enddo
             if( CDF(KE1) /= 0 ) then
-               CDF = CDF / CDF(KE1)
+               CDF(1:KE1) = CDF(1:KE1) / CDF(KE1)
             endif
             CDF(KE1+1:KA1) = 1
 
@@ -1009,7 +1009,7 @@ contains
                CDF2(k) = CDF2(k-1) + ( GRID_FZ(k) - GRID_FZ(k-1) )
             enddo
             if( CDF2(KE1) /= 0 ) then
-               CDF2 = CDF2 / CDF2(KE1)
+               CDF2(1:KE1) = CDF2(1:KE1) / CDF2(KE1)
             endif
             CDF2(KE1+1:KA1) = 1
 
@@ -1260,6 +1260,8 @@ contains
          allocate( is_activated(sdnum_s2c) )
          allocate( is_activated_t(n,nt) )
          allocate( pwork_t_rp(n,nt) )
+         ! the fall velocity is not set for invalid super-droplets, but the advection reads it for them
+         pwork_t_rp(:,:) = 0.0_RP_MP
          if( SDM_movement_use_int ) then
             allocate( pwork_t_ip(n,nt) )
          endif
@@ -1896,7 +1898,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -1911,7 +1913,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -2096,7 +2098,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -2111,7 +2113,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -2281,7 +2283,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -2296,7 +2298,7 @@ contains
             endif
          enddo
          if( CDF(KE) /= 0 ) then
-            CDF = CDF / CDF(KE)
+            CDF(1:KE) = CDF(1:KE) / CDF(KE)
          endif
          CDF(KE+1:KA) = 1
 
@@ -2641,7 +2643,7 @@ contains
          endif
       enddo
       if( CDF(KE) /= 0 ) then
-         CDF = CDF / CDF(KE)
+         CDF(1:KE) = CDF(1:KE) / CDF(KE)
       endif
       CDF(KE+1:KA) = 1
 

@@ -30,24 +30,24 @@ module scale_time
   !
   !++ Public parameters & variables
   !
-  real(DP), public :: TIME_DTSEC                 !< time interval of model                 [sec]
+  real(DP), public :: TIME_DTSEC                 = 0.0_DP !< time interval of model                 [sec]
 
-  real(DP), public :: TIME_DTSEC_ATMOS_DYN       !< time interval of dynamics              [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_DYN       = 0.0_DP !< time interval of dynamics              [sec]
   integer,  public :: TIME_NSTEP_ATMOS_DYN       !< small step of dynamics
-  real(DP), public :: TIME_DTSEC_ATMOS_DYN_AD    !< time interval of dynamics              [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_CP    !< time interval of physics(cumulus     ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_MP    !< time interval of physics(microphysics) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_RD    !< time interval of physics(radiation   ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_SF    !< time interval of physics(surface flux) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_TB    !< time interval of physics(turbulence  ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_BL    !< time interval of physics(pbl         ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_CH    !< time interval of physics(chemistry   ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_AE    !< time interval of physics(aerosol     ) [sec]
-  real(DP), public :: TIME_DTSEC_ATMOS_PHY_LT    !< time interval of physics(lightning   ) [sec]
-  real(DP), public :: TIME_DTSEC_OCEAN           !< time interval of ocean step            [sec]
-  real(DP), public :: TIME_DTSEC_LAND            !< time interval of land step             [sec]
-  real(DP), public :: TIME_DTSEC_URBAN           !< time interval of urban step            [sec]
-  real(DP), public :: TIME_DTSEC_WALLCLOCK_CHECK !< time interval of wallclock terminator  [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_DYN_AD    = 0.0_DP !< time interval of dynamics              [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_CP    = 0.0_DP !< time interval of physics(cumulus     ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_MP    = 0.0_DP !< time interval of physics(microphysics) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_RD    = 0.0_DP !< time interval of physics(radiation   ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_SF    = 0.0_DP !< time interval of physics(surface flux) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_TB    = 0.0_DP !< time interval of physics(turbulence  ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_BL    = 0.0_DP !< time interval of physics(pbl         ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_CH    = 0.0_DP !< time interval of physics(chemistry   ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_AE    = 0.0_DP !< time interval of physics(aerosol     ) [sec]
+  real(DP), public :: TIME_DTSEC_ATMOS_PHY_LT    = 0.0_DP !< time interval of physics(lightning   ) [sec]
+  real(DP), public :: TIME_DTSEC_OCEAN           = 0.0_DP !< time interval of ocean step            [sec]
+  real(DP), public :: TIME_DTSEC_LAND            = 0.0_DP !< time interval of land step             [sec]
+  real(DP), public :: TIME_DTSEC_URBAN           = 0.0_DP !< time interval of urban step            [sec]
+  real(DP), public :: TIME_DTSEC_WALLCLOCK_CHECK = 0.0_DP !< time interval of wallclock terminator  [sec]
 
   integer,  public :: TIME_DSTEP_ATMOS_DYN       !< step interval of dynamics
   integer,  public :: TIME_DSTEP_ATMOS_DYN_AD    !< step interval of dynamics
