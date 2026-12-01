@@ -7,6 +7,16 @@
   The code has diverged from the official SCALE releases (the latest is 5.5.5 as of 2026/12/1), so use this repository, not a SCALE release, for this model.
 
 
+## Background of the GPU version
+
+Matsushima et al. (2023) optimized the model for the A64FX CPU and stated that most of the optimizations should also be effective on GPUs; Sect. 2.3 of the paper explains how the CPU optimizations translate to GPUs (cache and OpenMP threads to GPU registers, shared memory and streaming multiprocessors; MPI processes to GPUs).
+The model itself, however, had not been run on GPUs.
+Since most new high-performance computing systems rely on GPUs, GPU support is very important for the future use of the model.
+This GPU version was ported by an AI coding agent (Claude, Anthropic) under the direction of the first author, with the numerical methods of the paper unchanged.
+It shows concretely how the methods of the paper carry over to GPUs, and serves as a reference for future development.
+Its results were checked against the CPU version and the figures of the paper ([doc/GPU_PORT.md](doc/GPU_PORT.md)).
+
+
 ## General description
 
 [SCALE](https://scale.riken.jp/) (Scalable Computing for Advanced Library and Environment) is a basic library for weather and climate model of the earth and planets aimed to be widely used in various models (Nishizawa et al., 2015; Sato et al., 2015).
