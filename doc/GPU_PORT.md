@@ -56,13 +56,23 @@ When the SDM runs on the CPU in a GPU-enabled build, the fluid fields are copied
 
 | Item | Tested with |
 |---|---|
-| NVIDIA GPU of compute capability 9.0 (Hopper) | GH200 (Miyabi-G) |
+| NVIDIA GPU (developed for compute capability 9.0, Hopper) | GH200 (Miyabi-G); A100-SXM4-40GB (compute capability 8.0, Wisteria-Aquarius) |
 | NVIDIA HPC SDK (`nvfortran`, `nvcc`) | 25.9 (CUDA 13.0) |
 | CUDA-aware MPI | HPC-X 2.24 (Open MPI 4.1) bundled with the HPC SDK |
 | netCDF-C, netCDF-Fortran | 4.9.2, 4.6.1 |
 | Optional: HDF5 1.10.2 or later and libdeflate (multithreaded compression of SD restart files) | HDF5 1.14.6 |
 
 The target GPU is set by `-gpu=cc90` in `FFLAGS_OPENACC` (`sysdep/Makedef.Linux64-nvidia`) and by `-arch=sm_90` in `NVCCFLAGS` (`Mkinclude`; can be overridden from the environment).
+For another GPU, give its compute capability in both places from the command line, without editing the files.
+For example, for the A100 (compute capability 8.0) with the CUDA 13.0 of the HPC SDK:
+
+```
+export NVCC=<HPC SDK>/cuda/13.0/bin/nvcc
+export NVCCFLAGS="-O3 -std=c++17 -arch=sm_80 $(for d in $(mpicc --showme:incdirs); do printf -- '-I%s ' $d; done)"
+make -j 16 FFLAGS_OPENACC="-acc=gpu -gpu=cc80,cuda13.0 -Minfo=accel"
+```
+
+`nvcc` must be of the same CUDA version as `nvfortran`: an HPC SDK with several CUDA versions may put the `nvcc` of another version first in `PATH`.
 Other GPUs have not been tested.
 
 ## 3. Build
@@ -91,6 +101,7 @@ make -j 16
 
 - Run one MPI process per GPU.
   Each process uses the GPU numbered (rank of the process within the node) mod (number of GPUs it sees); a process that sees one GPU (one GPU per node, or `CUDA_VISIBLE_DEVICES` set for each process) uses that GPU.
+  On a node with 8 GPUs (Wisteria-Aquarius), 4 and 8 processes each used their own GPU; when `CUDA_VISIBLE_DEVICES` lists a subset of the GPUs for all processes (for example `4,5,6,7`), the processes use the listed GPUs in turn.
 - Each case directory has the configuration files of the paper (`init.conf`, `run.conf`, written for A64FX) and the files used on Miyabi-G:
   `init.miyabi-cpu.conf`, `run.miyabi-cpu.conf` (CPU version on the Grace CPU), `init.miyabi-gpu.conf`, `run.miyabi-gpu.conf` (GPU version).
   The header of each of these files lists its differences from the A64FX file (process layout, no Fujitsu-specific settings, GPU options); use them as a starting point on other systems.
@@ -163,6 +174,7 @@ Changes to the original code that also concern the CPU version:
 | OpenACC version and CPU version (SDM on the CPU in both) | Differences of about 1e-7 of the maximum after 50 s | Warm bubble, CPU version with one thread (same SDM random numbers) |
 | CPU version: original and modified code | Bitwise identical with nvfortran. With the Fujitsu compiler (`-Kfast`), differences of about 1e-8 of the maximum after 50 s (RHOT and QHYD_sd identical) | Warm bubble, same number of threads; SCMS and BOMEX also run on A64FX |
 | GPU version: repeated runs, number of processes per GPU, SD tracking on or off, `COMM_USE_MPI_PC` on or off | Bitwise identical | Warm bubble, BOMEX, SCMS |
+| GPU version on a node with 8 GPUs: automatic GPU selection, `CUDA_VISIBLE_DEVICES` set for each process, a subset of the GPUs visible, two processes per GPU | Bitwise identical; each process on GPU (rank within the node) mod (number of visible GPUs) | Warm bubble, 1800 s, 4 and 8 processes on one node of Wisteria-Aquarius (A100-SXM4-40GB, HPC SDK 25.9, CUDA 13.0) |
 | CPU version with ifx (Intel oneAPI 2024.0, `Linux64-intel-impi`) and with nvfortran | Maxima of QC_sd identical up to 600 s; domain mean of QHYD_sd within 1% up to 1800 s | Warm bubble, 1800 s, 4 processes × 18 threads (Intel Xeon Platinum 8360Y and NVIDIA Grace) |
 | Debug build with ifx (`SCALE_QUICKDEBUG=T`: unset reals are set to NaN, and floating-point exceptions and out-of-bounds indices stop the run) | Runs to the end | Warm bubble, 1800 s, 4 processes × 1 and × 18 threads; BOMEX, 60 s |
 | Debug build with ifx (`SCALE_DEBUG=T`: `-O0`, `-check all` and the checks of the code for unset values) | No stop up to 694 s (the run was ended there because it is slow) | Warm bubble, 4 processes × 18 threads |
