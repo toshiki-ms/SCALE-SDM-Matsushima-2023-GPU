@@ -1617,6 +1617,10 @@ contains
 
           endif
 
+          ! tendency is set only when flag_ss is false, but the conditions below that use it
+          ! may still read it
+          tendency = 0.0_RP_MP
+
           rdi = sd_r(n)
           rd2 = rdi * rdi
 

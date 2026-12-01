@@ -86,7 +86,7 @@ module scale_atmos_refstate
   real(RP),               private :: ATMOS_REFSTATE_POTT_UNIFORM = 300.0_RP             !< uniform potential temperature [K]
   real(DP),               private :: ATMOS_REFSTATE_UPDATE_DT    =  -1.0_DP
 
-  real(DP),               private :: last_updated
+  real(DP),               private :: last_updated                = 0.0_DP             !< time of the last update (0: not updated)
 
   !-----------------------------------------------------------------------------
 contains

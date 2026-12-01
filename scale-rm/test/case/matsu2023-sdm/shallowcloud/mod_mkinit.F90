@@ -2732,7 +2732,8 @@ contains
     !                               qsat(:,1,1)                            ) ! [OUT]
 
     ! qdry is assumed to be 1 - qsat
-    qsat(:,1,1) = EPSvap * psat(:) / ( pres(:,1,1) - ( 1.0_RP-EPSvap ) * psat(:) )
+    ! the inner levels only (the halo levels of psat and pres are not set)
+    qsat(KSG:KEG,1,1) = EPSvap * psat(KSG:KEG) / ( pres(KSG:KEG,1,1) - ( 1.0_RP-EPSvap ) * psat(KSG:KEG) )
 
     qv_sfc(1,1) = SFC_RH * 1.E-2_RP * qsat_sfc(1,1)
     do k = KSG, KEG

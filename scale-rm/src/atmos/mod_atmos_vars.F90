@@ -1803,7 +1803,9 @@ contains
 
 
     ! CFL condition check
+    ! TIME_DTSEC_ATMOS_DYN is not set (0) when time integration is not set up (e.g., pp/init)
     if (       ( ATMOS_DYN_TYPE /= 'OFF' .AND. ATMOS_DYN_TYPE /= 'NONE' )                   &
+         .AND. TIME_DTSEC_ATMOS_DYN > 0.0_DP                                                &
          .AND. ( ATMOS_VARS_CHECKCFL_SOFT > 0.0_RP .OR. ATMOS_VARS_CHECKCFL_HARD > 0.0_RP ) ) then
        !$acc data create(WORK) copyin(MOMZ_av, MOMX_av, MOMY_av, DENS_av) async
 

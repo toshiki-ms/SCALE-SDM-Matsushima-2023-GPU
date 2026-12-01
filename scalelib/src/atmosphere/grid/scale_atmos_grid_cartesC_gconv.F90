@@ -832,9 +832,11 @@ contains
          dspf_ij(p) = dspf_ij(p-1) + cntf_ij(p-1)
       enddo
 
-      !$omp parallel do private(n,k,i,j,p1,p2) collapse(3)
+      ! the bounds of j and i depend on p2 and p1, so only the j loop is parallel (a collapse over
+      ! p2, p1 and j is not allowed by OpenMP, and ifx then skipped or overran the loop)
       do p2 = 0, PRC_NUM_YL-1
          do p1 = 0, PRC_NUM_XL-1
+            !$omp parallel do private(n,k,i,j)
             do j = 1, cntf_j(p2)
                do i = 1, cntf_i(p1)
                   do k = KS3, KE3
@@ -1144,9 +1146,11 @@ contains
          dspf_ij(p) = dspf_ij(p-1) + cntf_ij(p-1)
       enddo
 
-      !$omp parallel do private(n,k,i,j,p1,p2) collapse(3)
+      ! the bounds of j and i depend on p2 and p1, so only the j loop is parallel (a collapse over
+      ! p2, p1 and j is not allowed by OpenMP, and ifx then skipped or overran the loop)
       do p2 = 0, PRC_NUM_YL-1
          do p1 = 0, PRC_NUM_XL-1
+            !$omp parallel do private(n,k,i,j)
             do j = 1, cntf_j(p2)
                do i = 1, cntf_i(p1)
                   do k = KS3, KE3
