@@ -29,6 +29,7 @@ module scale_file_h
   integer, public, parameter :: FILE_INTEGER4 = File_INTEGER4
   integer, public, parameter :: FILE_INTEGER8 = File_INTEGER8
   integer, public, parameter :: FILE_TEXT     = File_TEXT
+  integer, public, parameter :: FILE_INTEGER1 = File_INTEGER1 ! Zarr stores only
 
   !--- action type
   integer, public, parameter :: FILE_FREAD   = File_FREAD

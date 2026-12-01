@@ -100,6 +100,13 @@ ifeq ($(SCALE_COMPAT_NETCDF3),T)
    CFLAGS += -DNETCDF3
 endif
 
+# Zarr stores of the history (scalelib/src/file/scale_file_zarr.c, FILE_HISTORY_FORMAT = "ZARR"), chunks compressed
+# by blosc: built when SCALE_BLOSC (the install directory of c-blosc 1.x) is given; otherwise a Zarr store is refused
+ifneq ($(strip $(SCALE_BLOSC)),)
+   CFLAGS            += -DSCALE_ZARR -I$(SCALE_BLOSC)/include
+   SCALE_NETCDF_LIBS += $(firstword $(wildcard $(SCALE_BLOSC)/lib64/libblosc.a $(SCALE_BLOSC)/lib/libblosc.a)) -lpthread
+endif
+
 # Math library setting
 # library location are inquired in order of: environment variable->Makedef.XXX
 ifeq ($(SCALE_ENABLE_MATHLIB),T)

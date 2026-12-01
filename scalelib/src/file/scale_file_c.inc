@@ -9,6 +9,65 @@
        integer(c_int)                        :: error
      end function file_open_c
 
+     function file_create_zarr_c(fid, fname, comm) result(error) BIND(C)
+       import c_int, c_char
+       integer(c_int),           intent(out) :: fid
+       character(c_char),        intent(in)  :: fname(*)
+       integer(c_int),    VALUE, intent(in)  :: comm
+       integer(c_int)                        :: error
+     end function file_create_zarr_c
+
+     function file_zarr_set_chunk_c(dim_name, len) result(error) BIND(C)
+       import c_int, c_char
+       character(c_char),        intent(in)  :: dim_name(*)
+       integer(c_int),    VALUE, intent(in)  :: len
+       integer(c_int)                        :: error
+     end function file_zarr_set_chunk_c
+
+     function file_zarr_set_shard_c(dim_name, len) result(error) BIND(C)
+       import c_int, c_char
+       character(c_char),        intent(in)  :: dim_name(*)
+       integer(c_int),    VALUE, intent(in)  :: len
+       integer(c_int)                        :: error
+     end function file_zarr_set_shard_c
+
+     function file_zarr_def_dim_c(fid, name, len) result(error) BIND(C)
+       import c_int, c_char
+       integer(c_int),    VALUE, intent(in)  :: fid
+       character(c_char),        intent(in)  :: name(*)
+       integer(c_int),    VALUE, intent(in)  :: len
+       integer(c_int)                        :: error
+     end function file_zarr_def_dim_c
+
+     function file_zarr_def_var_c(vid, fid, name, dtype, dims, ndims, tint, fill, fill_attr) result(error) BIND(C)
+       import c_int, c_char, c_ptr, c_double
+       integer(c_int),           intent(out) :: vid
+       integer(c_int),    VALUE, intent(in)  :: fid
+       character(c_char),        intent(in)  :: name(*)
+       integer(c_int),    VALUE, intent(in)  :: dtype
+       type(c_ptr),              intent(in)  :: dims(*)
+       integer(c_int),    VALUE, intent(in)  :: ndims
+       real(c_double),    VALUE, intent(in)  :: tint
+       real(c_double),    VALUE, intent(in)  :: fill
+       integer(c_int),    VALUE, intent(in)  :: fill_attr
+       integer(c_int)                        :: error
+     end function file_zarr_def_var_c
+
+     function file_zarr_write_c(fid, vid, data, sprec, t_start, t_end, ndims, start, count, pad) result(error) BIND(C)
+       import c_int, c_double, c_ptr
+       integer(c_int),    VALUE, intent(in)  :: fid
+       integer(c_int),    VALUE, intent(in)  :: vid
+       type(c_ptr),       VALUE, intent(in)  :: data
+       integer(c_int),    VALUE, intent(in)  :: sprec
+       real(c_double),    VALUE, intent(in)  :: t_start
+       real(c_double),    VALUE, intent(in)  :: t_end
+       integer(c_int),    VALUE, intent(in)  :: ndims
+       integer(c_int),           intent(in)  :: start(*)
+       integer(c_int),           intent(in)  :: count(*)
+       integer(c_int),    VALUE, intent(in)  :: pad
+       integer(c_int)                        :: error
+     end function file_zarr_write_c
+
      function file_get_dim_length_c(len, fid, dimname) result(error) BIND(C)
        import c_int, c_char
        integer(c_int),           intent(out) :: len

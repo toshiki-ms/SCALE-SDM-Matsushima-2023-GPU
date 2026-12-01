@@ -10,6 +10,7 @@
 #define File_INTEGER4  3
 #define File_INTEGER8  4
 #define File_TEXT      5
+#define File_INTEGER1  6  /* Zarr stores only */
 
 /* action type */
 #define File_FREAD   0

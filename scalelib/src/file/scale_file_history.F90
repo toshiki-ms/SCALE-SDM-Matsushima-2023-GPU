@@ -145,6 +145,7 @@ module scale_file_history
   !++ Public parameters & variables
   !
   logical, public :: FILE_HISTORY_AGGREGATE !> Switch to use aggregate file I/O
+  logical, public :: FILE_HISTORY_ZARR = .false. !> one Zarr store written by all processes (FILE_HISTORY_FORMAT = 'ZARR')
   !-----------------------------------------------------------------------------
   !
   !++ Private procedures
@@ -393,6 +394,7 @@ contains
     character(len=H_SHORT) :: FILE_HISTORY_OUTPUT_WAIT_TUNIT         !> Time unit
     real(DP)               :: FILE_HISTORY_OUTPUT_SWITCH_TINTERVAL   !> Time interval to switch output file
     character(len=H_SHORT) :: FILE_HISTORY_OUTPUT_SWITCH_TUNIT       !> Time unit
+    character(len=H_SHORT) :: FILE_HISTORY_FORMAT                    !> 'NETCDF' (a file per process, or shared with FILE_HISTORY_AGGREGATE) or 'ZARR'
 
     namelist / PARAM_FILE_HISTORY / &
        FILE_HISTORY_TITLE,                     &
@@ -413,6 +415,7 @@ contains
        FILE_HISTORY_OUTPUT_SWITCH_TUNIT,       &
        FILE_HISTORY_ERROR_PUTMISS,             &
        FILE_HISTORY_AGGREGATE,                 &
+       FILE_HISTORY_FORMAT,                    &
        FILE_HISTORY_OPTIONS,                   &
        debug
 
@@ -482,6 +485,7 @@ contains
     FILE_HISTORY_OUTPUT_SWITCH_TUNIT       = 'SEC'     !> Time unit
 
     FILE_HISTORY_AGGREGATE                 = FILE_AGGREGATE
+    FILE_HISTORY_FORMAT                    = 'NETCDF'
 
     !--- read namelist
     FILE_HISTORY_TITLE       = title
@@ -506,6 +510,17 @@ contains
        call PRC_abort
     endif
     LOG_NML(PARAM_FILE_HISTORY)
+
+    select case ( FILE_HISTORY_FORMAT )
+    case ( 'NETCDF' )
+       FILE_HISTORY_ZARR = .false.
+    case ( 'ZARR' )
+       FILE_HISTORY_ZARR      = .true.
+       FILE_HISTORY_AGGREGATE = .true. ! one store with the global arrays, written by all processes
+    case default
+       LOG_ERROR("FILE_HISTORY_Setup",*) 'FILE_HISTORY_FORMAT must be NETCDF or ZARR: ', trim(FILE_HISTORY_FORMAT)
+       call PRC_abort
+    end select
 
 
 
@@ -2071,7 +2086,8 @@ contains
                       rankid = FILE_HISTORY_myrank,       & ! [IN]
                       aggregate = FILE_HISTORY_AGGREGATE, & ! [IN]
                       time_units = tunits,                & ! [IN]
-                      calendar = FILE_HISTORY_CALENDAR    ) ! [IN]
+                      calendar = FILE_HISTORY_CALENDAR,   & ! [IN]
+                      zarr = FILE_HISTORY_ZARR            ) ! [IN]
 
     if ( .not. fileexisted ) then
 

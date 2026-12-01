@@ -44,6 +44,40 @@ extern int file_open_c(       int  *fid,   // (out)
 			const int   mode,  // (in)
 			const int   comm); // (in)
 
+extern int file_create_zarr_c(       int  *fid,    // (out)
+                               const char *fname,  // (in)
+                               const int   comm);  // (in)
+
+extern int file_zarr_set_chunk_c( const char *dim_name, // (in)
+                                  const int   len );    // (in)
+
+extern int file_zarr_set_shard_c( const char *dim_name, // (in)
+                                  const int   len );    // (in) a multiple of the chunk; 0: one chunk
+
+/* Zarr stores written directly (the SD history); see scale_file_zarr.c */
+extern int file_zarr_def_dim_c( const int   fid,   // (in)
+                                const char *name,  // (in)
+                                const int   len ); // (in) 0: grows with the writes
+extern int file_zarr_def_var_c(       int    *vid,    // (out)
+                                const int     fid,    // (in)
+                                const char   *name,   // (in)
+                                const int     dtype,  // (in)
+                                const char  **dims,   // (in) Fortran order
+                                const int     ndims,  // (in)
+                                const double  tint,   // (in) > 0: a time dimension first
+                                const double  fill,   // (in)
+                                const int     fill_attr ); // (in) also as _FillValue, missing_value
+extern int file_zarr_write_c( const int     fid,     // (in)
+                              const int     vid,     // (in)
+                              const void   *data,    // (in)
+                              const int     sprec,   // (in) 4: float, 8: double, 0: the type of the array
+                              const double  t_start, // (in)
+                              const double  t_end,   // (in)
+                              const int     ndims,   // (in)
+                              const int    *start,   // (in) Fortran order, 1-based
+                              const int    *count,   // (in)
+                              const int     pad );   // (in) first dimension filled up to pad
+
 extern int file_get_dim_length_c(       int  *len,      // (out)
 				  const int   fid,      // (in)
 				  const char *dimname); // (in)
