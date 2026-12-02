@@ -2491,6 +2491,200 @@ contains
 
    end subroutine MP_sdm_mkinit_id
 
+   !> The aerosol of the initial SDs (namelist PARAM_ATMOS_PHY_MP_SDM_aerosol): sets aslmw, aslion and aslrho,
+   !> returns the parameters of the 2-mode log-normal distribution of ammonium sulfate, the parameter alpha of the
+   !> proposal distribution of the aerosol radius (MP_sdm_aerosol_tables; 1: uniform in log r), the points of its
+   !> tables and the rounding of the multiplicities
+   subroutine MP_sdm_aerosol_setup( alpha, nmesh, rounding_mode, &
+                                    n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, sgm2_amsul, &
+                                    rmax_amsul, rmin_amsul )
+      use scale_prc, only: &
+         PRC_abort
+      use m_sdm_common, only: &
+         mass_amsul, &
+         ion_amsul, &
+         rho_amsul, &
+         n1_amsul_zanten, &
+         n2_amsul_zanten, &
+         rb1_amsul_zanten, &
+         rb2_amsul_zanten, &
+         sgm1_amsul_zanten, &
+         sgm2_amsul_zanten, &
+         rmax_amsul_zanten, &
+         rmin_amsul_zanten
+      real(DP),               intent(out) :: alpha  ! proposal distribution: 0 that of the aerosol, 1 uniform in log r
+      integer,                intent(out) :: nmesh  ! points of the tables of the proposal distribution
+      character(len=H_SHORT), intent(out) :: rounding_mode ! nearest or stochastic
+      real(DP),               intent(out) :: n1_amsul, n2_amsul      !! [1/m3]
+      real(DP),               intent(out) :: rb1_amsul, rb2_amsul    !! [m]
+      real(DP),               intent(out) :: sgm1_amsul, sgm2_amsul  !! [-]
+      real(DP),               intent(out) :: rmax_amsul, rmin_amsul  !! [m]
+
+      integer :: ierr
+
+      NAMELIST / PARAM_ATMOS_PHY_MP_SDM_aerosol / &
+         aerosol_type, &
+         alpha, &
+         nmesh, &
+         rounding_mode, &
+         n1, &
+         n2, &
+         rb1, &
+         rb2, &
+         sgm1, &
+         sgm2, &
+         rmax, &
+         rmin, &
+         mass, &
+         ion, &
+         rho
+
+      alpha = 1.0_DP
+      nmesh = 1001
+      rounding_mode = "nearest"
+
+      !--- read namelist
+      rewind(IO_FID_CONF)
+      read(IO_FID_CONF,nml=PARAM_ATMOS_PHY_MP_SDM_aerosol,iostat=ierr)
+      if( ierr < 0 ) then !--- missing
+         LOG_INFO("MP_sdm_mkinit",*) 'Not found namelist. Default used.'
+      elseif( ierr > 0 ) then !--- fatal error
+         LOG_ERROR("MP_sdm_mkinit",*) 'Not appropriate names in namelist PARAM_ATMOS_PHY_MP_SDM_aerosol. Check!'
+         call PRC_abort
+      endif
+      LOG_NML(PARAM_ATMOS_PHY_MP_SDM_aerosol)
+
+      if( alpha < 0.0_DP .or. alpha > 1.0_DP .or. nmesh < 2 ) then
+         LOG_ERROR("MP_sdm_mkinit",*) 'alpha must be in [0, 1] and nmesh at least 2 (PARAM_ATMOS_PHY_MP_SDM_aerosol)'
+         call PRC_abort
+      endif
+
+      if( aerosol_type == "VZ2011" ) then
+
+         aslmw(1) = mass_amsul
+         aslion(1) = ion_amsul
+         aslrho(1) = rho_amsul
+
+         n1_amsul   = n1_amsul_zanten
+         n2_amsul   = n2_amsul_zanten
+         rb1_amsul  = rb1_amsul_zanten
+         rb2_amsul  = rb2_amsul_zanten
+         sgm1_amsul = sgm1_amsul_zanten
+         sgm2_amsul = sgm2_amsul_zanten
+         rmax_amsul = rmax_amsul_zanten
+         rmin_amsul = rmin_amsul_zanten
+
+      elseif( aerosol_type == "USER" ) then
+
+         aslmw(1) = mass
+         aslion(1) = ion
+         aslrho(1) = rho
+
+         n1_amsul   = n1
+         n2_amsul   = n2
+         rb1_amsul  = rb1
+         rb2_amsul  = rb2
+         sgm1_amsul = sgm1
+         sgm2_amsul = sgm2
+         rmax_amsul = rmax
+         rmin_amsul = rmin
+
+      endif
+
+      return
+   end subroutine MP_sdm_aerosol_setup
+
+   !> The proposal distribution of the aerosol radius for alpha < 1 (Matsushima et al., 2023, Sect. 3.2): the
+   !> Wasserstein barycenter of the 2-mode log-normal distribution in log r (truncated to [rmin, rmax]) and the
+   !> uniform distribution with the weights 1 - alpha and alpha, whose quantile function is the same combination
+   !> of their quantile functions. On nmesh points x of log r: cdf, its
+   !> cumulative distribution, and dist, its density (alpha = 0: the log-normal density divided by n1 + n2).
+   !> The CDF of the log-normal distribution comes from erf; the density is its derivative with respect to the
+   !> quantile of the proposal distribution (second order, first order at the ends), both interpolated linearly
+   !> to x as in the supplement of the paper (Note_on_new_initialization.ipynb).
+   subroutine MP_sdm_aerosol_tables( alpha, nmesh, n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, &
+                                     sgm2_amsul, rmax_amsul, rmin_amsul, x, cdf, dist )
+      use m_sdm_common, only: &
+         one_pi
+      real(DP), intent(in)  :: alpha
+      integer,  intent(in)  :: nmesh
+      real(DP), intent(in)  :: n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, sgm2_amsul
+      real(DP), intent(in)  :: rmax_amsul, rmin_amsul
+      real(DP), intent(out) :: x(nmesh), cdf(nmesh), dist(nmesh)
+
+      real(DP) :: xmin, xmax, m1, m2, ls1, ls2, fmin, fmax, s, t, slope, pi
+      real(DP) :: f(nmesh), q(nmesh), fq(nmesh)
+      integer  :: k, l
+
+      xmin = log(rmin_amsul)
+      xmax = log(rmax_amsul)
+      m1  = log(rb1_amsul)
+      m2  = log(rb2_amsul)
+      ls1 = log(sgm1_amsul)
+      ls2 = log(sgm2_amsul)
+      pi  = ONE_PI
+      do k = 1, nmesh
+         x(k) = (k-1) / real(nmesh-1, DP) * (log(rmax_amsul)-log(rmin_amsul)) + log(rmin_amsul)
+      enddo
+
+      ! CDF of the log-normal distribution on [xmin, xmax]
+      fmin = lognormal_cdf( xmin )
+      fmax = lognormal_cdf( xmax )
+      do k = 1, nmesh
+         f(k) = ( lognormal_cdf( x(k) ) - fmin ) / ( fmax - fmin )
+      enddo
+
+      if( alpha == 0.0_DP ) then
+         cdf(:) = f(:)
+         do k = 1, nmesh
+            dist(k) = ( n1_amsul * exp( - ( x(k) - m1 )**2 / (2.0_DP * ls1**2) ) / (sqrt(2.0_DP*pi)*ls1) &
+                      + n2_amsul * exp( - ( x(k) - m2 )**2 / (2.0_DP * ls2**2) ) / (sqrt(2.0_DP*pi)*ls2) ) &
+                    / (n1_amsul+n2_amsul)
+         enddo
+         return
+      endif
+
+      ! the quantile of the proposal distribution at the levels f
+      do k = 1, nmesh
+         q(k) = (1.0_DP-alpha)*x(k) + alpha * ( xmin + f(k)*(xmax-xmin) )
+      enddo
+      ! df/dq
+      do k = 2, nmesh-1
+         t = q(k+1) - q(k)
+         s = q(k) - q(k-1)
+         fq(k) = ( s*s*f(k+1) + (t*t-s*s)*f(k) - t*t*f(k-1) ) / (s*t*(s+t))
+      enddo
+      fq(1)     = ( f(2) - f(1) ) / ( q(2) - q(1) )
+      fq(nmesh) = ( f(nmesh) - f(nmesh-1) ) / ( q(nmesh) - q(nmesh-1) )
+      ! at the points x (q increases; the end values beyond its range)
+      l = 1
+      do k = 1, nmesh
+         if( x(k) <= q(1) ) then
+            cdf(k)  = f(1)
+            dist(k) = fq(1)
+         elseif( x(k) >= q(nmesh) ) then
+            cdf(k)  = f(nmesh)
+            dist(k) = fq(nmesh)
+         else
+            do while( q(l+1) <= x(k) )
+               l = l + 1
+            enddo
+            slope   = ( f(l+1) - f(l) ) / ( q(l+1) - q(l) )
+            cdf(k)  = slope * ( x(k) - q(l) ) + f(l)
+            slope   = ( fq(l+1) - fq(l) ) / ( q(l+1) - q(l) )
+            dist(k) = slope * ( x(k) - q(l) ) + fq(l)
+         endif
+      enddo
+
+      return
+   contains
+      real(DP) function lognormal_cdf( y )
+         real(DP), intent(in) :: y
+         lognormal_cdf = ( 0.5_DP*(1.0_DP+erf((y-m1)/(sqrt(2.0_DP)*ls1)))*n1_amsul &
+                         + 0.5_DP*(1.0_DP+erf((y-m2)/(sqrt(2.0_DP)*ls2)))*n2_amsul ) / (n1_amsul+n2_amsul)
+      end function lognormal_cdf
+   end subroutine MP_sdm_aerosol_tables
+
    subroutine MP_sdm_mkinit_attribute( &
       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
       DENS, RHOT, QV, &
@@ -2577,7 +2771,7 @@ contains
       real(DP)  :: rmax_nacl
       real(DP)  :: rmin_amsul
       real(DP)  :: rmin_nacl
-      character(len=H_SHORT) :: rounding_mode = "nearest" ! nearest or stochastic
+      character(len=H_SHORT) :: rounding_mode ! nearest or stochastic
 
       ! factorization
       integer(DP) :: fac_aero
@@ -2599,88 +2793,23 @@ contains
       real(RP) :: DENSB(KS2:KE2)
       real(RP) :: DENS50
 
-      ! read from file
-      logical :: read_from_datafile = .false.
-      character(len=H_MID) :: filename_cdf = ""
-      !character(len=H_MID) :: filename_icdf = ""
-      character(len=H_MID) :: filename_dist = ""
+      ! proposal distribution of the aerosol radius (MP_sdm_aerosol_tables)
+      real(DP) :: sd_alpha ! 1: uniform in log r
       integer :: nmesh  ! number of meshes in lookup tables
-      integer :: nal   ! number of tables
-      integer :: index ! index for tables
-      real(DP), allocatable :: x(:), dist(:,:)
-      real(DP), allocatable :: dcdf(:,:) ! z(:), icdf(:,:)
-      integer :: l, fid
+      real(DP), allocatable :: x(:), dist(:)
+      real(DP), allocatable :: dcdf(:)
+      integer :: l
       integer :: m, m1, m2
       real(DP) :: val, alpha, r
       integer(DP), allocatable :: seeds(:)
 
-      NAMELIST / PARAM_ATMOS_PHY_MP_SDM_aerosol / &
-         aerosol_type, &
-         read_from_datafile, &
-         filename_dist, &
-         filename_cdf, &
-         !filename_icdf, &
-         nmesh, nal, &
-         index, &
-         rounding_mode, &
-         n1, &
-         n2, &
-         rb1, &
-         rb2, &
-         sgm1, &
-         sgm2, &
-         rmax, &
-         rmin, &
-         mass, &
-         ion, &
-         rho
-
       !---------------------------------------------------------------------
 
-      !--- read namelist
-      rewind(IO_FID_CONF)
-      read(IO_FID_CONF,nml=PARAM_ATMOS_PHY_MP_SDM_aerosol,iostat=ierr)
-      if( ierr < 0 ) then !--- missing
-         LOG_INFO("MP_sdm_mkinit",*) 'Not found namelist. Default used.'
-      elseif( ierr > 0 ) then !--- fatal error
-         LOG_ERROR("MP_sdm_mkinit",*) 'Not appropriate names in namelist PARAM_ATMOS_PHY_MP_SDM_aerosol. Check!'
-         call PRC_abort
-      endif
-      LOG_NML(PARAM_ATMOS_PHY_MP_SDM_aerosol)
+      call MP_sdm_aerosol_setup( sd_alpha, nmesh, rounding_mode, &
+                                 n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, sgm2_amsul, &
+                                 rmax_amsul, rmin_amsul )
 
       fac_aero  = 10_8**12 ! [g to pg]
-
-      if( aerosol_type == "VZ2011" ) then
-
-         aslmw(1) = mass_amsul
-         aslion(1) = ion_amsul
-         aslrho(1) = rho_amsul
-
-         n1_amsul   = n1_amsul_zanten
-         n2_amsul   = n2_amsul_zanten
-         rb1_amsul  = rb1_amsul_zanten
-         rb2_amsul  = rb2_amsul_zanten
-         sgm1_amsul = sgm1_amsul_zanten
-         sgm2_amsul = sgm2_amsul_zanten
-         rmax_amsul = rmax_amsul_zanten
-         rmin_amsul = rmin_amsul_zanten
-
-      elseif( aerosol_type == "USER" ) then
-
-         aslmw(1) = mass
-         aslion(1) = ion
-         aslrho(1) = rho
-
-         n1_amsul   = n1
-         n2_amsul   = n2
-         rb1_amsul  = rb1
-         rb2_amsul  = rb2
-         sgm1_amsul = sgm1
-         sgm2_amsul = sgm2
-         rmax_amsul = rmax
-         rmin_amsul = rmin
-
-      endif
 
       CDF(1:KS-1) = 0
       do k = KS, KE
@@ -2717,48 +2846,11 @@ contains
          call QRANDOM_set_seed(4_8,2_8**32,seeds)
       endif
 
-      if( read_from_datafile ) then
+      if( sd_alpha < 1.0_DP ) then
 
-         allocate( x(nmesh) )
-         !allocate( z(0:nmesh) )
-
-         allocate( dist(nmesh, nal) )
-         allocate( dcdf(nmesh, nal) )
-         !allocate( icdf(0:nmesh, nal) )
-
-         do i = 1, nmesh
-!!$            x(i) = (i+0.5d0) / real(nmesh, DP) * (log(rmax_amsul)-log(rmin_amsul)) + log(rmin_amsul)
-            x(i) = (i-1) / real(nmesh-1, DP) * (log(rmax_amsul)-log(rmin_amsul)) + log(rmin_amsul)
-         enddo
-
-         if( PRC_IsMaster ) then
-            fid =  IO_get_available_fid()
-            open(unit=fid, file=filename_dist,form='unformatted',access='stream')
-            read(fid) dist
-            close(fid)
-         endif
-         call MPI_Bcast(dist, nmesh*nal, MPI_REAL8, PRC_masterrank, PRC_LOCAL_COMM_WORLD, ierr)
-
-!!$         do i = 0, nmesh
-!!$            z(i) = i / real(nmesh, DP)
-!!$         enddo
-
-         if( PRC_IsMaster ) then
-            fid =  IO_get_available_fid()
-            open(unit=fid, file=filename_cdf,form='unformatted',access='stream')
-            read(fid) dcdf
-            close(fid)
-         endif
-         call MPI_Bcast(dcdf, nmesh*nal, MPI_REAL8, PRC_masterrank, PRC_LOCAL_COMM_WORLD, ierr)
-
-!!$         if( PRC_IsMaster ) then
-!!$            fid =  IO_get_available_fid()
-!!$            open(unit=fid, file=filename_icdf,form='unformatted',access='stream')
-!!$            read(fid) icdf
-!!$            close(fid)
-!!$         endif
-!!$         call MPI_Bcast(icdf, (nmesh+1)*nal, MPI_REAL8, PRC_masterrank, PRC_LOCAL_COMM_WORLD, ierr)
-
+         allocate( x(nmesh), dcdf(nmesh), dist(nmesh) )
+         call MP_sdm_aerosol_tables( sd_alpha, nmesh, n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, &
+                                     sgm2_amsul, rmax_amsul, rmin_amsul, x, dcdf, dist )
 
          !### Aerosol mass, muliplicity ###!
          sdn_max(:) = 0.0_DP
@@ -2809,7 +2901,7 @@ contains
                m2 = nmesh
                do m = 1, ceiling(log(real(nmesh))/log(2.0))
                   l = int(m1+(m2-m1)/2)
-                  if( sd_dtmp1(j-sst_t+1,i) >= dcdf(l,index) ) then
+                  if( sd_dtmp1(j-sst_t+1,i) >= dcdf(l) ) then
                      m1 = l
                   else
                      m2 = l
@@ -2818,23 +2910,8 @@ contains
                l = m1
 
                ! linear interpolation
-               alpha = (sd_dtmp1(j-sst_t+1,i)-dcdf(l,index))/(dcdf(l+1,index)-dcdf(l,index))
+               alpha = (sd_dtmp1(j-sst_t+1,i)-dcdf(l))/(dcdf(l+1)-dcdf(l))
                val =  (1.0_DP - alpha)*x(l) + alpha*x(l+1)
-
-!!$               ! inverse transform sampling to generate random numbers from proposal distribution
-!!$               r = sd_dtmp1(j-sst_t+1,i)
-!!$               ! search index
-!!$               l = int( r * nmesh )
-!!$               ! linear interpolation
-!!$               if( l<0 ) then
-!!$                  l = 0
-!!$                  val = icdf(l,index)
-!!$               elseif(l>=nmesh ) then
-!!$                  val = icdf(nmesh,index)
-!!$               else
-!!$                  alpha = (r-z(l))/(z(l+1)-z(l))
-!!$                  val =  (1.0_DP - alpha)*icdf(l,index) + alpha*icdf(l+1,index)
-!!$               endif
 
                ! transform to dry radius
                dry_r = exp(val)
@@ -2859,23 +2936,14 @@ contains
 
                !! proposal distribution
                r = val
-               ! search index
-               l = int( ( r - log(rmin_amsul) ) * nmesh / (log(rmax_amsul)-log(rmin_amsul)) ) + 1
-!!$               l = int( ( r - log(rmin_amsul) ) * nmesh / (log(rmax_amsul)-log(rmin_amsul)) - 0.5d0 )
-!!$               ! linear interpolation
-!!$               if( l<1 ) then
-!!$                  l = 1
-!!$                  val = dist(l,index)
-!!$               elseif(l>=nmesh ) then
-!!$                  val = dist(nmesh,index)
-!!$               else
+               ! search index: the interval of x that holds r
+               l = min( int( ( r - log(rmin_amsul) ) * (nmesh-1) / (log(rmax_amsul)-log(rmin_amsul)) ) + 1, nmesh-1 )
                alpha = (r-x(l))/(x(l+1)-x(l))
-               val =  (1.0_DP -alpha)*dist(l,index) + alpha*dist(l+1,index)
-!!$               endif
+               val =  (1.0_DP -alpha)*dist(l) + alpha*dist(l+1)
                delta2 = val
 
-               if(index==1) then
-                  delta2 = n0/(n1+n2)
+               if( sd_alpha == 0.0_DP ) then
+                  delta2 = n0/(n1_amsul+n2_amsul)
                endif
 
                !! muliplicity ( weight )
@@ -2920,7 +2988,6 @@ contains
          end do
 
          deallocate( x, dcdf, dist )
-         !deallocate( x, z, icdf, dist )
 
       else
 
