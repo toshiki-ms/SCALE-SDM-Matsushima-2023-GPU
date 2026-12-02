@@ -1,13 +1,12 @@
 // GPU (CUDA C) implementation of the super-droplet method in SCALE-RM.
-// Data layout, step order and validation are described in DESIGN.md.
 //
 // Positions: every super-droplet (SD) stores the 0-based linear index of its cell in the
-// full SDM grid array (k + KA*(i + IA*j), halo included) and its position relative to the
-// lower corner of that cell in fixed-point units of 2^-21 cell, the same quantisation as
-// QGRID in the CPU version. The cell is the one at the start of the step: motion changes
-// only the relative position, which may then leave [0, 2^21); the cell is updated when the
-// SDs are sorted at the end of the step (as in the CPU version, where idx is updated in
-// sdm_boundary).
+// full SDM grid array (k + KA*(i + IA*j), halo included), the index of that cell in its block
+// (lcell), and its position relative to the lower corner of the cell in fixed-point units of
+// 2^-21 cell, the same quantisation as QGRID in the CPU version. The cell is the one at the start
+// of the step: motion changes only the relative position, which may then leave [0, 2^21); the cell
+// is updated in the boundary step at the end of the step (as in the CPU version, where idx is updated
+// in sdm_boundary).
 //
 // Grid fields: the interface takes device addresses of full SDM-grid arrays (Fortran order,
 // passed with OpenACC host_data use_device), except where a function says otherwise. The device
@@ -15,9 +14,17 @@
 // without waiting, so the OpenACC code before and after is ordered with it on the device. Only the
 // functions that hand values to the host (output, check mode, totals, the MPI exchange) wait.
 //
-// SD count: S.num is an upper bound kept on the host; the SDs that are alive are [0, *S.nlive)
-// (device scalar, set by every sort). SDs that left the domain or merged stay behind as empty
-// entries (n = 0) until the host next needs the count (output or MPI exchange).
+// Layout (Matsushima et al. 2023, Sects. 3.3.1, 3.3.4 and 3.3.5): the interior cells are divided
+// into blocks of bz x bx x by cells (4 x 4 x 4 by default), and the SDs of a block are kept in its own
+// segment of slots [bseg[b], bseg[b] + bcap[b]), the live ones in [bseg[b], bseg[b] + bcnt[b]) and the
+// other slots empty (n = 0). At the end of a step only the SDs that leave their block (to a
+// neighbouring block, another process, the ground, or removed) are moved: they go to the free slots
+// of their new block, and the last SDs of a block that lost more than it gained fill its holes. The SDs
+// that stay are not moved, and the SDs of a block are not sorted by cell every step: the kernels per
+// block keep the sums of its cells in shared memory (liquid water, cloud flags), and an index (ord)
+// lists the slots of a block by cell where the SDs of a cell are needed together (coalescence, only
+// in the blocks with coalescence, and output). Every kDefragSteps steps the SDs of every block are
+// rewritten in cell order.
 
 #include <cub/device/device_partition.cuh>
 #include <cub/device/device_radix_sort.cuh>
@@ -33,8 +40,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <sched.h>
@@ -86,69 +95,101 @@ struct MotionFields {
 };
 constexpr int kVtCoefs = 8;
 
+// An SD that leaves its block, between the motion and the boundary step (staged) and in the exchange with
+// other processes: the cell (full-grid index after the motion), the position in it and the attributes.
+struct Mover {
+  int32_t cell, src;             // src: check mode only (origin in the CPU block layout)
+  uint64_t pos;
+  int64_t n;
+  float r, asl;
+  int32_t id, irank, prank, pad; // tracking numbers (zero without tracking)
+};
+
 struct State {
   bool ready = false;
   Grid g{};
-  int cap = 0;    // SD capacity of the device arrays
+  int cap = 0;    // SD slots on the device (all block segments)
   int slots = 0;  // SD slots of the CPU arrays (sdm_gpu_store_blocks clears the unused ones)
   bool check = false;  // keep the source of every SD (src)
-  int num = 0;   // SDs held on the device (upper bound; the live ones are [0, *nlive))
-  int32_t *nlive = nullptr;      // device scalar: number of live SDs (sorted to the front)
+  int num = 0;   // = cap: host loops over all slots (the empty ones have n = 0)
   cudaStream_t stream = 0;       // stream of the OpenACC queue (sdm_gpu_set_stream)
-  // SD attributes
+  // blocks: bz x bx x by cells (ncb <= kMaxBlockCells), nbz x nbx x nby of them, b = bk + nbz*(bi + nbx*bj)
+  int bz = 0, bx = 0, by = 0, ncb = 0, nbz = 0, nbx = 0, nby = 0, nb = 0;
+  int32_t *bseg = nullptr;       // first slot of every block (nb + 1)
+  int32_t *bcap = nullptr;       // slots of every block
+  int32_t *bcnt = nullptr;       // live SDs of every block
+  int32_t *bnew = nullptr;       // their number after the boundary step (work)
+  int32_t *lstart = nullptr;     // per block: the range of its movers in the mover list (2 nb, work)
+  int max_bcap = 0;              // largest bcap at the load (launch sizes; the last chunk takes the rest)
+  int cmax = 0;                  // most slots a block may get (relayout; shared memory of k_block_permute)
+  int32_t *nseg = nullptr;       // the new segments of a relayout (nb + 1, work)
+  int32_t *ncap = nullptr;       // their slots (nb, work)
+  int32_t *rl = nullptr;         // [0]: a relayout in this step, [1]: the blocks k_block_order takes then (nb or 0)
+  std::vector<int32_t> h_bbuf;   // the density-proportional buffer of every block (sdm_gpu_set_buffer)
+  int32_t *bbuf = nullptr;       // its device copy (nb)
+  int fixed = 0;                 // the fixed free slots of every block (block_slots), set at the load
+  int32_t *cblk = nullptr;       // per cell of the full grid: its block, or -1 outside the interior
+  int32_t *clocal = nullptr;     // per cell: its index in the block
+  int32_t *bcell = nullptr;      // per block and index (nb * ncb): the full-grid cell, or -1
+  // SD attributes (cap slots)
   int32_t *cell = nullptr;
   uint64_t *pos = nullptr;       // fractions in the cell (pack_pos)
   int64_t *n = nullptr;
   float *r = nullptr, *asl = nullptr;
   // tracking numbers (SDM_FLAG_tracking; nullptr when off): sdtrackid%id, %irank, %prank
   int32_t *tid = nullptr, *tir = nullptr, *tpr = nullptr;
-  std::vector<int> store_slot;   // CPU slot (0-based) of every device SD in the last store_blocks
+  int32_t *src = nullptr;        // check mode only (else nullptr): index in src_index/src_block of each SD
+  std::vector<int> store_slot;   // CPU slot (0-based) of every device slot in the last store_blocks
+  std::vector<int> load_src;     // load index (src_index) of every device slot after sdm_gpu_load_blocks, -1: empty
   float *r_old = nullptr;        // radius before the last condensation step (sdm_gpu_condensation swaps it with r)
   int32_t *cell_new = nullptr;   // cells after the motion of the step (valid while cells_moved)
+  // the cell of every SD as its index in the block (paper Sect. 3.3.2: the information of the block is not
+  // kept per SD), before and after the motion; read by the kernels per block instead of cell
+  uint8_t *lcell = nullptr, *lcell_new = nullptr;
   bool cells_moved = false;      // sdm_gpu_motion ran since the last boundary step
-  bool motion_keys = false;      // key_in holds the sort keys written by k_motion (no sort since)
-  bool motion_key_flags = false; // those keys carry kMovedBit (sort_moved)
   bool wrap_x = false, wrap_y = false;  // the wraps of the last sdm_gpu_motion
-  int32_t *src = nullptr;        // check mode only (else nullptr, not moved): slot in src_index/src_block of each SD
-  // sorting work
-  int32_t *key_tmp = nullptr, *perm = nullptr, *perm_tmp = nullptr;
-  int iota_n = 0;                // perm_tmp[0:iota_n) holds 0, 1, ... (sort values, not modified by cub)
-  // sort from the previous order (sort_moved): valid while cell_start describes the current SD order
-  bool order_known = false;
-  int32_t *msum = nullptr;       // work (max(capacity, nkeys) + 1): flagged places before the key starts (sort_moved), upper-face list (exchange)
-  int32_t *mstart = nullptr;     // start of every key in the sorted movers (nkeys + 1)
-  int32_t *start_new = nullptr;  // counts per key, then the new cell_start (nkeys + 1)
-  int32_t *stay = nullptr, *lower = nullptr;  // per key: SDs that keep it; movers from smaller indices
+  uint8_t *mflag = nullptr;      // per slot: the SD leaves its block (k_motion) or was removed (k_coalescence)
+  // the slots of every block by cell (k_block_order): ord[cstart[c], cend[c]) are the slots of cell c
+  int32_t *ord = nullptr;
+  int32_t *cstart = nullptr, *cend = nullptr;  // per cell of the full grid (0, 0 outside the interior)
+  bool ord_valid = false;        // ord describes the current cells of the SDs
+  int64_t steps = 0;             // microphysics steps since the initial time (sdm_gpu_coalescence_setup, defrag_blocks)
+  // movers of the boundary step: their slots (in slot order), staged copies with their keys
+  int32_t *sel = nullptr;        // work (cap): mover slots, selected SDs of the SD history
+  int32_t *nsel = nullptr;       // device counts: [0] movers (or selected SDs), [2], [3] the faces of the exchange
   int32_t *h_nm = nullptr;       // numbers read on the host (pinned, 2)
-  // exchange with other processes (exchange): only the SDs of the cells next to the faces can leave
-  int32_t *cand = nullptr;       // candidates to leave, in their order
-  int32_t *edge_off = nullptr;   // SDs per edge cell, then their offsets in cand
+  Mover *stage = nullptr;        // staged movers, then the SDs received from other processes
+  int32_t *skey = nullptr, *skey_sorted = nullptr, *sidx = nullptr, *sidx_sorted = nullptr;
+  int32_t *slo = nullptr, *shi = nullptr;  // stage entries that leave through the lower/upper face
+  int stage_cap = 0;
+  int32_t *kstart = nullptr;     // starts of the keys in the sorted stage (nkeys + 1)
+  int32_t *flags = nullptr;      // device: problems of this step (Flag)
+  int32_t *h_flags = nullptr;    // pinned copies of the flags of two steps (2 * kNumFlags)
+  cudaEvent_t flag_ev[2] = {};   // their copies done
+  bool flag_pending[2] = {false, false};
+  int flag_slot = 0;
+  std::vector<int32_t> h_cblk, h_clocal;  // host copies of cblk and clocal (build_layout)
   unsigned *far = nullptr;       // SDs that crossed a face from a cell not next to it (error)
-  int32_t *cell_start = nullptr;  // per sort key (size+1)
   void *cub_tmp = nullptr;
   size_t cub_bytes = 0;
-  void *alt[12] = {};            // second buffers of the attributes (permute_all)
   // condensation outputs per cell
   double *rhow_old = nullptr, *rhow_new = nullptr;
   double *ivolume = nullptr;     // inverse cell volume (copy, sdm_gpu_set_grid)
   // coalescence
   float *ecoll = nullptr;        // collision efficiency table ecoll_t(22,0:16), Fortran order
-  int32_t *pair = nullptr;       // random permutation of the SDs within each cell (local index)
+  int32_t *pair = nullptr;       // random permutation of the SDs within each cell (local index), by ord place
   unsigned long long *events = nullptr;  // number of pairs that coalesced (diagnostic)
-  int32_t *coal_flag = nullptr;  // per cell: coalescence this step (k_coal_flags)
+  int32_t *coal_flag = nullptr;  // per cell: coalescence this step (k_block_flags)
   int32_t *coal_cells = nullptr; // the flagged cells, in order
   int32_t *coal_n = nullptr;     // their number (device scalar)
+  int32_t *bflag = nullptr;      // per block: a cell of it coalesces this step
+  int32_t *blist = nullptr;      // those blocks (nb), their number in coal_n + 1
   uint32_t seed = 0;             // Philox key
   uint32_t coal_step = 0;        // Philox key: coalescence call counter
   uint32_t rank = 0;             // Philox counter word: MPI rank
-  bool sorted = false;           // SDs sorted by cell and cell_start valid
   // boundary exchange
-  int32_t *key_in = nullptr;     // sort keys (work)
-  int32_t *sel = nullptr;        // selected SD indices (work)
-  int32_t *nsel = nullptr;       // number of selected SDs (device, 2: the two faces of the exchange)
   void *pack_send = nullptr, *pack_recv = nullptr;  // packed SDs (device)
   int send_cap = 0, recv_cap = 0;  // capacity of the pack buffers (SDs)
-  bool key_flags = false;        // the keys of this boundary step carry kMovedBit (sort_moved)
   double *prec = nullptr;        // precipitation per column (device, IA*JA)
   double *iarea = nullptr;       // inverse column area (device, IA*JA)
   // grid work
@@ -159,7 +200,8 @@ struct State {
   std::vector<int64_t> blk_z0, blk_x0, blk_y0;  // block-centre origin, fixed-point units
   // SD history (sdm_gpu_history_sds)
   int32_t *hist_blk = nullptr;   // ksba, isba, jsba of the CPU blocks (3 * hist_nb)
-  int hist_nb = 0;
+  int32_t *hist_key = nullptr, *hist_key_sorted = nullptr, *hist_idx = nullptr, *hist_start = nullptr;
+  int hist_nb = 0, hist_cap = 0;
   void *hist_stage = nullptr;    // output chunk on the device (kHistChunk SDs)
 };
 State S;
@@ -278,20 +320,18 @@ __global__ void k_scale_fields(int64_t ncell, MotionInputs f, double dt, double 
 // Floor division by the cell size for fixed-point coordinates (arithmetic shift).
 __device__ inline int64_t cell_of(int64_t q) { return q >> kShiftBits; }
 
-// Sort key of an SD in cell c (KA-fastest full-array index) with multiplicity ns: the interior cell;
-// ncell + column below the bottom (precipitation); ncell + IA*JA for removed SDs (above the top or
-// merged).
-// For sort_moved the key carries in its sign bit whether it differs from the key of the last sort
-// (the keys are below 2^31); without sort_moved (a full sort) the bit is not set.
-constexpr int32_t kMovedBit = INT32_MIN;
-__device__ __forceinline__ int32_t key_moved(int32_t kk, bool moved) { return moved ? (kk | kMovedBit) : kk; }
-
-__device__ __forceinline__ int32_t sort_key(const Grid& g, int64_t c, int64_t ns) {
-  const int64_t nc = g.size(), ncol = int64_t(g.IA) * g.JA;
+// Destination key of an SD that leaves its block, from its cell after the motion (KA-fastest full-array
+// index c) and its multiplicity ns: its new block b in [0, nb); nb + column (i + IA*j) below the bottom
+// (precipitation); nb + IA*JA removed (above the top or merged); nb + IA*JA + 1 out of the interior through
+// a lateral face (exchange with another process).
+__device__ __forceinline__ int32_t dest_key(const Grid& g, const int32_t* __restrict__ cblk, int nb,
+                                           int64_t c, int64_t ns) {
+  const int64_t ncol = int64_t(g.IA) * g.JA;
   const int64_t k = c % g.KA, t = c / g.KA;
-  if (ns <= 0 || k > g.KE - 1) return int32_t(nc + ncol);
-  if (k < g.KS - 1) return int32_t(nc + t);  // t = i + IA*j
-  return int32_t(c);
+  if (ns <= 0 || k > g.KE - 1) return int32_t(nb + ncol);
+  if (k < g.KS - 1) return int32_t(nb + t);
+  const int b = cblk[c];
+  return b >= 0 ? b : int32_t(nb + ncol + 1);
 }
 __device__ inline float frac_of(int64_t q) {
   return float(q & (kQG - 1)) * (1.0f / float(kQG));
@@ -328,121 +368,103 @@ __device__ inline void interpolate(const Grid& g, const MotionFields& mf, int64_
   dz = (1.0f - sz) * c3 * sz + (1.0f - sz) * vzc0 + sz * vzc1;
 }
 
+// Problems found on the device, read by the host one step later (sdm_gpu_boundary): a block without
+// free slots, nearly full (the device rebuilds the layout in the same step; the host only reports it),
+// too many movers for the stage, an SD that moved beyond the neighbouring blocks, a relayout that did
+// not fit (more slots than allocated, or a block beyond cmax).
+enum Flag { kFlagFull = 0, kFlagNearlyFull = 1, kFlagStage = 2, kFlagFar = 3, kFlagLimit = 4, kNumFlags = 5 };
+
+// Kernels over the SDs of every block: grid (nb, chunks); CUDA block (b, q) takes the live SDs
+// [q * kChunk, (q + 1) * kChunk) of block b.
+constexpr int kChunk = 1024;
+struct BlockRange {
+  int s0, s1;  // slots [s0, s1)
+  __device__ BlockRange(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt) {
+    const int b = blockIdx.x;
+    const int first = bseg[b], cnt = bcnt[b];
+    s0 = first + int(blockIdx.y) * kChunk;
+    // the last chunk takes the rest: a relayout may give a block more slots than the grid had at the load
+    s1 = first + (blockIdx.y + 1 == gridDim.y ? cnt : min(cnt, int(blockIdx.y + 1) * kChunk));
+  }
+};
+
 // vt_coef (k_vterm_coefs; nullptr: no terminal velocity), r and vt_fac give the terminal
 // displacement of the SD. Ends with the boundary step of the positions: the new cell (cell_new;
 // cell keeps the cell before the step for the condensation and coalescence) and the fraction in
 // [0, 2^21), the periodic wrap in the directions in which the process is its own neighbour
 // (wrap_x, wrap_y), and, with far, the count of the SDs that left the interior across a lateral face
-// from a cell not next to it (the exchange looks for leaving SDs in the cells next to the faces
-// only). The live SDs have n > 0. Behind them cell_new copies cell.
-// Also writes the sort key of every SD as the boundary step would (k_boundary_local, k_normalize_keys):
-// the key of the new cell with n > 0 (k_coalescence rewrites the keys of the SDs it removes), with
-// flags kMovedBit where it differs from the cell of the last sort; behind the live SDs the key of the
-// removed SDs, moved before old_removed (the precipitation columns of the last sort).
-// Held to 40 registers (6 blocks of 256 threads per SM; a few spilled): 1.80 ms in the SCMS case, 1.92 ms
-// with 48 registers.
+// from a cell not next to it (the exchange takes the SDs that left from the cells next to the faces
+// only). An SD whose new cell is not in its block is flagged (mflag) for the boundary step.
+// Held to 40 registers (6 blocks of 256 threads per SM).
 __global__ void __launch_bounds__(256, 6)
-k_motion(Grid g, MotionFields mf, int num, const int32_t* __restrict__ nlive,
-                         const int32_t* __restrict__ cell, uint64_t* __restrict__ pos,
-                         const float* __restrict__ r, const float* __restrict__ vt_coef,
-                         float vt_fac, int32_t* __restrict__ cell_new, bool wrap_x, bool wrap_y,
-                         unsigned* __restrict__ far, int32_t* __restrict__ key,
-                         const int32_t* __restrict__ old_removed, bool flags) {
-  int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= num) return;
-  if (s >= *nlive) {
-    cell_new[s] = cell[s];
-    key[s] = key_moved(int32_t(g.size() + int64_t(g.IA) * g.JA), flags && s < *old_removed);
-    return;
-  }
-  const int c = cell[s];
-  const unsigned long long kij = mf.kij[c];
-  const int k = int(kij & 0xffff), i = int((kij >> 16) & 0xffffff), j = int(kij >> 40);
-  const uint64_t p0 = pos[s];
-  int64_t qz = int64_t(k) * kQG + pos_z(p0), qx = int64_t(i) * kQG + pos_x(p0), qy = int64_t(j) * kQG + pos_y(p0);
-  const float vt = vt_coef ? terminal_displacement(vt_coef + int64_t(c) * kVtCoefs, r[s], vt_fac) : 0.0f;
+k_motion(Grid g, MotionFields mf, const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+         const int32_t* __restrict__ cblk, const int32_t* __restrict__ cell, uint64_t* __restrict__ pos,
+         const float* __restrict__ r, const float* __restrict__ vt_coef, float vt_fac,
+         int32_t* __restrict__ cell_new, bool wrap_x, bool wrap_y, unsigned* __restrict__ far,
+         uint8_t* __restrict__ mflag, int nbz, int nbx, int nby, int32_t* __restrict__ flags,
+         const int32_t* __restrict__ clocal, uint8_t* __restrict__ lcell_new) {
+  const BlockRange br(bseg, bcnt);
+  const int home = blockIdx.x;
+  for (int s = br.s0 + threadIdx.x; s < br.s1; s += blockDim.x) {
+    const int c = cell[s];
+    const unsigned long long kij = mf.kij[c];
+    const int k = int(kij & 0xffff), i = int((kij >> 16) & 0xffffff), j = int(kij >> 40);
+    const uint64_t p0 = pos[s];
+    int64_t qz = int64_t(k) * kQG + pos_z(p0), qx = int64_t(i) * kQG + pos_x(p0), qy = int64_t(j) * kQG + pos_y(p0);
+    const float vt = vt_coef ? terminal_displacement(vt_coef + int64_t(c) * kVtCoefs, r[s], vt_fac) : 0.0f;
 
-  float dz, dx, dy;
-  interpolate(g, mf, qz, qx, qy, dz, dx, dy);
-  // vt is rounded on its own, as when it was read from memory: the subtraction must not be merged
-  // with its last multiplication into a multiply-add
-  int64_t mz = qz + int64_t(roundf(__fsub_rn(dz, vt) * 0.5f));
-  int64_t mx = qx + int64_t(roundf(dx * 0.5f));
-  int64_t my = qy + int64_t(roundf(dy * 0.5f));
-  interpolate(g, mf, mz, mx, my, dz, dx, dy);
-  qz += int64_t(roundf(__fsub_rn(dz, vt)));
-  qx += int64_t(roundf(dx));
-  qy += int64_t(roundf(dy));
+    float dz, dx, dy;
+    interpolate(g, mf, qz, qx, qy, dz, dx, dy);
+    // vt is rounded on its own, as when it was read from memory: the subtraction must not be merged
+    // with its last multiplication into a multiply-add
+    int64_t mz = qz + int64_t(roundf(__fsub_rn(dz, vt) * 0.5f));
+    int64_t mx = qx + int64_t(roundf(dx * 0.5f));
+    int64_t my = qy + int64_t(roundf(dy * 0.5f));
+    interpolate(g, mf, mz, mx, my, dz, dx, dy);
+    qz += int64_t(roundf(__fsub_rn(dz, vt)));
+    qx += int64_t(roundf(dx));
+    qy += int64_t(roundf(dy));
 
-  // in 32 bits: the positions in the full array are below 2^28 (the shift and the mask keep their
-  // meaning for negative values); the new cell from the old one and the change of the indices
-  const int q32z = int(qz), q32x = int(qx), q32y = int(qy);
-  const int kn = q32z >> kShiftBits, in = q32x >> kShiftBits, jn = q32y >> kShiftBits;
-  pos[s] = pack_pos(q32z & int(kQG - 1), q32x & int(kQG - 1), q32y & int(kQG - 1));
-  const bool outx = in < g.IS - 1 || in > g.IE - 1, outy = jn < g.JS - 1 || jn > g.JE - 1;
-  if (far && ((outx && i != g.IS - 1 && i != g.IE - 1) || (outy && j != g.JS - 1 && j != g.JE - 1)))
-    atomicAdd(far, 1u);
-  int di = in - i, dj = jn - j;
-  if (wrap_x && outx) di += in < g.IS - 1 ? g.IE - g.IS + 1 : -(g.IE - g.IS + 1);
-  if (wrap_y && outy) dj += jn < g.JS - 1 ? g.JE - g.JS + 1 : -(g.JE - g.JS + 1);
-  const int cn = c + (kn - k) + g.KA * (di + g.IA * dj);  // = lin(kn, i + di, j + dj)
-  cell_new[s] = cn;
-  // sort_key(g, cn, n > 0): kn is the vertical index of cn
-  int32_t kk = cn;
-  if (kn > g.KE - 1) kk = int32_t(g.size() + int64_t(g.IA) * g.JA);
-  else if (kn < g.KS - 1) kk = int32_t(g.size() + cn / g.KA);
-  key[s] = key_moved(kk, flags && kk != c);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Sorting by cell (stable radix sort of the cell index, then gather of every attribute).
-
-__global__ void k_iota(int num, int32_t* __restrict__ v) {
-  int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s < num) v[s] = s;
-}
-
-// All SD attributes permuted in one kernel: thread s reads perm[s] once and moves every attribute.
-constexpr int kMaxAttr = 12;
-struct PermArgs {
-  int na;
-  const void* in[kMaxAttr];
-  void* out[kMaxAttr];
-  int size[kMaxAttr];  // 4 or 8 bytes
-};
-
-__global__ void k_gather_all(int num, const int32_t* __restrict__ perm, const PermArgs t) {
-  const int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= num) return;
-  const int p = perm[s];
-  for (int m = 0; m < t.na; ++m) {
-    if (t.size[m] == 8) {
-      static_cast<int64_t*>(t.out[m])[s] = static_cast<const int64_t*>(t.in[m])[p];
-    } else {
-      static_cast<int32_t*>(t.out[m])[s] = static_cast<const int32_t*>(t.in[m])[p];
+    // in 32 bits: the positions in the full array are below 2^28 (the shift and the mask keep their
+    // meaning for negative values); the new cell from the old one and the change of the indices
+    const int q32z = int(qz), q32x = int(qx), q32y = int(qy);
+    const int kn = q32z >> kShiftBits, in = q32x >> kShiftBits, jn = q32y >> kShiftBits;
+    pos[s] = pack_pos(q32z & int(kQG - 1), q32x & int(kQG - 1), q32y & int(kQG - 1));
+    const bool outx = in < g.IS - 1 || in > g.IE - 1, outy = jn < g.JS - 1 || jn > g.JE - 1;
+    if (far && ((outx && i != g.IS - 1 && i != g.IE - 1) || (outy && j != g.JS - 1 && j != g.JE - 1)))
+      atomicAdd(far, 1u);
+    int di = in - i, dj = jn - j;
+    if (wrap_x && outx) di += in < g.IS - 1 ? g.IE - g.IS + 1 : -(g.IE - g.IS + 1);
+    if (wrap_y && outy) dj += jn < g.JS - 1 ? g.JE - g.JS + 1 : -(g.JE - g.JS + 1);
+    const int cn = c + (kn - k) + g.KA * (di + g.IA * dj);  // = lin(kn, i + di, j + dj)
+    cell_new[s] = cn;
+    lcell_new[s] = uint8_t(clocal[cn]);  // for an SD that leaves the block, set again in k_block_fill
+    if (cn == c) continue;
+    const int bd = cblk[cn];  // -1 outside the interior
+    if (bd == home) continue;
+    mflag[s] = 1;
+    if (bd >= 0) {  // into a block: one of the neighbours (k_block_fill looks there only)
+      const int dk = bd % nbz - home % nbz;
+      int di = (bd / nbz) % nbx - (home / nbz) % nbx, dj = bd / (nbz * nbx) - home / (nbz * nbx);
+      if (wrap_x && (di == nbx - 1 || di == 1 - nbx)) di = 1;
+      if (wrap_y && (dj == nby - 1 || dj == 1 - nby)) dj = 1;
+      if (dk < -1 || dk > 1 || di < -1 || di > 1 || dj < -1 || dj > 1) flags[kFlagFar] = 1;
     }
   }
 }
 
-// Start offsets of the keys 0..nkeys in the sorted keys: start[c] = first s with key[s] >= c (the
-// exclusive sum of the key counts). Thread s writes the keys between key[s-1] and key[s].
-__global__ void k_cell_start(int num, int64_t nkeys, const int32_t* __restrict__ key,
-                             int32_t* __restrict__ start) {
+__global__ void k_iota_from(int num, int first, int32_t* __restrict__ v) {
   const int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s > num) return;
-  const int64_t prev = s == 0 ? -1 : key[s - 1];
-  const int64_t cur = s == num ? nkeys : (int64_t(key[s]) < nkeys ? int64_t(key[s]) : nkeys);
-  for (int64_t c = prev + 1; c <= cur; ++c) start[c] = s;
+  if (s < num) v[s] = first + s;
 }
 
-// The same starts as k_cell_start, one thread per key by binary search: for a few sorted keys
-// (the movers of sort_moved) the keys between two entries are many, and one thread of
-// k_cell_start would write them all.
+// Start offsets of the keys 0..nkeys in sorted keys, one thread per key by binary search:
+// start[c] = the first s with min(key[s], nkeys) >= c.
 __global__ void k_key_starts(int num, int64_t nkeys, const int32_t* __restrict__ key,
                              int32_t* __restrict__ start) {
   const int64_t c = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
   if (c > nkeys) return;
-  int lo = 0, hi = num;  // the first s with min(key[s], nkeys) >= c
+  int lo = 0, hi = num;
   while (lo < hi) {
     const int mid = (lo + hi) >> 1;
     if ((int64_t(key[mid]) < nkeys ? int64_t(key[mid]) : nkeys) < c) lo = mid + 1;
@@ -451,113 +473,285 @@ __global__ void k_key_starts(int num, int64_t nkeys, const int32_t* __restrict__
   start[c] = lo;
 }
 
-// Sort from the previous order (sort_moved). The SDs are sorted by their old keys, whose segments
-// are os (cell_start of the last sort), and only a few change their key (movers, kMovedBit in the key). The
-// stable sort by the new key puts, for every key c, first the movers into c from smaller indices
-// (lower), then the SDs that keep c (stayers, in their order), then the movers from larger indices.
-// The movers alone are sorted by key (stable); ms are the starts of the keys among them.
+// ---------------------------------------------------------------------------------------------
+// The slots of a block by cell (paper Sect. 3.3.4: the attributes are not sorted, only the cell indices of
+// a block, and only where needed: the blocks with coalescence in a step, all blocks for output, a relayout).
+// One CUDA block per SDM block, or a smaller grid that loops over them (list: the blocks, nullptr for all;
+// nlist their number on the device, nullptr: the grid size). The SDs are
+// counted per cell, then ranked in tiles of 256 slots in slot order (the groups of equal cells of a warp by
+// match_any; stable), so that ord[cstart[c], cend[c]) lists the slots of cell c in slot order.
+constexpr int kMaxBlockCells = 256;
+constexpr int kOrderThreads = 256;
+constexpr int kOrderWarps = kOrderThreads / 32;
 
-__global__ void k_mover_keys(int nm, const int32_t* __restrict__ idx, const int32_t* __restrict__ key,
-                             int32_t* __restrict__ mkey) {
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j < nm) mkey[j] = key[idx[j]] & ~kMovedBit;
-}
-
-// The number of flagged places before place p, from the movers sel[0, nm) (the flagged places
-// below num, in increasing order) and the places from num on (all flagged).
-__device__ __forceinline__ int movers_before(const int32_t* __restrict__ sel, int nm, int num, int64_t p) {
-  int lo = 0, hi = nm;
-  while (lo < hi) {
-    const int mid = (lo + hi) >> 1;
-    if (sel[mid] < p) lo = mid + 1; else hi = mid;
+__global__ void __launch_bounds__(kOrderThreads)
+k_block_order(const int32_t* __restrict__ list, const int32_t* __restrict__ nlist,
+              const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+              const int32_t* __restrict__ bcell, int ncb, const uint8_t* __restrict__ lcell,
+              int32_t* __restrict__ ord, int32_t* __restrict__ cstart, int32_t* __restrict__ cend) {
+  __shared__ int cnt[kMaxBlockCells], base[kMaxBlockCells];
+  __shared__ int wcnt[kOrderWarps][kMaxBlockCells];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int nl = nlist ? *nlist : int(gridDim.x);
+  for (int i = blockIdx.x; i < nl; i += gridDim.x) {  // a smaller grid takes several blocks each
+    const int b = list ? list[i] : i;
+    const int first = bseg[b], count = bcnt[b];
+    for (int l = tid; l < kMaxBlockCells; l += kOrderThreads) {
+      cnt[l] = 0;
+      for (int w = 0; w < kOrderWarps; ++w) wcnt[w][l] = 0;
+    }
+    __syncthreads();
+    for (int q0 = 0; q0 < count; q0 += kOrderThreads) {  // one atomic per group of equal cells of a warp
+      const int q = q0 + tid;
+      const int l = q < count ? int(lcell[first + q]) : -1;
+      const unsigned peers = __match_any_sync(0xffffffffu, l);
+      if (l >= 0 && (peers & ((1u << lane) - 1u)) == 0) atomicAdd(&cnt[l], __popc(peers));
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int sum = 0;
+      for (int l = 0; l < ncb; ++l) { base[l] = sum; sum += cnt[l]; }
+    }
+    __syncthreads();
+    for (int l = tid; l < ncb; l += kOrderThreads) {
+      const int c = bcell[int64_t(b) * ncb + l];
+      if (c >= 0) { cstart[c] = first + base[l]; cend[c] = first + base[l] + cnt[l]; }
+    }
+    const unsigned lt = (1u << lane) - 1u;
+    for (int t0 = 0; t0 < count; t0 += kOrderThreads) {
+      const int q = t0 + tid;
+      const bool live = q < count;
+      const int s = first + q;
+      const int l = live ? int(lcell[s]) : -1;
+      const unsigned peers = __match_any_sync(0xffffffffu, l);
+      const int rank = __popc(peers & lt);
+      if (live && (peers & lt) == 0) wcnt[warp][l] = __popc(peers);
+      __syncthreads();
+      if (live) {
+        int off = base[l] + rank;
+        for (int w = 0; w < warp; ++w) off += wcnt[w][l];
+        ord[first + off] = s;
+      }
+      __syncthreads();
+      for (int m = tid; m < ncb; m += kOrderThreads) {
+        int add = 0;
+        for (int w = 0; w < kOrderWarps; ++w) { add += wcnt[w][m]; wcnt[w][m] = 0; }
+        base[m] += add;
+      }
+      __syncthreads();
+    }
+    __syncthreads();  // the shared counts before the next block
   }
-  return lo + int(p > num ? p - num : 0);
 }
 
-// mos[c] = flagged places before the old segment start os[c], c in [0, nkeys]
-__global__ void k_movers_before_keys(int64_t nkeys, const int32_t* __restrict__ os,
-                                     const int32_t* __restrict__ sel, int nm, int num,
-                                     int32_t* __restrict__ mos) {
-  const int64_t c = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
-  if (c <= nkeys) mos[c] = movers_before(sel, nm, num, os[c]);
+// The SDs of every block rewritten in the order of ord (by cell; paper Sect. 3.3.5: "the SD movement and
+// sorting with blocks as a key may cause defragmenting"; here every kDefragSteps steps): the SDs that change
+// their cell within a block stay in their slots, so the cells of a block mix in its slots over the steps,
+// which slows the kernels per cell and per chunk of slots. One CUDA block per SDM block, the attributes of
+// one size per launch through shared memory (count * size bytes, so that the 4- and 1-byte attributes run
+// with more CUDA blocks per SM).
+template <class T, int NA>
+__global__ void k_block_permute(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+                                const int32_t* __restrict__ ord, T* a0, T* a1, T* a2, T* a3, T* a4) {
+  extern __shared__ uint64_t permute_smem[];
+  T* sm = reinterpret_cast<T*>(permute_smem);
+  const int b = blockIdx.x;
+  const int first = bseg[b], count = bcnt[b];
+  T* const arr[5] = {a0, a1, a2, a3, a4};
+#pragma unroll
+  for (int m = 0; m < NA; ++m) {
+    T* a = arr[m];
+    if (!a) continue;  // uniform over the block
+    for (int q = threadIdx.x; q < count; q += blockDim.x) sm[q] = a[first + q];
+    __syncthreads();
+    for (int q = threadIdx.x; q < count; q += blockDim.x) a[first + q] = sm[ord[first + q] - first];
+    __syncthreads();
+  }
 }
 
-// mw[w] = flagged places before place 32 w (the first place of warp w of k_place_stayers)
-__global__ void k_movers_before_warps(int nwarp, const int32_t* __restrict__ sel, int nm, int num,
-                                      int32_t* __restrict__ mw) {
-  const int w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w < nwarp) mw[w] = movers_before(sel, nm, num, int64_t(w) * 32);
+// Slots of a block with c SDs: the SDs, the buffer of the paper's CPU blocks for the block (bbuf: sdm_extbuf % of
+// the SDs of the whole height, distributed proportional to the air density, sdm_gpu_set_buffer), and a fixed
+// part for all blocks (S.fixed: an eighth of the mean SDs per block at the load), a multiple of 32. The fixed
+// part covers what the density-proportional buffer does not: the SDs that updrafts lift into the empty blocks
+// above the initial SDs, and the rain that gathers in the lowest blocks.
+__host__ __device__ inline int64_t block_slots(int64_t c, int64_t bbuf, int64_t fixed) {
+  return (c + bbuf + fixed + 31) / 32 * 32;
 }
 
-// Per key c: stayers (old segment minus the movers out of it; mos from k_movers_before_keys),
-// the new count, and lower = 0 (set by k_lower).
-__global__ void k_key_counts(int64_t nkeys, const int32_t* __restrict__ os,
-                             const int32_t* __restrict__ mos, const int32_t* __restrict__ ms,
-                             int32_t* __restrict__ stay, int32_t* __restrict__ count,
-                             int32_t* __restrict__ lower) {
-  const int64_t c = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
-  if (c > nkeys) return;
-  if (c == nkeys) { count[c] = 0; return; }
-  const int keep = (os[c + 1] - os[c]) - (mos[c + 1] - mos[c]);
-  stay[c] = keep;
-  count[c] = keep + (ms[c + 1] - ms[c]);
-  lower[c] = 0;
+// Relayout on the device (paper Sect. 3.3.5: the block sizes adapted to the numbers of SDs). The kernels
+// run in every boundary step and return at once unless the fill of the step found a nearly full block
+// (k_relayout_plan sets rl[0]); the host neither waits nor decides, and the arrays keep their addresses.
+// New segments as at the load (block_slots), at most cmax; one CUDA block, sums and scans in a fixed order.
+__global__ void __launch_bounds__(1024)
+k_relayout_plan(int32_t* __restrict__ flags, const int32_t* __restrict__ bcnt, const int32_t* __restrict__ bbuf,
+                int fixed, int nb, int cap, int cmax, int32_t* __restrict__ nseg, int32_t* __restrict__ ncap,
+                int32_t* __restrict__ rl) {
+  __shared__ int buf[2][1024];
+  __shared__ int carry, bad;
+  const int tid = threadIdx.x;
+  if (flags[kFlagNearlyFull] == 0) {
+    if (tid == 0) { rl[0] = 0; rl[1] = 0; }
+    return;
+  }
+  if (tid == 0) { carry = 0; bad = 0; }
+  __syncthreads();
+  for (int b0 = 0; b0 < nb; b0 += 1024) {
+    const int b = b0 + tid;
+    int t = 0;
+    if (b < nb) {
+      const int c = bcnt[b];
+      const long long want = block_slots(c, bbuf[b], fixed);
+      t = want < cmax ? int(want) : cmax;
+      if (t - c < max(32, t / 16)) bad = 1;  // would be nearly full again
+    }
+    int cur = 0;
+    buf[0][tid] = t;
+    __syncthreads();
+    for (int d = 1; d < 1024; d <<= 1) {  // inclusive scan (Hillis-Steele)
+      buf[1 - cur][tid] = buf[cur][tid] + (tid >= d ? buf[cur][tid - d] : 0);
+      cur = 1 - cur;
+      __syncthreads();
+    }
+    if (b < nb) {
+      nseg[b] = carry + buf[cur][tid] - t;
+      ncap[b] = t;
+    }
+    __syncthreads();
+    if (tid == 1023) carry += buf[cur][1023];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    nseg[nb] = carry;
+    const bool ok = !bad && carry <= cap;
+    if (!ok) flags[kFlagLimit] = 1;
+    rl[0] = ok ? 1 : 0;
+    rl[1] = ok ? nb : 0;
+  }
 }
 
-// lower[c]: movers into c with an index below its old segment (the last of them writes it).
-__global__ void k_lower(int nm, const int32_t* __restrict__ mkey, const int32_t* __restrict__ midx,
-                        const int32_t* __restrict__ os, const int32_t* __restrict__ ms,
-                        int32_t* __restrict__ lower) {
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= nm) return;
-  const int c = mkey[j];
-  if (midx[j] < os[c] && (j + 1 == ms[c + 1] || midx[j + 1] >= os[c])) lower[c] = j + 1 - ms[c];
-}
+// Up to four 32-bit words per slot into the four work arrays (an 8-byte attribute takes two words, its
+// halves), and one byte
+struct WordMove {
+  uint32_t* attr[4];
+  int half[4];  // -1: a 4-byte attribute; 0, 1: the low and high word of an 8-byte one
+  uint32_t* work[4];
+  int nw = 0;
+  uint8_t* battr = nullptr;
+  uint8_t* bwork = nullptr;
+  __device__ uint32_t get(int k, int s) const {
+    return half[k] < 0 ? attr[k][s] : attr[k][2 * size_t(s) + half[k]];
+  }
+  __device__ void put(int k, int s, uint32_t v) const {
+    if (half[k] < 0) attr[k][s] = v;
+    else attr[k][2 * size_t(s) + half[k]] = v;
+  }
+};
 
-// Every attribute of the stayers to its new place: after the lower movers of its key, at its rank
-// among the stayers of its old segment. The flagged places before s: those before its warp (mw)
-// and those of the warp below it (blocks of whole warps). The first attribute is the cell, which is
-// the key for an interior key (below nc): it is read only for the other keys.
-__global__ void k_place_stayers(int num, int64_t nc, const int32_t* __restrict__ key, const int32_t* __restrict__ mw,
-                                const int32_t* __restrict__ mos, const int32_t* __restrict__ os,
-                                const int32_t* __restrict__ start, const int32_t* __restrict__ lower,
-                                const PermArgs t) {
-  const int s = blockIdx.x * blockDim.x + threadIdx.x;
-  const int32_t v = s < num ? key[s] : 0;
-  const bool mv = v < 0;  // kMovedBit
-  const unsigned below = __ballot_sync(0xffffffffu, mv) & ((1u << (threadIdx.x & 31)) - 1u);
-  if (s >= num || mv) return;
-  const int c = v;
-  const int before = mw[s >> 5] + __popc(below);
-  const int pos = start[c] + lower[c] + (s - os[c]) - (before - mos[c]);
-  static_cast<int32_t*>(t.out[0])[pos] = c < nc ? c : static_cast<const int32_t*>(t.in[0])[s];
-  for (int m = 1; m < t.na; ++m) {
-    if (t.size[m] == 8) {
-      static_cast<int64_t*>(t.out[m])[pos] = static_cast<const int64_t*>(t.in[m])[s];
-    } else {
-      static_cast<int32_t*>(t.out[m])[pos] = static_cast<const int32_t*>(t.in[m])[s];
+// The SDs of every block into its new segment in the order of ord (by cell: the order of build_layout),
+// zeros in the free slots and behind the last block
+__global__ void k_relayout_move(const int32_t* __restrict__ rl, const int32_t* __restrict__ bseg,
+                                const int32_t* __restrict__ nseg, const int32_t* __restrict__ bcnt,
+                                const int32_t* __restrict__ ord, int nb, int cap, WordMove m) {
+  if (rl[0] == 0) return;
+  for (int b = blockIdx.x; b < nb; b += gridDim.x) {
+    const int first = bseg[b], to = nseg[b], count = bcnt[b], n = nseg[b + 1] - to;
+    for (int q = threadIdx.x; q < n; q += blockDim.x) {
+      const bool live = q < count;
+      const int s = live ? ord[first + q] : 0;
+      for (int k = 0; k < m.nw; ++k) m.work[k][to + q] = live ? m.get(k, s) : 0u;
+      if (m.battr) m.bwork[to + q] = live ? m.battr[s] : uint8_t(0);
     }
   }
-}
-
-// Every attribute of the movers to its new place: lower ones before the stayers, the rest after.
-__global__ void k_place_movers(int nm, const int32_t* __restrict__ mkey, const int32_t* __restrict__ midx,
-                               const int32_t* __restrict__ ms, const int32_t* __restrict__ start,
-                               const int32_t* __restrict__ stay, const int32_t* __restrict__ lower,
-                               const PermArgs t) {
-  const int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= nm) return;
-  const int c = mkey[j], s = midx[j];
-  const int rank = j - ms[c];
-  const int pos = start[c] + (rank < lower[c] ? rank : stay[c] + rank);
-  for (int m = 0; m < t.na; ++m) {
-    if (t.size[m] == 8) {
-      static_cast<int64_t*>(t.out[m])[pos] = static_cast<const int64_t*>(t.in[m])[s];
-    } else {
-      static_cast<int32_t*>(t.out[m])[pos] = static_cast<const int32_t*>(t.in[m])[s];
-    }
+  for (int s = nseg[nb] + blockIdx.x * blockDim.x + threadIdx.x; s < cap; s += gridDim.x * blockDim.x) {
+    for (int k = 0; k < m.nw; ++k) m.work[k][s] = 0u;
+    if (m.battr) m.bwork[s] = 0;
   }
 }
+
+__global__ void k_relayout_back(const int32_t* __restrict__ rl, int cap, WordMove m) {
+  if (rl[0] == 0) return;
+  for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < cap; s += gridDim.x * blockDim.x) {
+    for (int k = 0; k < m.nw; ++k) m.put(k, s, m.work[k][s]);
+    if (m.battr) m.battr[s] = m.bwork[s];
+  }
+}
+
+__global__ void k_relayout_finish(const int32_t* __restrict__ rl, int nb, const int32_t* __restrict__ nseg,
+                                  const int32_t* __restrict__ ncap, int32_t* __restrict__ bseg,
+                                  int32_t* __restrict__ bcap) {
+  if (rl[0] == 0) return;
+  for (int b = blockIdx.x * blockDim.x + threadIdx.x; b <= nb; b += gridDim.x * blockDim.x) {
+    bseg[b] = nseg[b];
+    if (b < nb) bcap[b] = ncap[b];
+  }
+}
+
+__global__ void k_ord_identity(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+                               int32_t* __restrict__ ord) {
+  const int b = blockIdx.x, first = bseg[b], count = bcnt[b];
+  for (int q = threadIdx.x; q < count; q += blockDim.x) ord[first + q] = first + q;
+}
+
+// The cells that take part in the coalescence of a step (two SDs or more, and, unless all cells do, an
+// activated droplet, sdm_is_activated) and the blocks that have such a cell (bflag): one pass over the SDs
+// of every block, counts and flags per cell in shared memory.
+struct CoalParams;
+template <class P>
+__global__ void __launch_bounds__(1024)
+k_block_flags(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt, const int32_t* __restrict__ bcell,
+              int ncb, const uint8_t* __restrict__ lcell,
+              const double* __restrict__ temp, const float* __restrict__ r, const float* __restrict__ asl, P p,
+              int32_t* __restrict__ flag, int32_t* __restrict__ bflag) {
+  __shared__ int cnt[kMaxBlockCells], act[kMaxBlockCells], any;
+  __shared__ float eqia[kMaxBlockCells];
+  const int b = blockIdx.x, tid = threadIdx.x;
+  const int first = bseg[b], count = bcnt[b];
+  for (int l = tid; l < ncb; l += blockDim.x) {
+    act[l] = 0;
+    const int c = bcell[int64_t(b) * ncb + l];
+    cnt[l] = 0;
+    eqia[l] = c >= 0 ? float(temp[c] / double(p.curvef_fac)) : 0.0f;
+  }
+  if (tid == 0) any = 0;
+  __syncthreads();
+  const int lane = tid & 31;
+  for (int q0 = 0; q0 < count; q0 += blockDim.x) {  // one atomic per group of equal cells of a warp
+    const int q = q0 + tid;
+    int l = -1;
+    bool a = false;
+    if (q < count) {
+      const int s = first + q;
+      l = lcell[s];
+      if (!p.all_cells) {
+        const float eq_ia = eqia[l];
+        float eq_b = asl[s] * p.aslion / p.aslmw;
+        eq_b = eq_b * p.asl_ff_fac;
+        a = r[s] * r[s] > 3 * eq_b * eq_ia;
+      }
+    }
+    const unsigned peers = __match_any_sync(0xffffffffu, l);
+    const bool any_a = (__ballot_sync(0xffffffffu, a) & peers) != 0;
+    if (l >= 0 && (peers & ((1u << lane) - 1u)) == 0) {
+      atomicAdd(&cnt[l], __popc(peers));
+      if (any_a) act[l] = 1;
+    }
+  }
+  __syncthreads();
+  for (int l = tid; l < ncb; l += blockDim.x) {
+    const int c = bcell[int64_t(b) * ncb + l];
+    if (c < 0) continue;
+    const int f = cnt[l] > 1 && (p.all_cells || act[l]);
+    flag[c] = f;
+    if (f) any = 1;
+  }
+  __syncthreads();
+  if (tid == 0) bflag[b] = any;
+}
+
+// The movers of every block: lr[2b], lr[2b+1] = their range in the mover list
+__global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+                               const int32_t* __restrict__ msl, const int32_t* __restrict__ nsel, int stage_cap,
+                               int32_t* __restrict__ lr);
 
 // ---------------------------------------------------------------------------------------------
 // Condensation / evaporation, as sdm_condevp_calc_evolution in sdm_condensation_water.f90
@@ -663,84 +857,86 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
   return rdi;
 }
 
-// The new radii go to r_new (the radii before the step stay in r for k_rhow); the entries behind
-// the live SDs are copied. The kernel is bound by its instructions (divisions, square roots and
-// the branches of evolve_radius): 32 registers (8 blocks of 256 threads per SM, 16 bytes of
-// stack) hide more of the latency of the loads than 40 (6 blocks): 1.27 -> 1.14 ms with the copy
-// of the old radii left out (SCMS case).
+// The new radii go to r_new (the radii before the step stay in r for the liquid water). The kernel is bound
+// by its instructions (divisions, square roots and the branches of evolve_radius): 32 registers (8 blocks of
+// 256 threads per SM). One thread per SD, also for the rare SDs whose solution needs substeps.
 constexpr int kCondThreads = 256;
 __global__ void __launch_bounds__(kCondThreads, 8)
-k_condensation(int num, const int32_t* __restrict__ nlive, const int32_t* __restrict__ cell,
-               const float* __restrict__ asl, const float* __restrict__ ss,
+k_condensation(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+               const int32_t* __restrict__ cell, const float* __restrict__ asl, const float* __restrict__ ss,
                const float* __restrict__ eq_a_grid, const float* __restrict__ dtiv_grid, CondParams p,
                const float* __restrict__ r, float* __restrict__ r_new) {
-  int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= num) return;
-  if (s >= *nlive) {
-    r_new[s] = r[s];
-    return;
+  const BlockRange br(bseg, bcnt);
+  for (int s = br.s0 + threadIdx.x; s < br.s1; s += blockDim.x) {
+    const int c = cell[s];
+    float eq_b = asl[s] * p.aslion / p.aslmw;
+    eq_b = eq_b * p.asl_ff_fac;
+    r_new[s] = evolve_radius(r[s], dtiv_grid[c], eq_a_grid[c], eq_b, ss[c]);
   }
-  int c = cell[s];
-  float r0 = r[s];
-  float eq_b = asl[s] * p.aslion / p.aslmw;
-  eq_b = eq_b * p.asl_ff_fac;
-  r_new[s] = evolve_radius(r0, dtiv_grid[c], eq_a_grid[c], eq_b, ss[c]);
 }
 
-// Liquid water density of every cell before and after condensation, as
-// sdm_sd2rhow_reduction + sdm_sd2rhow_scaling. SDs must be sorted by cell.
-// kRhowLanes lanes per cell (32 / kRhowLanes cells per warp): the lanes of a cell load
-// kRhowLanes * kRhowLoads SDs at a time (kRhowLoads loads of one 32-byte sector of a float array
-// each, issued together) and its first lane adds them in the SD order (the same sums as one
-// thread per cell). A shuffle of the warp serves all its cells.
-// 4 lanes and 2 loads: 0.81 ms in the SCMS case (8 and 4: 1.03 ms; 4 and 4: 0.83; 2 and 4: 0.86).
-constexpr int kRhowLanes = 4;
-constexpr int kRhowLoads = 2;
-
-__global__ void k_rhow(int64_t ncell, const int32_t* __restrict__ start, const int64_t* __restrict__ n,
-                       const float* __restrict__ r_old, const float* __restrict__ r_new,
-                       const double* __restrict__ ivolume, double fac, double* __restrict__ rhow_old,
-                       double* __restrict__ rhow_new) {
-  constexpr int kBatch = kRhowLanes * kRhowLoads;
-  const int64_t c = (blockIdx.x * int64_t(blockDim.x) + threadIdx.x) / kRhowLanes;
-  const int lane = threadIdx.x % kRhowLanes;
-  const bool live = c < ncell;  // the other lanes of the warp still take part in the shuffles
-  const int s0 = live ? start[c] : 0, s1 = live ? start[c + 1] : 0;
-  int batches = (s1 - s0 + kBatch - 1) / kBatch;  // the largest count of the warp
-  for (int o = 16; o >= kRhowLanes; o >>= 1) batches = max(batches, __shfl_xor_sync(0xffffffffu, batches, o));
-  double w_old = 0.0, w_new = 0.0;
-  for (int q = 0; q < batches; ++q) {
-    double mult_l[kRhowLoads];
-    float ro_l[kRhowLoads], rn_l[kRhowLoads];
-#pragma unroll
-    for (int u = 0; u < kRhowLoads; ++u) {
-      const int s = s0 + q * kBatch + u * kRhowLanes + lane;
-      mult_l[u] = 0.0;
-      ro_l[u] = rn_l[u] = 0.0f;
-      if (s < s1) {
-        mult_l[u] = double(n[s]) / 1.0e18;   // [um^3] -> [m^3]
-        ro_l[u] = r_old[s];
-        rn_l[u] = r_new[s];
-      }
+// Liquid water density of every cell before and after the condensation (sdm_sd2rhow_reduction +
+// sdm_sd2rhow_scaling), without an order by cell: one CUDA block per SDM block (the paper's cache blocking:
+// the sums of the block's cells stay in shared memory). Warp w takes the w-th part of the block's slots in
+// 32-slot chunks; in a chunk, the lanes of every cell that occurs more than once are added by a tree over
+// the warp (the other lanes contribute 0), and the first lane of each cell adds the result to the warp's
+// sum of that cell (no two lanes write one cell). The warps' sums are then added in warp order. The order
+// of every sum follows from the slots, so the result does not depend on the scheduling.
+__device__ __forceinline__ double warp_sum(double v) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+__global__ void __launch_bounds__(1024)
+k_block_rhow(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt, const int32_t* __restrict__ bcell,
+             int ncb, const uint8_t* __restrict__ lcell,
+             const int64_t* __restrict__ n, const float* __restrict__ r_old, const float* __restrict__ r_new,
+             const double* __restrict__ ivolume, double fac, double* __restrict__ rhow_old,
+             double* __restrict__ rhow_new) {
+  extern __shared__ double rhow_smem[];
+  const int nw = blockDim.x >> 5;             // warps (chosen by the launch for the number of blocks)
+  double* wso = rhow_smem;                    // [nw][ncb]
+  double* wsn = rhow_smem + nw * ncb;
+  const int b = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  const int first = bseg[b], count = bcnt[b];
+  for (int l = threadIdx.x; l < nw * ncb; l += blockDim.x) wso[l] = wsn[l] = 0.0;
+  __syncthreads();
+  const int nch = (count + 31) / 32;
+  const int ch0 = int(int64_t(nch) * w / nw), ch1 = int(int64_t(nch) * (w + 1) / nw);
+  const unsigned lt = (1u << lane) - 1u;
+  for (int ch = ch0; ch < ch1; ++ch) {
+    const int q = ch * 32 + lane;
+    int l = -1;
+    double co = 0.0, cn = 0.0;
+    if (q < count) {
+      const int s = first + q;
+      l = lcell[s];
+      const double mult = double(n[s]) / 1.0e18;   // [um^3] -> [m^3]
+      const double ro = r_old[s], rn = r_new[s];
+      co = mult * ro * ro * ro;
+      cn = mult * rn * rn * rn;
     }
-#pragma unroll
-    for (int u = 0; u < kRhowLoads; ++u) {
-      const int m = s1 - (s0 + q * kBatch + u * kRhowLanes);
-#pragma unroll
-      for (int l = 0; l < kRhowLanes; ++l) {
-        const double mult = __shfl_sync(0xffffffffu, mult_l[u], l, kRhowLanes);
-        const double ro = __shfl_sync(0xffffffffu, ro_l[u], l, kRhowLanes);
-        const double rn = __shfl_sync(0xffffffffu, rn_l[u], l, kRhowLanes);
-        if (l < m) {
-          w_old += mult * ro * ro * ro;
-          w_new += mult * rn * rn * rn;
-        }
-      }
+    const unsigned peers = __match_any_sync(0xffffffffu, l);
+    const bool leader = l >= 0 && (peers & lt) == 0;
+    double so = co, sn = cn;
+    unsigned multi = __ballot_sync(0xffffffffu, leader && __popc(peers) > 1);
+    while (multi) {  // the cells with two lanes or more, one at a time
+      const int g = __ffs(multi) - 1;
+      multi &= multi - 1;
+      const int lg = __shfl_sync(0xffffffffu, l, g);  // every lane takes part in the shuffle
+      const bool in = l >= 0 && l == lg;
+      const double to = warp_sum(in ? co : 0.0), tn = warp_sum(in ? cn : 0.0);
+      if (lane == g) { so = to; sn = tn; }
     }
+    if (leader) { wso[w * ncb + l] += so; wsn[w * ncb + l] += sn; }
   }
-  if (live && lane == 0) {
-    rhow_old[c] = w_old * fac * ivolume[c];
-    rhow_new[c] = w_new * fac * ivolume[c];
+  __syncthreads();
+  for (int l = threadIdx.x; l < ncb; l += blockDim.x) {
+    const int c = bcell[int64_t(b) * ncb + l];
+    if (c < 0) continue;
+    double so = 0.0, sn = 0.0;
+    for (int u = 0; u < nw; ++u) { so += wso[u * ncb + l]; sn += wsn[u * ncb + l]; }
+    rhow_old[c] = so * fac * ivolume[c];
+    rhow_new[c] = sn * fac * ivolume[c];
   }
 }
 
@@ -754,8 +950,8 @@ struct HydroParams {
   double rho_water, one_pi;
 };
 
-__global__ void k_hydrometeors(Grid g, const int32_t* __restrict__ start,
-                               const int64_t* __restrict__ n, const float* __restrict__ r,
+__global__ void k_hydrometeors(Grid g, const int32_t* __restrict__ cstart, const int32_t* __restrict__ cend,
+                               const int32_t* __restrict__ ord, const int64_t* __restrict__ n, const float* __restrict__ r,
                                const float* __restrict__ asl, const double* __restrict__ temp,
                                const double* __restrict__ dens, const double* __restrict__ ivolume,
                                HydroParams p, double* __restrict__ qh, double* __restrict__ qc,
@@ -766,7 +962,8 @@ __global__ void k_hydrometeors(Grid g, const int32_t* __restrict__ start,
   const int64_t c = g.lin(g.KS - 1 + t % nk, g.IS - 1 + (t / nk) % ni, g.JS - 1 + t / (int64_t(nk) * ni));
   const float eq_ia = float(temp[c] / double(p.curvef_fac));
   double wh = 0.0, wc = 0.0, wr = 0.0;
-  for (int s = start[c]; s < start[c + 1]; ++s) {
+  for (int q = cstart[c]; q < cend[c]; ++q) {
+    const int s = ord[q];
     const float rs = r[s];
     const float r3 = rs * rs * rs;                        // sd_r**3 (single precision)
     // the product is rounded before the sum (no multiply-add), as w(n) in the Fortran code
@@ -791,7 +988,8 @@ __global__ void k_hydrometeors(Grid g, const int32_t* __restrict__ start,
 // Number densities of haze, cloud and rain droplets and of the SDs for the history, as
 // sdm_is_activated + sdm_sd2nhncnr and sdm_sd2nsd: one thread per interior cell sums the
 // multiplicities (and counts the SDs) of the cell in their order, as k_hydrometeors.
-__global__ void k_numbers(Grid g, const int32_t* __restrict__ start, const int64_t* __restrict__ n,
+__global__ void k_numbers(Grid g, const int32_t* __restrict__ cstart, const int32_t* __restrict__ cend,
+                          const int32_t* __restrict__ ord, const int64_t* __restrict__ n,
                           const float* __restrict__ r, const float* __restrict__ asl,
                           const double* __restrict__ temp, const double* __restrict__ dens,
                           const double* __restrict__ ivolume, HydroParams p, double* __restrict__ nh,
@@ -802,7 +1000,8 @@ __global__ void k_numbers(Grid g, const int32_t* __restrict__ start, const int64
   const int64_t c = g.lin(g.KS - 1 + t % nk, g.IS - 1 + (t / nk) % ni, g.JS - 1 + t / (int64_t(nk) * ni));
   const float eq_ia = float(temp[c] / double(p.curvef_fac));
   double wh = 0.0, wc = 0.0, wr = 0.0, count = 0.0;
-  for (int s = start[c]; s < start[c + 1]; ++s) {
+  for (int q = cstart[c]; q < cend[c]; ++q) {
+    const int s = ord[q];
     const float rs = r[s];
     const double w = double(n[s]);
     count += 1.0;
@@ -859,49 +1058,25 @@ struct CoalParams {
   uint32_t k0, k1, rank;
 };
 
-// Cells that take part in the coalescence of this step: two SDs or more, and (unless all cells do)
-// an activated droplet (sdm_is_activated). kFlagLanes lanes per cell read its SDs.
-constexpr int kFlagLanes = 8;
-
-__global__ void k_coal_flags(int64_t ncell, const int32_t* __restrict__ start,
-                             const double* __restrict__ temp, const float* __restrict__ r,
-                             const float* __restrict__ asl, CoalParams p, int32_t* __restrict__ flag) {
-  const int64_t c = (blockIdx.x * int64_t(blockDim.x) + threadIdx.x) / kFlagLanes;
-  const int lane = threadIdx.x % kFlagLanes;
-  const bool live = c < ncell;  // the other lanes of the warp still take part in the ballot
-  const int s0 = live ? start[c] : 0, s1 = live ? start[c + 1] : 0;
-  bool cloudy = false;
-  if (s1 - s0 > 1 && !p.all_cells) {
-    const float eq_ia = float(temp[c] / double(p.curvef_fac));
-    for (int s = s0 + lane; s < s1; s += kFlagLanes) {
-      float eq_b = asl[s] * p.aslion / p.aslmw;
-      eq_b = eq_b * p.asl_ff_fac;
-      cloudy = cloudy || r[s] * r[s] > 3 * eq_b * eq_ia;
-    }
-  }
-  const unsigned votes = __ballot_sync(0xffffffffu, cloudy) >> (threadIdx.x % 32 / kFlagLanes * kFlagLanes);
-  if (live && lane == 0)
-    flag[c] = s1 - s0 > 1 && (p.all_cells || (votes & ((1u << kFlagLanes) - 1)) != 0);
-}
-
 // One warp per listed cell (grid-stride over the list): the random permutation is built by lane 0
 // in the same order (the random numbers are drawn by all lanes), and the pairs, which are
 // disjoint, are shared by the lanes. The operations of every pair are those of one thread per cell.
 __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* __restrict__ ncells,
-                              const int32_t* __restrict__ start, const double* __restrict__ ivolume,
+                              const int32_t* __restrict__ cstart, const int32_t* __restrict__ cend,
+                              const int32_t* __restrict__ ord, const double* __restrict__ ivolume,
                               const float* __restrict__ vt_coef, const float* __restrict__ ecoll,
                               CoalParams p, int64_t* __restrict__ n, float* __restrict__ r,
                               float* __restrict__ asl, int32_t* __restrict__ perm,
-                              unsigned long long* __restrict__ events, int32_t* __restrict__ key,
-                              int32_t removed_key) {
+                              unsigned long long* __restrict__ events, uint8_t* __restrict__ mflag) {
   const int lane = threadIdx.x % 32;
   const int64_t nwarps = int64_t(gridDim.x) * blockDim.x / 32;
   const int count = *ncells;
   unsigned long long nev = 0;
   for (int64_t w = (blockIdx.x * int64_t(blockDim.x) + threadIdx.x) / 32; w < count; w += nwarps) {
     const int64_t c = cells[w];
-    const int s0 = start[c];
-    const int freq = start[c + 1] - s0;
+    const int s0 = cstart[c];
+    const int freq = cend[c] - s0;
+    const int32_t* sl = ord + s0;  // the slots of the cell
 
     const uint32_t cu = uint32_t(c);
     int32_t* pm = perm + s0;
@@ -924,7 +1099,7 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
     const float ivt = float(ivolume[c] * p.dt);
     const int ipremium = freq - 1 + freq % 2;
     for (int m = lane; m < freq / 2; m += 32) {
-      int a = s0 + pm[2 * m], b = s0 + pm[2 * m + 1];
+      int a = sl[pm[2 * m]], b = sl[pm[2 * m + 1]];
       float r1 = r[a], r2 = r[b];
       float sumr = r1 + r2;
       float r3 = fmaxf(r1, r2), r4 = fminf(r1, r2);
@@ -969,10 +1144,10 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
       if (same) {
         r[a] = rn;
         asl[a] = asl2;
-        int64_t n3 = nb / 2;  // 0: SD b is merged and removed at the next sort
+        int64_t n3 = nb / 2;  // 0: SD b is merged and removed in the boundary step
         n[a] = na - n3;
         n[b] = n3;
-        if (n3 == 0 && key) key[b] = removed_key;  // the sort key of k_motion (motion_keys)
+        if (n3 == 0) mflag[b] = 1;
       } else {
         n[a] = na - nb * ncol;
       }
@@ -984,170 +1159,243 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
 }
 
 // ---------------------------------------------------------------------------------------------
-// End of step: lateral exchange (X then Y, as sdm_boundary), lower boundary (precipitation,
-// sdm_sd2prec_rp), upper boundary, removal of merged SDs, and the sort by cell.
+// End of step (as sdm_boundary). The SDs flagged by k_motion and k_coalescence (mflag) leave their
+// block: their slots (in slot order, so the movers of a block are consecutive) and copies of them
+// (stage) with the key of their destination (dest_key). SDs that left the interior through a lateral
+// face go to the neighbouring processes (X then Y; with one process in a direction they were wrapped
+// in k_motion), and the received SDs join the stage. A block takes the movers into it from its
+// neighbouring blocks (an SD moves by less than one cell, so to a neighbouring block at most), in a
+// fixed order, then the received ones: they go to the slots its movers left (holes, in slot order),
+// then behind its last SD; if it lost more than it gained, its last SDs fill its remaining holes
+// (paper Fig. 3: copy in the SDs that move in, copy back those that stay). Precipitation through
+// the bottom is added per column in the same fixed order.
 
-struct Packed {
-  int32_t k, i, j, fz, fx, fy;   // cell (0-based full-array indices) and fixed-point fraction
-  int64_t n;
-  float r, asl;
-  int32_t id, irank, prank;      // tracking numbers (zero without tracking)
-};
-
-
-// Sort keys of the live SDs after k_motion (cell_new: their new cells, with the wraps of the directions
-// in which the process is its own neighbour; cell_old: the cells of the last sort) before the
-// exchange with other processes, and the flags of sort_moved (1 where the key is not the cell of the
-// last sort; with flags only, kMovedBit). An SD sent later gets the key of the removed SDs in k_pack.
-// Only when the keys of k_motion are not valid (a sort since the motion, as in the first step).
-__global__ void k_normalize_keys(Grid g, int num, const int32_t* __restrict__ nlive,
-                                 const int64_t* __restrict__ n, const int32_t* __restrict__ cell_old,
-                                 const int32_t* __restrict__ cell_new, int32_t* __restrict__ key,
-                                 bool flags) {
-  int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= num || s >= *nlive) return;
-  const int32_t kk = sort_key(g, cell_new[s], n[s]);
-  key[s] = key_moved(kk, flags && kk != cell_old[s]);
-}
-
-// Sort keys of the SDs received from other processes (from nlive_old to num), moved (with flags);
-// the places beyond them (to P) count as moved in sort_moved.
-__global__ void k_keys_received(Grid g, int nlive_old, int num, const int32_t* __restrict__ cell,
-                                const int64_t* __restrict__ n, int32_t* __restrict__ key, bool flags) {
-  const int s = nlive_old + blockIdx.x * blockDim.x + threadIdx.x;
-  if (s < num) key[s] = key_moved(sort_key(g, cell[s], n[s]), flags);
-}
-
-// The interior cells next to the faces of direction dir (0: the columns IS-1 and IE-1 (0-based),
-// 1: the rows JS-1 and JE-1), numbered in the order of their cell index.
-struct EdgeCells {
-  int dir, nk, ni, nj, nside;  // nside: 2, or 1 when the two faces share one column (row)
-  __host__ __device__ int64_t count() const { return int64_t(nk) * nside * (dir == 0 ? nj : ni); }
-  __device__ int64_t cell(const Grid& g, int64_t e) const {
-    const int64_t k = g.KS - 1 + e % nk, r = e / nk;
-    if (dir == 0) {  // j outer, then the two columns
-      const int64_t side = r % nside, j = g.JS - 1 + r / nside;
-      return g.lin(k, side == 0 ? g.IS - 1 : g.IE - 1, j);
-    }
-    const int64_t i = g.IS - 1 + r % ni, side = r / ni;  // the two rows, i inside
-    return g.lin(k, i, side == 0 ? g.JS - 1 : g.JE - 1);
-  }
-};
-
-__global__ void k_edge_counts(Grid g, EdgeCells ec, const int32_t* __restrict__ start,
-                              int32_t* __restrict__ cnt) {
-  const int64_t e = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
-  if (e >= ec.count()) return;
-  const int64_t c = ec.cell(g, e);
-  cnt[e] = start[c + 1] - start[c];
-}
-
-// cand[off[e]:...] = the SDs of edge cell e; cand[total + m] = extra0 + m (SDs received earlier)
-__global__ void k_edge_list(Grid g, EdgeCells ec, const int32_t* __restrict__ start,
-                            const int32_t* __restrict__ off, int nextra, int extra0,
-                            int32_t* __restrict__ cand) {
-  const int64_t e = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
-  const int64_t ne = ec.count();
-  if (e < ne) {
-    const int64_t c = ec.cell(g, e);
-    const int s0 = start[c], s1 = start[c + 1];
-    int32_t* o = cand + off[e];
-    for (int s = s0; s < s1; ++s) o[s - s0] = s;
-  } else if (e - ne < nextra) {
-    cand[off[ne] + (e - ne)] = extra0 + int32_t(e - ne);
+__global__ void k_stage(Grid g, const int32_t* __restrict__ cblk, int nb, const int32_t* __restrict__ nsel,
+                        int stage_cap, const int32_t* __restrict__ msl, const int32_t* __restrict__ cell_new,
+                        const uint64_t* __restrict__ pos, const int64_t* __restrict__ n, const float* __restrict__ r,
+                        const float* __restrict__ asl, const int32_t* __restrict__ src,
+                        const int32_t* __restrict__ tid, const int32_t* __restrict__ tir,
+                        const int32_t* __restrict__ tpr, Mover* __restrict__ st, int32_t* __restrict__ skey,
+                        int32_t* __restrict__ flags) {
+  const int nm = *nsel;
+  if (nm > stage_cap && blockIdx.x == 0 && threadIdx.x == 0) flags[kFlagStage] = 1;
+  const int m = min(nm, stage_cap);
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < m; j += gridDim.x * blockDim.x) {
+    const int s = msl[j];
+    const int c = cell_new[s];
+    const int64_t ns = n[s];
+    st[j] = Mover{c, src ? src[s] : 0, pos[s], ns, r[s], asl[s], tid ? tid[s] : 0, tid ? tir[s] : 0,
+                  tid ? tpr[s] : 0, 0};
+    skey[j] = dest_key(g, cblk, nb, c, ns);
   }
 }
 
-// Whether the candidate SD s left the interior through the face side (-1: below, +1: above) of
-// direction dir (0: x, 1: y)
-struct LeftThroughFace {
-  Grid g;
-  const int32_t* cell;
-  const int64_t* n;
-  int dir, side;
-  __device__ bool operator()(int32_t s) const {
-    const int64_t t = cell[s] / g.KA;
-    const int64_t v = dir == 0 ? t % g.IA : t / g.IA;
-    const int64_t lo = (dir == 0 ? g.IS : g.JS) - 1, hi = (dir == 0 ? g.IE : g.JE) - 1;
-    return n[s] > 0 && (side < 0 ? v < lo : v > hi);
-  }
-};
-
-// Pack the SDs that left through the lower face (sel_lo, nsel[0] of them) and then those through the
-// upper face (sel_hi, nsel[1]), shifted into the coordinates of the receiving rank (by +nlen and
-// -nlen), and remove them (sort key of the removed SDs, flagged as moved). m < mmax (an upper
-// bound of nsel[0] + nsel[1] known on the host).
-__global__ void k_pack(Grid g, int mmax, const int32_t* __restrict__ nsel, const int32_t* __restrict__ sel_lo,
-                       const int32_t* __restrict__ sel_hi, int dir, int nlen,
-                       const int32_t* __restrict__ cell, const uint64_t* __restrict__ pos,
-                       int64_t* __restrict__ n, const float* __restrict__ r,
-                       const float* __restrict__ asl, const int32_t* __restrict__ tid,
-                       const int32_t* __restrict__ tir, const int32_t* __restrict__ tpr,
-                       Packed* __restrict__ out, int32_t* __restrict__ key, bool flags) {
+// Pack the stage entries that left through the lower face (slo, nlo of them) and then those through the
+// upper face (shi), shifted into the cells of the receiving process (by +shift and -shift), and remove
+// them from the stage.
+__global__ void k_pack_stage(int nlo, int nhi, const int32_t* __restrict__ slo, const int32_t* __restrict__ shi,
+                             int64_t shift, const Mover* __restrict__ st, int32_t* __restrict__ skey,
+                             int32_t removed, Mover* __restrict__ out) {
   const int m = blockIdx.x * blockDim.x + threadIdx.x;
-  const int nlo = nsel[0];
-  if (m >= mmax || m >= nlo + nsel[1]) return;
-  const int s = m < nlo ? sel_lo[m] : sel_hi[m - nlo];
-  const int shift = m < nlo ? nlen : -nlen;
-  int64_t c = cell[s];
-  int64_t k = c % g.KA, t = c / g.KA, i = t % g.IA, j = t / g.IA;
-  if (dir == 0) i += shift; else j += shift;
-  const uint64_t p = pos[s];
-  out[m] = Packed{int32_t(k), int32_t(i), int32_t(j), pos_z(p), pos_x(p), pos_y(p), n[s], r[s], asl[s],
-                  tid ? tid[s] : 0, tid ? tir[s] : 0, tid ? tpr[s] : 0};
-  n[s] = 0;
-  key[s] = key_moved(int32_t(g.size() + int64_t(g.IA) * g.JA), flags);
+  if (m >= nlo + nhi) return;
+  const int q = m < nlo ? slo[m] : shi[m - nlo];
+  Mover x = st[q];
+  x.cell = int32_t(x.cell + (m < nlo ? shift : -shift));
+  out[m] = x;
+  skey[q] = removed;
 }
 
-__global__ void k_unpack(Grid g, int nrecv, const Packed* __restrict__ in, int base,
-                         int32_t* __restrict__ cell, uint64_t* __restrict__ pos,
-                         int64_t* __restrict__ n, float* __restrict__ r, float* __restrict__ asl,
-                         int32_t* __restrict__ tid, int32_t* __restrict__ tir,
-                         int32_t* __restrict__ tpr) {
-  int m = blockIdx.x * blockDim.x + threadIdx.x;
-  if (m >= nrecv) return;
-  const Packed p = in[m];
-  int s = base + m;
-  cell[s] = int32_t(g.lin(p.k, p.i, p.j));
-  pos[s] = pack_pos(p.fz, p.fx, p.fy);
-  n[s] = p.n; r[s] = p.r; asl[s] = p.asl;
-  if (tid) { tid[s] = p.id; tir[s] = p.irank; tpr[s] = p.prank; }
+// Received SDs into the stage from base on, with their keys
+__global__ void k_unpack_stage(Grid g, const int32_t* __restrict__ cblk, int nb, int nr, const Mover* __restrict__ in,
+                               int base, Mover* __restrict__ st, int32_t* __restrict__ skey) {
+  const int m = blockIdx.x * blockDim.x + threadIdx.x;
+  if (m >= nr) return;
+  const Mover x = in[m];
+  st[base + m] = x;
+  skey[base + m] = dest_key(g, cblk, nb, x.cell, x.n);
 }
 
-// Sort keys of the SDs after k_motion (cell_new: their new cells; cell_old: the cells of the last sort)
-// for a process that is its own neighbour on both lateral sides (periodic, one process in x and y).
-// With flags (for sort_moved) the key carries kMovedBit where it differs from the key of the last sort. That key
-// is the cell for the live SDs; behind them, the entries before old_removed (start of the removed
-// key in the last sort) were precipitation columns. Only when the keys of k_motion are not valid.
-__global__ void k_boundary_local(Grid g, int num, const int32_t* __restrict__ nlive,
-                                 const int64_t* __restrict__ n, const int32_t* __restrict__ cell_old,
-                                 const int32_t* __restrict__ cell_new, int32_t* __restrict__ key,
-                                 const int32_t* __restrict__ old_removed, bool flags) {
-  const int s = blockIdx.x * blockDim.x + threadIdx.x;
-  if (s >= num) return;
-  const int64_t nc = g.size(), ncol = int64_t(g.IA) * g.JA;
-  if (s >= *nlive) {
-    key[s] = key_moved(int32_t(nc + ncol), flags && s < *old_removed);
-    return;
+// First index in sorted v[0, n) with v >= x
+__device__ __forceinline__ int lower_bound(const int32_t* __restrict__ v, int n, int32_t x) {
+  int lo = 0, hi = n;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (v[mid] < x) lo = mid + 1; else hi = mid;
   }
-  const int32_t kk = sort_key(g, cell_new[s], n[s]);
-  key[s] = key_moved(kk, flags && kk != cell_old[s]);
+  return lo;
 }
 
-__global__ void k_precipitation(int64_t ncol, int64_t nc, const int32_t* __restrict__ start,
-                                int64_t* __restrict__ n, const float* __restrict__ r,
-                                const double* __restrict__ iarea, double fac,
+// Block geometry for the neighbour lists
+struct Blocks {
+  int nb, nbz, nbx, nby;
+  bool wrap_x, wrap_y;
+  // the neighbours of block b (not b, no repetition), ascending: their number
+  __device__ int neighbours(int b, int* out) const {
+    const int bk = b % nbz, bi = (b / nbz) % nbx, bj = b / (nbz * nbx);
+    int m = 0;
+    for (int dj = -1; dj <= 1; ++dj)
+      for (int di = -1; di <= 1; ++di)
+        for (int dk = -1; dk <= 1; ++dk) {
+          int k = bk + dk, i = bi + di, j = bj + dj;
+          if (k < 0 || k >= nbz) continue;
+          if (i < 0 || i >= nbx) { if (!wrap_x) continue; i = (i + nbx) % nbx; }
+          if (j < 0 || j >= nby) { if (!wrap_y) continue; j = (j + nby) % nby; }
+          const int q = k + nbz * (i + nbx * j);
+          if (q == b) continue;
+          int t = m;  // insertion, ascending, no repetition
+          bool dup = false;
+          for (int u = 0; u < m; ++u) if (out[u] == q) dup = true;
+          if (dup) continue;
+          while (t > 0 && out[t - 1] > q) { out[t] = out[t - 1]; --t; }
+          out[t] = q;
+          ++m;
+        }
+    return m;
+  }
+};
+
+__global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
+                               const int32_t* __restrict__ msl, const int32_t* __restrict__ nsel, int stage_cap,
+                               int32_t* __restrict__ lr) {
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= nb) return;
+  const int nm = min(*nsel, stage_cap);
+  lr[2 * b] = lower_bound(msl, nm, bseg[b]);
+  lr[2 * b + 1] = lower_bound(msl, nm, bseg[b] + bcnt[b]);
+}
+
+// Precipitation per column (sdm_sd2prec_rp): the SDs that left the bottom into the column, from the
+// lowest blocks around it, in ascending block and slot order.
+__global__ void k_precipitation(Grid g, Blocks B, const int32_t* __restrict__ cblk, const int32_t* __restrict__ lr,
+                                const int32_t* __restrict__ skey,
+                                const Mover* __restrict__ st, const double* __restrict__ iarea, double fac,
                                 double* __restrict__ prec) {
-  int64_t col = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  const int64_t ncol = int64_t(g.IA) * g.JA;
+  const int64_t col = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
   if (col >= ncol) return;
+  const int i = int(col % g.IA), j = int(col / g.IA);
+  const int ic = min(max(i, g.IS - 1), g.IE - 1), jc = min(max(j, g.JS - 1), g.JE - 1);
+  const int b0 = cblk[g.lin(g.KS - 1, ic, jc)];  // a lowest block (bk = 0)
+  int cand[27];
+  int m = B.neighbours(b0, cand);
+  cand[m++] = b0;
+  for (int t = m - 1; t > 0 && cand[t - 1] > cand[t]; --t) { const int x = cand[t]; cand[t] = cand[t - 1]; cand[t - 1] = x; }
+  const int32_t key = int32_t(B.nb + col);
   double w = 0.0;
-  for (int s = start[nc + col]; s < start[nc + col + 1]; ++s) {
-    double mult = double(n[s]) / 1.0e18;
-    double rr = r[s];
-    w += mult * rr * rr * rr;
-    n[s] = 0;  // removed (beyond the live count after the sort)
+  for (int u = 0; u < m; ++u) {
+    if (cand[u] % B.nbz != 0) continue;  // the lowest blocks only
+    const int lo = lr[2 * cand[u]], hi = lr[2 * cand[u] + 1];
+    for (int q = lo; q < hi; ++q) {
+      if (skey[q] != key) continue;
+      const double mult = double(st[q].n) / 1.0e18;
+      const double rr = st[q].r;
+      w += mult * rr * rr * rr;
+    }
   }
   prec[col] = w * fac * iarea[col];
+}
+
+// SD attributes written by k_block_fill
+struct Attrs {
+  int32_t* cell;
+  uint64_t* pos;
+  int64_t* n;
+  float *r, *asl;
+  int32_t *src, *tid, *tir, *tpr;  // nullptr when off
+  uint8_t* mflag;
+  uint8_t* lcell;
+  const int32_t* clocal;
+  __device__ void put(int d, const Mover& m) const {
+    cell[d] = m.cell; pos[d] = m.pos; n[d] = m.n; r[d] = m.r; asl[d] = m.asl;
+    lcell[d] = uint8_t(clocal[m.cell]);
+    if (src) src[d] = m.src;
+    if (tid) { tid[d] = m.id; tir[d] = m.irank; tpr[d] = m.prank; }
+    mflag[d] = 0;
+  }
+  __device__ void move(int d, int s) const {
+    cell[d] = cell[s]; pos[d] = pos[s]; n[d] = n[s]; r[d] = r[s]; asl[d] = asl[s]; lcell[d] = lcell[s];
+    if (src) src[d] = src[s];
+    if (tid) { tid[d] = tid[s]; tir[d] = tir[s]; tpr[d] = tpr[s]; }
+    mflag[d] = 0;
+  }
+  __device__ void clear(int d) const { n[d] = 0; mflag[d] = 0; }
+};
+
+// One warp per block (see above); the new counts go to bnew. recv: the received SDs sorted by key (ridx: their stage entries,
+// rstart: the starts of the block keys among them; nullptr without received SDs). A block nearly
+// full (fewer free slots than soft) sets kFlagNearlyFull; the blocks get new capacities then (relayout_blocks).
+constexpr int kFillWarps = 4;
+__global__ void __launch_bounds__(32 * kFillWarps)
+k_block_fill(Blocks B, const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcap,
+             const int32_t* __restrict__ bcnt, int32_t* __restrict__ bnew,
+             const int32_t* __restrict__ msl, const int32_t* __restrict__ lr,
+             const Mover* __restrict__ st, const int32_t* __restrict__ skey, const int32_t* __restrict__ rstart,
+             const int32_t* __restrict__ ridx, Attrs a, int32_t* __restrict__ flags) {
+  __shared__ int nbr[kFillWarps][27];
+  const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5;
+  const int b = blockIdx.x * kFillWarps + wl;
+  if (b >= B.nb) return;
+  const int first = bseg[b], cnt = bcnt[b], cap = bcap[b];
+  const int h0 = lr[2 * b], L = lr[2 * b + 1] - h0;
+  int nn = 0;
+  if (lane == 0) nn = B.neighbours(b, nbr[wl]);
+  nn = __shfl_sync(0xffffffffu, nn, 0);
+  __syncwarp();
+  const unsigned lt = (1u << lane) - 1u;
+  // the movers into b
+  int A = 0;
+  for (int u = 0; u < nn; ++u) {
+    const int lo = lr[2 * nbr[wl][u]], hi = lr[2 * nbr[wl][u] + 1];
+    for (int q0 = lo; q0 < hi; q0 += 32) {
+      const bool hit = q0 + lane < hi && skey[q0 + lane] == b;
+      A += __popc(__ballot_sync(0xffffffffu, hit));
+    }
+  }
+  const int r0 = rstart ? rstart[b] : 0, nr = rstart ? rstart[b + 1] - r0 : 0;
+  A += nr;
+  const int old_end = first + cnt;
+  int ncnt = cnt - L + A;
+  if (ncnt > cap) {
+    if (lane == 0) flags[kFlagFull] = 1;
+    ncnt = cap;  // the SDs beyond are lost: the run stops (sdm_gpu_boundary)
+  }
+  if (lane == 0 && cap - ncnt < max(32, cap / 16)) flags[kFlagNearlyFull] = 1;
+  const int room = cap - cnt + L;  // destinations: the L holes, then the free slots
+  auto dest = [&](int idx) { return idx < L ? msl[h0 + idx] : old_end + (idx - L); };
+  int idx = 0;
+  for (int u = 0; u < nn; ++u) {
+    const int lo = lr[2 * nbr[wl][u]], hi = lr[2 * nbr[wl][u] + 1];
+    for (int q0 = lo; q0 < hi; q0 += 32) {
+      const int q = q0 + lane;
+      const bool hit = q < hi && skey[q] == b;
+      const unsigned bal = __ballot_sync(0xffffffffu, hit);
+      const int my = idx + __popc(bal & lt);
+      if (hit && my < room) a.put(dest(my), st[q]);
+      idx += __popc(bal);
+    }
+  }
+  for (int q = lane; q < nr; q += 32) {
+    const int my = idx + q;
+    if (my < room) a.put(dest(my), st[ridx[r0 + q]]);
+  }
+  idx += nr;
+  __syncwarp();
+  const int new_end = first + ncnt;
+  if (L > A) {
+    // the SDs that stay behind the new end fill the holes A, A+1, ... (all below the new end)
+    if (lane == 0) {
+      int hi = A, hp = 0;
+      for (int q = new_end; q < old_end; ++q) {
+        while (hp < L && msl[h0 + hp] < q) ++hp;
+        if (hp < L && msl[h0 + hp] == q) continue;  // a hole
+        a.move(msl[h0 + hi], q);
+        ++hi;
+      }
+    }
+    __syncwarp();
+    for (int q = new_end + lane; q < old_end; q += 32) a.clear(q);
+  }
+  if (lane == 0) bnew[b] = ncnt;  // bcnt is read by the neighbours
 }
 
 // At least one block: a launch with no block is an error (e.g. a process left without SDs), and every
@@ -1186,174 +1434,386 @@ void ensure_cub(size_t bytes) {
   }
 }
 
-// Stable sort of the SDs by key[0:num) with values in [0, nkeys); permutes every attribute
-// and sets cell_start[0:nkeys] to the start offsets of the keys.
-// Permute every SD attribute by perm (as permute for each of them): one kernel gathers all of
-// them into second buffers, which then become the attribute arrays (the pointers are swapped).
-// The SD attribute arrays (those in use) with their second buffers: a kernel writes the new order
-// into the second buffers (out), which then become the attribute arrays (swap_attributes).
-struct AttrMove {
-  PermArgs t{};
-  int slot[kMaxAttr];
+// ---------------------------------------------------------------------------------------------
+// Host side of the layout
+
+// Block size and the per-cell tables (sdm_gpu_init). Default 4 x 4 x 4 cells (at most the extent of the
+// process), with the longest side halved while there are fewer than 4 blocks per SM; SDM_GPU_BLOCK=bz,bx,by
+// overrides.
+void setup_blocks() {
+  const Grid& g = S.g;
+  const int nk = g.KE - g.KS + 1, ni = g.IE - g.IS + 1, nj = g.JE - g.JS + 1;
+  int bz = 4, bx = 4, by = 4;
+  const char* env = std::getenv("SDM_GPU_BLOCK");
+  if (env) std::sscanf(env, "%d,%d,%d", &bz, &bx, &by);
+  bz = std::max(1, std::min(bz, nk));
+  bx = std::max(1, std::min(bx, ni));
+  by = std::max(1, std::min(by, nj));
+  if (!env) {  // at least 4 blocks per SM: halve the longest side of the block while they are fewer
+    int dev = 0, nsm = 1;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+    auto blocks_of = [&](int z, int x, int y) {
+      return int64_t((nk + z - 1) / z) * ((ni + x - 1) / x) * ((nj + y - 1) / y);
+    };
+    while (blocks_of(bz, bx, by) < 4 * nsm) {
+      int* d = &bz;
+      if (bx > *d) d = &bx;
+      if (by > *d) d = &by;
+      if (*d < 2) break;
+      *d /= 2;
+    }
+  }
+  if (bz * bx * by > kMaxBlockCells) {
+    std::fprintf(stderr, "SDM_GPU: blocks of %d x %d x %d cells exceed %d cells\n", bz, bx, by, kMaxBlockCells);
+    std::abort();
+  }
+  S.bz = bz; S.bx = bx; S.by = by; S.ncb = bz * bx * by;
+  S.nbz = (nk + bz - 1) / bz; S.nbx = (ni + bx - 1) / bx; S.nby = (nj + by - 1) / by;
+  S.nb = S.nbz * S.nbx * S.nby;
+  const int64_t nc = g.size();
+  S.h_cblk.assign(nc, -1);
+  S.h_clocal.assign(nc, 0);
+  std::vector<int32_t> bcell(size_t(S.nb) * S.ncb, -1);
+  for (int j = 0; j < nj; ++j)
+    for (int i = 0; i < ni; ++i)
+      for (int k = 0; k < nk; ++k) {
+        const int b = k / bz + S.nbz * (i / bx + S.nbx * (j / by));
+        const int l = k % bz + bz * (i % bx + bx * (j % by));
+        const int64_t c = g.lin(g.KS - 1 + k, g.IS - 1 + i, g.JS - 1 + j);
+        S.h_cblk[c] = b;
+        S.h_clocal[c] = l;
+        bcell[size_t(b) * S.ncb + l] = int32_t(c);
+      }
+  SDM_CUDA_CHECK(cudaMalloc(&S.cblk, sizeof(int32_t) * nc));
+  SDM_CUDA_CHECK(cudaMalloc(&S.clocal, sizeof(int32_t) * nc));
+  SDM_CUDA_CHECK(cudaMalloc(&S.bcell, sizeof(int32_t) * bcell.size()));
+  SDM_CUDA_CHECK(cudaMemcpy(S.cblk, S.h_cblk.data(), sizeof(int32_t) * nc, cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.clocal, S.h_clocal.data(), sizeof(int32_t) * nc, cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bcell, bcell.data(), sizeof(int32_t) * bcell.size(), cudaMemcpyHostToDevice));
+  for (int32_t** q : {&S.bseg, &S.bcap, &S.bcnt, &S.bnew}) SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * (S.nb + 1)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.lstart, sizeof(int32_t) * 2 * S.nb));
+  SDM_CUDA_CHECK(cudaMalloc(&S.nseg, sizeof(int32_t) * (S.nb + 1)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.ncap, sizeof(int32_t) * S.nb));
+  SDM_CUDA_CHECK(cudaMalloc(&S.rl, sizeof(int32_t) * 2));
+  SDM_CUDA_CHECK(cudaMemset(S.rl, 0, sizeof(int32_t) * 2));
+  for (int32_t** q : {&S.cstart, &S.cend}) {
+    SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * nc));
+    SDM_CUDA_CHECK(cudaMemset(*q, 0, sizeof(int32_t) * nc));
+  }
+}
+
+Blocks blocks() { return Blocks{S.nb, S.nbz, S.nbx, S.nby, S.wrap_x, S.wrap_y}; }
+
+// Warps per CUDA block of the kernels with one CUDA block per SDM block: 8, more (up to 32) when the blocks
+// are few, so that about 48 warps per SM run (e.g. the 2-D warm bubble: 260 blocks).
+int block_warps() {
+  static int nsm = 0;
+  if (nsm == 0) {
+    int dev = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+  }
+  const int want = (48 * nsm + S.nb - 1) / std::max(S.nb, 1);
+  int w = 8;
+  while (w < want && w < 32) w <<= 1;
+  return w;
+}
+
+// Grid of the kernels over the SDs of every block (BlockRange)
+dim3 block_grid() { return dim3(unsigned(S.nb), unsigned(std::max(1, (S.max_bcap + kChunk - 1) / kChunk))); }
+
+void free_sd_arrays() {
+  for (void* q : {(void*)S.cell, (void*)S.cell_new, (void*)S.pos, (void*)S.n, (void*)S.r, (void*)S.asl,
+                  (void*)S.r_old, (void*)S.mflag, (void*)S.ord, (void*)S.pair, (void*)S.sel, (void*)S.src,
+                  (void*)S.tid, (void*)S.tir, (void*)S.tpr, (void*)S.lcell, (void*)S.lcell_new})
+    cudaFree(q);
+  S.cell = S.cell_new = S.ord = S.pair = S.sel = S.src = S.tid = S.tir = S.tpr = nullptr;
+  S.lcell = S.lcell_new = nullptr;
+  S.pos = nullptr; S.n = nullptr; S.r = S.asl = S.r_old = nullptr; S.mflag = nullptr;
+}
+
+// The arrays with one entry per slot; the empty slots have n = 0 and mflag = 0.
+void alloc_sd_arrays(int cap, bool track) {
+  const size_t c = size_t(std::max(cap, 1));
+  S.cap = cap;
+  S.num = cap;
+  SDM_CUDA_CHECK(cudaMalloc(&S.cell, sizeof(int32_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.cell_new, sizeof(int32_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.pos, sizeof(uint64_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.n, sizeof(int64_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.r, sizeof(float) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.asl, sizeof(float) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.r_old, sizeof(float) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.mflag, c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.lcell, c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.lcell_new, c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.ord, sizeof(int32_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.pair, sizeof(int32_t) * c));
+  SDM_CUDA_CHECK(cudaMalloc(&S.sel, sizeof(int32_t) * c));
+  if (S.check) SDM_CUDA_CHECK(cudaMalloc(&S.src, sizeof(int32_t) * c));
+  if (track) {
+    SDM_CUDA_CHECK(cudaMalloc(&S.tid, sizeof(int32_t) * c));
+    SDM_CUDA_CHECK(cudaMalloc(&S.tir, sizeof(int32_t) * c));
+    SDM_CUDA_CHECK(cudaMalloc(&S.tpr, sizeof(int32_t) * c));
+  }
+  SDM_CUDA_CHECK(cudaMemset(S.n, 0, sizeof(int64_t) * c));
+  SDM_CUDA_CHECK(cudaMemset(S.mflag, 0, c));
+}
+
+// SDs on the host (input of build_layout); src: load index (check mode, tracking); tid etc. empty when off
+struct HostSDs {
+  std::vector<int32_t> cell, src, tid, tir, tpr;
+  std::vector<uint64_t> pos;
+  std::vector<int64_t> n;
+  std::vector<float> r, asl;
 };
 
-void** attribute_ref(int m) {
-  void** ref[kMaxAttr] = {reinterpret_cast<void**>(&S.cell), reinterpret_cast<void**>(&S.pos),
-                          reinterpret_cast<void**>(&S.n),    reinterpret_cast<void**>(&S.r),
-                          reinterpret_cast<void**>(&S.asl),  reinterpret_cast<void**>(&S.src),
-                          reinterpret_cast<void**>(&S.tid),  reinterpret_cast<void**>(&S.tir),
-                          reinterpret_cast<void**>(&S.tpr),  reinterpret_cast<void**>(&S.cell_new)};
-  return ref[m];
-}
-
-// The attributes moved by a sort; the first is always the cell (k_place_stayers relies on it).
-AttrMove attribute_move() {
-  const int size[kMaxAttr] = {4, 8, 8, 4, 4, 4, 4, 4, 4, 4};
-  constexpr int nref = 10;
-  AttrMove a;
-  for (int m = 0; m < nref; ++m) {
-    void** ref = attribute_ref(m);
-    if (!*ref) continue;
-    if (m == 9 && !S.cells_moved) continue;  // cell_new between the motion and the boundary step only
-    if (!S.alt[m]) SDM_CUDA_CHECK(cudaMalloc(&S.alt[m], size_t(size[m]) * S.cap));
-    a.t.in[a.t.na] = *ref;
-    a.t.out[a.t.na] = S.alt[m];
-    a.t.size[a.t.na] = size[m];
-    a.slot[a.t.na] = m;
-    ++a.t.na;
-  }
-  return a;
-}
-
-void swap_attributes(const AttrMove& a) {
-  for (int q = 0; q < a.t.na; ++q) {
-    const int m = a.slot[q];
-    void** ref = attribute_ref(m);
-    void* cur = *ref;
-    *ref = S.alt[m];
-    S.alt[m] = cur;
-  }
-}
-
-// Permute every SD attribute by perm (as permute for each of them) in one kernel.
-void permute_all(const int32_t* perm, int num) {
-  if (num <= 0) return;
-  const AttrMove a = attribute_move();
-  k_gather_all<<<blocks_for(num, 256), 256, 0, S.stream>>>(num, perm, a.t);
-  swap_attributes(a);
-}
-
-void sort_by_key(int32_t* key, int64_t nkeys) {
-  const int num = S.num, th = 256;
-  int bits = 1;
-  while ((int64_t(1) << bits) < nkeys) ++bits;
-  if (num > S.iota_n) {
-    k_iota<<<blocks_for(num, th), th, 0, S.stream>>>(num, S.perm_tmp);
-    S.iota_n = num;
-  }
-  size_t bytes = 0;
-  cub::DeviceRadixSort::SortPairs(nullptr, bytes, key, S.key_tmp, S.perm_tmp, S.perm, num, 0, bits, S.stream);
-  ensure_cub(bytes);
-  cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, key, S.key_tmp, S.perm_tmp, S.perm, num, 0, bits, S.stream);
-  permute_all(S.perm, num);
-  S.motion_keys = false;  // the places changed
-  k_cell_start<<<blocks_for(int64_t(num) + 1, th), th, 0, S.stream>>>(num, nkeys, S.key_tmp, S.cell_start);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.nlive, S.cell_start + S.g.size(), sizeof(int32_t),
-                                 cudaMemcpyDeviceToDevice, S.stream));
-  SDM_CUDA_CHECK(cudaGetLastError());
-  S.order_known = true;
-}
-
-// Whether place i holds a moved SD (kMovedBit of its key)
-struct KeyMoved {
-  const int32_t* key;
-  __device__ bool operator()(int32_t i) const { return key[i] < 0; }
+// The segments of the blocks for their numbers of SDs (block_slots)
+struct BlockCaps {
+  std::vector<int32_t> bseg, bcap;
+  int64_t total = 0;
+  int max_cap = 0;
 };
-
-// The same order as sort_by_key(key, nkeys), from the order of the last sort when only the SDs
-// with kMovedBit in their key changed it (k_boundary_local). Reads the number of those SDs on the host:
-// that wait (about 0.07 ms per step) costs more than it saves below kMovedSortMin SDs per process
-// (measured: 9e7 SDs save 0.9 ms per step).
-constexpr int kMovedSortMin = 8 << 20;
-
-int moved_sort_min() {  // SDM_MOVED_SORT_MIN overrides kMovedSortMin (tests of small cases)
-  static int v = -1;
-  if (v < 0) {
-    const char* e = std::getenv("SDM_MOVED_SORT_MIN");
-    v = e ? std::atoi(e) : kMovedSortMin;
+BlockCaps block_caps(const std::vector<int64_t>& count) {
+  const int nb = int(count.size());
+  int64_t N = 0;
+  for (int64_t c : count) N += c;
+  if (int(S.h_bbuf.size()) != nb) {
+    std::fprintf(stderr, "SDM_GPU: the buffer of the blocks is not set (sdm_gpu_set_buffer before the load)\n");
+    std::abort();
   }
-  return v;
+  S.fixed = int(std::max<int64_t>(64, N / std::max(nb, 1) / 8));
+  BlockCaps L;
+  L.bseg.resize(size_t(nb) + 1);
+  L.bcap.resize(nb);
+  for (int b = 0; b < nb; ++b) {
+    const int64_t c = block_slots(count[b], S.h_bbuf[b], S.fixed);
+    L.bseg[b] = int32_t(std::min<int64_t>(L.total, INT32_MAX));
+    L.bcap[b] = int32_t(c);
+    L.max_cap = std::max(L.max_cap, int(c));
+    L.total += c;
+  }
+  if (L.total > int64_t(INT32_MAX) - 1) {
+    std::fprintf(stderr, "SDM_GPU: %lld slots exceed the 32-bit slot index\n", (long long)L.total);
+    std::abort();
+  }
+  L.bseg[nb] = int32_t(L.total);
+  return L;
 }
 
-// P >= S.num: the flags cover [0, P), the places of the last sort (cell_start ends at P at most);
-// places beyond the SDs (from S.num on) are flagged as moved.
-void sort_moved(const int32_t* key, int64_t nkeys, int P) {
-  const int num = S.num, th = 256;
-  int bits = 1;
-  while ((int64_t(1) << bits) < nkeys) ++bits;
-  int32_t* os = S.cell_start;  // segments of the old keys
-  size_t bytes = 0;
-  // the movers in index order, their keys, and the stable sort of them by key (the places from num
-  // to P are all flagged and not listed)
-  thrust::counting_iterator<int32_t> it(0);
-  const KeyMoved moved{key};
-  cub::DeviceSelect::If(nullptr, bytes, it, S.sel, S.nsel, num, moved, S.stream);
-  ensure_cub(bytes);
-  cub::DeviceSelect::If(S.cub_tmp, bytes, it, S.sel, S.nsel, num, moved, S.stream);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel, sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
-  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
-  const int nm = *S.h_nm;
-  int32_t *mkey = S.key_tmp, *mkey_sorted = S.pair, *midx_sorted = S.perm;  // work arrays of the full sort
-  if (nm > 0) {
-    k_mover_keys<<<blocks_for(nm, th), th, 0, S.stream>>>(nm, S.sel, key, mkey);
-    cub::DeviceRadixSort::SortPairs(nullptr, bytes, mkey, mkey_sorted, S.sel, midx_sorted, nm, 0, bits, S.stream);
-    ensure_cub(bytes);
-    cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, mkey, mkey_sorted, S.sel, midx_sorted, nm, 0, bits, S.stream);
+// The stage of the boundary step: at least 1/16 of the slots
+void ensure_stage(int64_t total) {
+  const int want = std::max(1 << 20, int(total / 16));
+  if (S.stage_cap >= want) return;
+  for (void* q : {(void*)S.stage, (void*)S.skey, (void*)S.skey_sorted, (void*)S.sidx, (void*)S.sidx_sorted,
+                  (void*)S.slo, (void*)S.shi})
+    cudaFree(q);
+  S.stage_cap = want;
+  SDM_CUDA_CHECK(cudaMalloc(&S.stage, sizeof(Mover) * want));
+  for (int32_t** q : {&S.skey, &S.skey_sorted, &S.sidx, &S.sidx_sorted, &S.slo, &S.shi})
+    SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * want));
+}
+
+// Places the SDs into the block segments (paper Fig. 3): by block, by cell within a block, then in their
+// order (block_caps). load_src: the index in h of every slot (-1: empty).
+void build_layout(const HostSDs& h) {
+  const int64_t N = int64_t(h.cell.size());
+  const int nb = S.nb, ncb = S.ncb;
+  const int nt = int(std::max<int64_t>(1, std::min<int64_t>(host_threads(), N / 65536)));
+  std::vector<int32_t> blk(N);
+  std::vector<uint8_t> loc(N);
+  std::vector<int64_t> cnt(size_t(nt) * nb, 0);
+  bool bad = false;
+  parallel_ranges(N, nt, [&](int t, int64_t q0, int64_t q1) {
+    int64_t* ct = cnt.data() + size_t(t) * nb;
+    for (int64_t q = q0; q < q1; ++q) {
+      const int32_t b = S.h_cblk[h.cell[q]];
+      if (b < 0) { bad = true; blk[q] = 0; continue; }
+      blk[q] = b;
+      loc[q] = uint8_t(S.h_clocal[h.cell[q]]);
+      ++ct[b];
+    }
+  });
+  if (bad) {
+    std::fprintf(stderr, "SDM_GPU: an SD outside the interior in the layout\n");
+    std::abort();
   }
-  k_key_starts<<<blocks_for(nkeys + 1, th), th, 0, S.stream>>>(nm, nkeys, mkey_sorted, S.mstart);
-  // flagged places before the old segment starts (in msum) and before every warp of stayers (in the
-  // key array of the movers, free after their sort); counts per key and the new starts
-  int32_t* mos = S.msum;
-  int32_t* mw = S.key_tmp;
-  const int nwarp = (num + 31) / 32;
-  k_movers_before_keys<<<blocks_for(nkeys + 1, th), th, 0, S.stream>>>(nkeys, os, S.sel, nm, num, mos);
-  if (nwarp > 0) k_movers_before_warps<<<blocks_for(nwarp, th), th, 0, S.stream>>>(nwarp, S.sel, nm, num, mw);
-  k_key_counts<<<blocks_for(nkeys + 1, th), th, 0, S.stream>>>(nkeys, os, mos, S.mstart, S.stay, S.start_new,
-                                                              S.lower);
-  if (nm > 0) k_lower<<<blocks_for(nm, th), th, 0, S.stream>>>(nm, mkey_sorted, midx_sorted, os, S.mstart, S.lower);
-  cub::DeviceScan::ExclusiveSum(nullptr, bytes, S.start_new, S.start_new, int(nkeys + 1), S.stream);
-  ensure_cub(bytes);
-  cub::DeviceScan::ExclusiveSum(S.cub_tmp, bytes, S.start_new, S.start_new, int(nkeys + 1), S.stream);
-  // every attribute to its new place
-  const AttrMove a = attribute_move();
-  k_place_stayers<<<blocks_for(num, th), th, 0, S.stream>>>(num, S.g.size(), key, mw, mos, os, S.start_new,
-                                                             S.lower, a.t);
-  if (nm > 0)
-    k_place_movers<<<blocks_for(nm, th), th, 0, S.stream>>>(nm, mkey_sorted, midx_sorted, S.mstart, S.start_new,
-                                                          S.stay, S.lower, a.t);
-  swap_attributes(a);
-  S.motion_keys = false;  // the places changed
-  std::swap(S.cell_start, S.start_new);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.nlive, S.cell_start + S.g.size(), sizeof(int32_t),
-                                 cudaMemcpyDeviceToDevice, S.stream));
+  std::vector<int64_t> count(nb, 0), gstart(size_t(nb) + 1, 0);
+  for (int t = 0; t < nt; ++t)
+    for (int b = 0; b < nb; ++b) count[b] += cnt[size_t(t) * nb + b];
+  for (int b = 0; b < nb; ++b) gstart[b + 1] = gstart[b] + count[b];
+  const BlockCaps L = block_caps(count);
+  const std::vector<int32_t>& bseg = L.bseg;
+  // allocated slots: the layout, then room for the relayouts (relayout_blocks): their rounding to 32 slots
+  // per block and 1/32 more SDs (a process may receive more SDs than it sends)
+  const int64_t total = std::min<int64_t>(INT32_MAX - 1, (L.total + 32LL * nb + N / 32 + 31) / 32 * 32);
+  {
+    int dev = 0, optin = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    S.cmax = std::min((L.max_cap + L.max_cap / 4 + 31) / 32 * 32, optin / 8 / 32 * 32);
+  }
+  // grouped by block in their order
+  std::vector<int64_t> first(size_t(nt) * nb);
+  for (int b = 0; b < nb; ++b) {
+    int64_t q = gstart[b];
+    for (int t = 0; t < nt; ++t) { first[size_t(t) * nb + b] = q; q += cnt[size_t(t) * nb + b]; }
+  }
+  std::vector<int64_t> grouped(N);
+  parallel_ranges(N, nt, [&](int t, int64_t q0, int64_t q1) {
+    int64_t* next = first.data() + size_t(t) * nb;
+    for (int64_t q = q0; q < q1; ++q) grouped[next[blk[q]]++] = q;
+  });
+  // by cell within every block (stable)
+  S.load_src.assign(size_t(total), -1);
+  parallel_ranges(nb, nt, [&](int, int64_t b0, int64_t b1) {
+    std::vector<int64_t> off(ncb + 1);
+    for (int64_t b = b0; b < b1; ++b) {
+      std::fill(off.begin(), off.end(), 0);
+      for (int64_t g = gstart[b]; g < gstart[b + 1]; ++g) ++off[loc[grouped[g]] + 1];
+      for (int l = 0; l < ncb; ++l) off[l + 1] += off[l];
+      for (int64_t g = gstart[b]; g < gstart[b + 1]; ++g) {
+        const int64_t q = grouped[g];
+        S.load_src[size_t(bseg[b] + off[loc[q]]++)] = int(q);
+      }
+    }
+  });
+  free_sd_arrays();
+  alloc_sd_arrays(int(total), !h.tid.empty());
+  S.max_bcap = L.max_cap;
+  if (S.max_bcap > S.cmax) {
+    std::fprintf(stderr, "SDM_GPU: blocks of %d slots exceed the shared memory of the rewrite in cell order (%d slots); "
+                 "use smaller blocks (SDM_GPU_BLOCK)\n", S.max_bcap, S.cmax);
+    std::abort();
+  }
+  // every attribute through one staging buffer
+  std::vector<char> buf(size_t(total) * 8);
+  auto up = [&](void* dev, size_t size, auto get) {
+    parallel_ranges(total, nt, [&](int, int64_t s0, int64_t s1) {
+      for (int64_t s = s0; s < s1; ++s) get(buf.data() + size_t(s) * size, S.load_src[size_t(s)]);
+    });
+    SDM_CUDA_CHECK(cudaMemcpy(dev, buf.data(), size * size_t(total), cudaMemcpyHostToDevice));
+  };
+  up(S.cell, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.cell[q]; std::memcpy(d, &v, 4); });
+  up(S.lcell, 1, [&](char* d, int q) { *d = char(q < 0 ? 0 : loc[q]); });
+  up(S.pos, 8, [&](char* d, int q) { const uint64_t v = q < 0 ? 0 : h.pos[q]; std::memcpy(d, &v, 8); });
+  up(S.n, 8, [&](char* d, int q) { const int64_t v = q < 0 ? 0 : h.n[q]; std::memcpy(d, &v, 8); });
+  up(S.r, 4, [&](char* d, int q) { const float v = q < 0 ? 0.0f : h.r[q]; std::memcpy(d, &v, 4); });
+  up(S.asl, 4, [&](char* d, int q) { const float v = q < 0 ? 0.0f : h.asl[q]; std::memcpy(d, &v, 4); });
+  if (S.src) up(S.src, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.src[q]; std::memcpy(d, &v, 4); });
+  if (S.tid) {
+    up(S.tid, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.tid[q]; std::memcpy(d, &v, 4); });
+    up(S.tir, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.tir[q]; std::memcpy(d, &v, 4); });
+    up(S.tpr, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.tpr[q]; std::memcpy(d, &v, 4); });
+  }
+  std::vector<int32_t> bcnt(nb);
+  for (int b = 0; b < nb; ++b) bcnt[b] = int32_t(count[b]);
+  SDM_CUDA_CHECK(cudaMemcpy(S.bseg, bseg.data(), sizeof(int32_t) * (nb + 1), cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bcap, L.bcap.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bcnt, bcnt.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+  S.ord_valid = false;
+  S.cells_moved = false;
+  ensure_stage(total);
+}
+
+// ord, cstart and cend for the current cells of the SDs
+void ensure_ord() {
+  if (S.ord_valid) return;
+  k_block_order<<<S.nb, kOrderThreads, 0, S.stream>>>(nullptr, nullptr, S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell,
+                                                      S.ord, S.cstart, S.cend);
+  SDM_CUDA_CHECK(cudaGetLastError());
+  S.ord_valid = true;
+}
+
+// The relayout kernels of a boundary step (they do nothing unless the fill of the step found a nearly
+// full block): the plan, the order by cell of every block, the attributes through the work arrays
+// (cell_new, r_old, pair, sel, lcell_new: their contents are not kept between steps), the new segments.
+void relayout_blocks() {
+  static int grid = 0;
+  if (grid == 0) {
+    int dev = 0, nsm = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+    grid = 4 * nsm;
+  }
+  const int nb = S.nb, cap = S.cap, th = 256;
+  k_relayout_plan<<<1, 1024, 0, S.stream>>>(S.flags, S.bcnt, S.bbuf, S.fixed, nb, cap, S.cmax, S.nseg, S.ncap,
+                                             S.rl);
+  k_block_order<<<grid, kOrderThreads, 0, S.stream>>>(nullptr, S.rl + 1, S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell,
+                                                       S.ord, S.cstart, S.cend);
+  uint32_t* const work[4] = {reinterpret_cast<uint32_t*>(S.cell_new), reinterpret_cast<uint32_t*>(S.r_old),
+                             reinterpret_cast<uint32_t*>(S.pair), reinterpret_cast<uint32_t*>(S.sel)};
+  std::vector<std::pair<uint32_t*, int>> words;  // (attribute, half) in passes of four
+  auto add8 = [&](void* a) { words.push_back({static_cast<uint32_t*>(a), 0}); words.push_back({static_cast<uint32_t*>(a), 1}); };
+  auto add4 = [&](void* a) { if (a) words.push_back({static_cast<uint32_t*>(a), -1}); };
+  add8(S.pos); add8(S.n); add4(S.cell); add4(S.r); add4(S.asl); add4(S.src); add4(S.tid); add4(S.tir); add4(S.tpr);
+  for (size_t w0 = 0; w0 < words.size(); w0 += 4) {
+    WordMove m{};
+    for (size_t k = w0; k < std::min(words.size(), w0 + 4); ++k) {
+      m.attr[m.nw] = words[k].first;
+      m.half[m.nw] = words[k].second;
+      m.work[m.nw] = work[m.nw];
+      ++m.nw;
+    }
+    if (w0 == 0) { m.battr = S.lcell; m.bwork = S.lcell_new; }
+    k_relayout_move<<<grid, th, 0, S.stream>>>(S.rl, S.bseg, S.nseg, S.bcnt, S.ord, nb, cap, m);
+    k_relayout_back<<<grid, th, 0, S.stream>>>(S.rl, cap, m);
+  }
+  k_relayout_finish<<<grid, th, 0, S.stream>>>(S.rl, nb, S.nseg, S.ncap, S.bseg, S.bcap);
   SDM_CUDA_CHECK(cudaGetLastError());
 }
 
-// Stable sort of the SDs by cell and the start offset of every cell.
-void sort_by_cell() {
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.key_in, S.cell, sizeof(int32_t) * S.num, cudaMemcpyDeviceToDevice, S.stream));
-  // all keys (cells, precipitation columns, removed): cell_start then describes the order for
-  // sort_moved; the SDs have cell keys only, so the later keys start at the end
-  sort_by_key(S.key_in, S.g.size() + int64_t(S.g.IA) * S.g.JA + 1);
-  S.sorted = true;
+// Every block's SDs in cell order (k_block_permute) every kDefragSteps boundary steps; SDM_GPU_DEFRAG=n
+// overrides (0: never). Shared memory: up to 8 bytes per slot of the largest block.
+constexpr int kDefragSteps = 60;
+template <class T, int NA>
+void permute_attrs(T* a0, T* a1, T* a2, T* a3, T* a4) {
+  const size_t smem = sizeof(T) * size_t(S.cmax);
+  static size_t smem_set = 0;
+  if (smem > smem_set) {
+    int dev = 0, optin = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    if (smem > size_t(optin)) {
+      std::fprintf(stderr, "SDM_GPU: blocks of %d slots exceed the shared memory of the rewrite in cell order "
+                   "(%d bytes); set SDM_GPU_DEFRAG=0 or smaller blocks (SDM_GPU_BLOCK)\n", S.cmax, optin);
+      std::abort();
+    }
+    SDM_CUDA_CHECK(cudaFuncSetAttribute(k_block_permute<T, NA>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
+    smem_set = smem;
+  }
+  k_block_permute<T, NA><<<S.nb, 256, smem, S.stream>>>(S.bseg, S.bcnt, S.ord, a0, a1, a2, a3, a4);
+}
+
+void rewrite_blocks() {
+  ensure_ord();
+  permute_attrs<uint64_t, 2>(S.pos, reinterpret_cast<uint64_t*>(S.n), nullptr, nullptr, nullptr);
+  permute_attrs<int32_t, 5>(S.cell, reinterpret_cast<int32_t*>(S.r), reinterpret_cast<int32_t*>(S.asl), S.src, nullptr);
+  if (S.tid) permute_attrs<int32_t, 5>(S.tid, S.tir, S.tpr, nullptr, nullptr);
+  permute_attrs<uint8_t, 1>(S.lcell, nullptr, nullptr, nullptr, nullptr);
+  k_ord_identity<<<S.nb, 256, 0, S.stream>>>(S.bseg, S.bcnt, S.ord);
+  SDM_CUDA_CHECK(cudaGetLastError());
+}
+
+// On the steps that are multiples of kDefragSteps since the initial time (S.steps continues after a
+// restart, so that a restarted run rewrites on the same steps as one without a restart).
+void defrag_blocks() {
+  static int every = -1;
+  if (every < 0) {
+    const char* e = std::getenv("SDM_GPU_DEFRAG");
+    every = e ? std::atoi(e) : kDefragSteps;
+  }
+  ++S.steps;
+  if (every > 0 && S.steps % every == 0) rewrite_blocks();
 }
 
 // Device memory in use (all of the process: SDM, OpenACC arrays, CUDA context), once per call site.
 void report_memory(const char* where) {
   size_t free_b = 0, total_b = 0;
   SDM_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-  std::fprintf(stderr, "SDM_GPU: device memory %s: %.2f of %.2f GB used (%d SDs, capacity %d)\n", where,
-               double(total_b - free_b) / 1e9, double(total_b) / 1e9, S.num, S.cap);
+  std::fprintf(stderr, "SDM_GPU: device memory %s: %.2f of %.2f GB used (%d slots in %d blocks of %d x %d x %d cells)\n",
+               where, double(total_b - free_b) / 1e9, double(total_b) / 1e9, S.cap, S.nb, S.bz, S.bx, S.by);
 }
 
 // Capacity (SDs) of a pack buffer; the send buffer grows before the pack, the receive buffer after the
@@ -1362,52 +1822,54 @@ void ensure_pack(void*& buf, int& cap, int n) {
   if (n <= cap) return;
   cudaFree(buf);
   cap = std::max(n, 2 * cap);
-  SDM_CUDA_CHECK(cudaMalloc(&buf, sizeof(Packed) * cap));
+  SDM_CUDA_CHECK(cudaMalloc(&buf, sizeof(Mover) * cap));
 }
 
-// Exchange of the SDs that left the interior through one pair of faces (dir 0: x, 1: y) with the
-// other processes of PRC_next_2Dtopology (periodic domain; a direction with one process is wrapped
-// in k_normalize_keys instead), device buffers to device buffers. The SDs are sorted by their
-// cell before the step (cell_start); SDs from extra0 on came from an earlier direction. Only SDs in the
-// cells next to the faces, and those received, can leave (k_normalize_keys checks this).
-void exchange(MPI_Comm comm, int dir, int lower_rank, int upper_rank, int extra0) {
+// Whether stage entry m left the interior through the face side (-1: below, +1: above) of direction dir
+struct LeftThroughFace {
+  Grid g;
+  const Mover* st;
+  const int32_t* key;
+  int32_t kout;
+  int dir, side;
+  __device__ bool operator()(int32_t m) const {
+    if (key[m] != kout) return false;
+    const int64_t t = st[m].cell / g.KA;
+    const int64_t v = dir == 0 ? t % g.IA : t / g.IA;
+    const int64_t lo = (dir == 0 ? g.IS : g.JS) - 1, hi = (dir == 0 ? g.IE : g.JE) - 1;
+    return side < 0 ? v < lo : v > hi;
+  }
+};
+
+// Exchange of the stage entries that left the interior through one pair of faces (dir 0: x, 1: y)
+// with the processes of PRC_next_2Dtopology, device buffers to device buffers; the received SDs are
+// appended to the stage [0, ns) with their keys.
+void exchange(MPI_Comm comm, int dir, int lower_rank, int upper_rank, int& ns) {
   const Grid& g = S.g;
   const int th = 256;
   const int nlen = dir == 0 ? g.IE - g.IS + 1 : g.JE - g.JS + 1;
-  // the candidates to leave: the SDs of the cells next to the faces, then those received earlier
-  EdgeCells ec{dir, g.KE - g.KS + 1, g.IE - g.IS + 1, g.JE - g.JS + 1, 2};
-  if ((dir == 0 ? ec.ni : ec.nj) == 1) ec.nside = 1;
-  const int64_t ne = ec.count();
-  const int nextra = S.num - extra0;
-  k_edge_counts<<<blocks_for(ne, th), th, 0, S.stream>>>(g, ec, S.cell_start, S.edge_off);
-  SDM_CUDA_CHECK(cudaMemsetAsync(S.edge_off + ne, 0, sizeof(int32_t), S.stream));
-  size_t bytes = 0;
-  cub::DeviceScan::ExclusiveSum(nullptr, bytes, S.edge_off, S.edge_off, int(ne + 1), S.stream);
-  ensure_cub(bytes);
-  cub::DeviceScan::ExclusiveSum(S.cub_tmp, bytes, S.edge_off, S.edge_off, int(ne + 1), S.stream);
-  k_edge_list<<<blocks_for(ne + nextra, th), th, 0, S.stream>>>(g, ec, S.cell_start, S.edge_off, nextra, extra0,
-                                                               S.cand);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.edge_off + ne, sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
-  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
-  const int ncand = *S.h_nm + nextra;
-  // the candidates that left through the lower face (sel) and through the upper face (msum), each in
-  // the order of the candidates; packed in one kernel, lower face first
+  const int64_t shift_unit = dir == 0 ? int64_t(g.KA) : int64_t(g.KA) * g.IA;
+  const int32_t kout = int32_t(S.nb + int64_t(g.IA) * g.JA + 1), removed = kout - 1;
   int nsend[2] = {0, 0};
-  if (ncand > 0) {
-    const LeftThroughFace lower{g, S.cell, S.n, dir, -1}, upper{g, S.cell, S.n, dir, 1};
+  if (ns > 0) {
+    const LeftThroughFace lower{g, S.stage, S.skey, kout, dir, -1}, upper{g, S.stage, S.skey, kout, dir, 1};
+    thrust::counting_iterator<int32_t> it(0);
     thrust::discard_iterator<> stay;
-    cub::DevicePartition::If(nullptr, bytes, S.cand, S.sel, S.msum, stay, S.nsel, ncand, lower, upper, S.stream);
+    size_t bytes = 0;
+    // the two counts go behind the number of movers (nsel[0], read by the kernels of the boundary step)
+    cub::DevicePartition::If(nullptr, bytes, it, S.slo, S.shi, stay, S.nsel + 2, ns, lower, upper, S.stream);
     ensure_cub(bytes);
-    cub::DevicePartition::If(S.cub_tmp, bytes, S.cand, S.sel, S.msum, stay, S.nsel, ncand, lower, upper, S.stream);
-    ensure_pack(S.pack_send, S.send_cap, ncand);
-    k_pack<<<blocks_for(ncand, th), th, 0, S.stream>>>(g, ncand, S.nsel, S.sel, S.msum, dir, nlen, S.cell,
-                                                      S.pos, S.n, S.r, S.asl, S.tid, S.tir, S.tpr,
-                                                      static_cast<Packed*>(S.pack_send), S.key_in, S.key_flags);
-    SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
-    // the numbers, and the packed SDs before MPI reads them
+    cub::DevicePartition::If(S.cub_tmp, bytes, it, S.slo, S.shi, stay, S.nsel + 2, ns, lower, upper, S.stream);
+    SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel + 2, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
     SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
     nsend[0] = S.h_nm[0];
     nsend[1] = S.h_nm[1];
+    ensure_pack(S.pack_send, S.send_cap, nsend[0] + nsend[1]);
+    if (nsend[0] + nsend[1] > 0)
+      k_pack_stage<<<blocks_for(nsend[0] + nsend[1], th), th, 0, S.stream>>>(
+          nsend[0], nsend[1], S.slo, S.shi, nlen * shift_unit, S.stage, S.skey, removed,
+          static_cast<Mover*>(S.pack_send));
+    SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));  // the packed SDs before MPI reads them
   }
   // both faces at once: the SDs below the interior go to the lower neighbour and arrive at its upper
   // side (received from the upper neighbour into the first part of the receive buffer)
@@ -1420,74 +1882,75 @@ void exchange(MPI_Comm comm, int dir, int lower_rank, int upper_rank, int extra0
   }
   MPI_Waitall(4, rq, MPI_STATUSES_IGNORE);
   const int nr = nrecv[0] + nrecv[1];
-  if (S.num + nr > S.cap) {
-    std::fprintf(stderr, "SDM_GPU: %d SDs exceed the capacity %d (raise sdm_extbuf)\n", S.num + nr, S.cap);
+  if (ns + nr > S.stage_cap) {
+    std::fprintf(stderr, "SDM_GPU: %d moving SDs exceed the stage of %d\n", ns + nr, S.stage_cap);
     std::abort();
   }
   ensure_pack(S.pack_recv, S.recv_cap, nr);
-  // the packed SDs go from device memory to device memory (CUDA-aware MPI, as the halo exchange
-  // of comm_cartesC)
-  Packed* sendp = static_cast<Packed*>(S.pack_send);
-  Packed* recvp = static_cast<Packed*>(S.pack_recv);
+  Mover* sendp = static_cast<Mover*>(S.pack_send);
+  Mover* recvp = static_cast<Mover*>(S.pack_recv);
   for (int f = 0; f < 2; ++f) {
-    MPI_Irecv(recvp + (f == 0 ? 0 : nrecv[0]), int(sizeof(Packed)) * nrecv[f], MPI_BYTE, from[f],
+    MPI_Irecv(recvp + (f == 0 ? 0 : nrecv[0]), int(sizeof(Mover)) * nrecv[f], MPI_BYTE, from[f],
               200 + 2 * dir + f, comm, &rq[f]);
-    MPI_Isend(sendp + (f == 0 ? 0 : nsend[0]), int(sizeof(Packed)) * nsend[f], MPI_BYTE, dest[f],
+    MPI_Isend(sendp + (f == 0 ? 0 : nsend[0]), int(sizeof(Mover)) * nsend[f], MPI_BYTE, dest[f],
               200 + 2 * dir + f, comm, &rq[2 + f]);
   }
   MPI_Waitall(4, rq, MPI_STATUSES_IGNORE);
   if (nr > 0) {
-    k_unpack<<<blocks_for(nr, th), th, 0, S.stream>>>(g, nr, recvp, S.num, S.cell, S.pos, S.n, S.r,
-                                                     S.asl, S.tid, S.tir, S.tpr);
-    S.num += nr;
+    k_unpack_stage<<<blocks_for(nr, th), th, 0, S.stream>>>(g, S.cblk, S.nb, nr, recvp, ns, S.stage, S.skey);
+    ns += nr;
   }
-  SDM_CUDA_CHECK(cudaMemcpyAsync(S.nlive, &S.num, sizeof(int32_t), cudaMemcpyHostToDevice, S.stream));
   SDM_CUDA_CHECK(cudaGetLastError());
 }
 
-// The arrays with one entry per SD (capacity entries); the second buffers of the attributes
-// (alt), the tracking numbers and the exchange candidates follow on their first use.
-void alloc_sd_arrays(int capacity) {
-  const int64_t nkeys = S.g.size() + int64_t(S.g.IA) * S.g.JA + 1;
-  const size_t c = size_t(std::max(capacity, 1));
-  S.cap = capacity;
-  SDM_CUDA_CHECK(cudaMalloc(&S.cell, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.cell_new, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.pos, sizeof(uint64_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.n, sizeof(int64_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.r, sizeof(float) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.asl, sizeof(float) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.r_old, sizeof(float) * c));
-  if (S.check) SDM_CUDA_CHECK(cudaMalloc(&S.src, sizeof(int32_t) * c));  // SD sources for the comparisons
-  SDM_CUDA_CHECK(cudaMalloc(&S.key_tmp, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.perm, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.perm_tmp, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.key_in, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.msum, sizeof(int32_t) * (std::max<int64_t>(c, nkeys) + 1)));
-  SDM_CUDA_CHECK(cudaMalloc(&S.sel, sizeof(int32_t) * c));
-  SDM_CUDA_CHECK(cudaMalloc(&S.pair, sizeof(int32_t) * c));
+// The problems of the step before (its flags have usually arrived: the host queued a whole step since),
+// then the copy of this step's flags. A nearly full block was handled on the device in its step
+// (relayout_blocks); the host only reports it.
+void check_flags() {
+  const int cur = S.flag_slot, prev = 1 - cur;
+  int32_t* hc = S.h_flags + cur * kNumFlags;
+  int32_t* hp = S.h_flags + prev * kNumFlags;
+  SDM_CUDA_CHECK(cudaMemcpyAsync(hc, S.flags, sizeof(int32_t) * kNumFlags, cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.flags, 0, sizeof(int32_t) * kNumFlags, S.stream));
+  SDM_CUDA_CHECK(cudaEventRecord(S.flag_ev[cur], S.stream));
+  S.flag_pending[cur] = true;
+  S.flag_slot = prev;
+  if (!S.flag_pending[prev]) return;
+  SDM_CUDA_CHECK(cudaEventSynchronize(S.flag_ev[prev]));
+  S.flag_pending[prev] = false;
+  auto fatal = [](const int32_t* f) {
+    if (f[kFlagFull]) std::fprintf(stderr, "SDM_GPU: a block had no free slot for its SDs (SDs were lost)\n");
+    if (f[kFlagStage]) std::fprintf(stderr, "SDM_GPU: more moving SDs than the stage holds (SDs were lost)\n");
+    if (f[kFlagFar]) std::fprintf(stderr, "SDM_GPU: an SD moved beyond the neighbouring blocks in one step\n");
+    if (f[kFlagLimit])
+      std::fprintf(stderr, "SDM_GPU: the block layout could not be rebuilt: more slots than allocated (%d) or a block "
+                   "beyond %d slots\n", S.cap, S.cmax);
+    if (f[kFlagFull] || f[kFlagStage] || f[kFlagFar] || f[kFlagLimit]) std::abort();
+  };
+  fatal(hp);
+  if (hp[kFlagNearlyFull]) {
+    static int nrel = 0;  // in the boundary step before this one (S.steps counts them)
+    std::fprintf(stderr, "SDM_GPU: block layout rebuilt on the device in boundary step %d (%d times)\n", S.steps - 1,
+                 ++nrel);
+  }
 }
 
 void free_state() {
-  cudaFree(S.cell); cudaFree(S.cell_new); cudaFree(S.pos);
-  cudaFree(S.n); cudaFree(S.r); cudaFree(S.asl);
-  cudaFree(S.r_old); cudaFree(S.src); cudaFree(S.key_tmp); cudaFree(S.perm); cudaFree(S.perm_tmp);
-  cudaFree(S.cell_start); cudaFree(S.cub_tmp);
-  for (void*& a : S.alt) { if (a) cudaFree(a); a = nullptr; }
-  cudaFree(S.rhow_old); cudaFree(S.rhow_new); cudaFree(S.ivolume);
-  cudaFree(S.ecoll); cudaFree(S.pair); cudaFree(S.events);
-  cudaFree(S.coal_flag); cudaFree(S.coal_cells); cudaFree(S.coal_n);
-  cudaFree(S.key_in); cudaFree(S.sel); cudaFree(S.nsel);
-  cudaFree(S.msum); cudaFree(S.mstart); cudaFree(S.start_new); cudaFree(S.stay); cudaFree(S.lower);
+  free_sd_arrays();
+  for (void* q : {(void*)S.bseg, (void*)S.bcap, (void*)S.bcnt, (void*)S.bnew, (void*)S.lstart, (void*)S.nseg,
+                  (void*)S.ncap, (void*)S.rl, (void*)S.bbuf, (void*)S.cblk,
+                  (void*)S.clocal, (void*)S.bcell, (void*)S.cstart, (void*)S.cend, (void*)S.nsel, (void*)S.stage,
+                  (void*)S.skey, (void*)S.skey_sorted, (void*)S.sidx, (void*)S.sidx_sorted, (void*)S.slo,
+                  (void*)S.shi, (void*)S.kstart, (void*)S.flags, (void*)S.far, S.cub_tmp, (void*)S.rhow_old,
+                  (void*)S.rhow_new, (void*)S.ivolume, (void*)S.ecoll, (void*)S.events, (void*)S.coal_flag,
+                  (void*)S.coal_cells, (void*)S.coal_n, (void*)S.bflag, (void*)S.blist, S.pack_send,
+                  S.pack_recv, (void*)S.prec, (void*)S.iarea, (void*)S.hist_blk, (void*)S.hist_key,
+                  (void*)S.hist_key_sorted, (void*)S.hist_idx, (void*)S.hist_start, S.hist_stage,
+                  (void*)S.mf.z, (void*)S.mf.x, (void*)S.mf.y, (void*)S.mf.kij, (void*)S.mf.vt})
+    cudaFree(q);
   if (S.h_nm) cudaFreeHost(S.h_nm);
-  cudaFree(S.cand); cudaFree(S.edge_off); cudaFree(S.far);
-  cudaFree(S.pack_send); cudaFree(S.pack_recv); cudaFree(S.prec); cudaFree(S.iarea);
-  cudaFree(S.tid); cudaFree(S.tir); cudaFree(S.tpr); cudaFree(S.nlive);
-  S.tid = S.tir = S.tpr = nullptr;
-  cudaFree(S.hist_blk); cudaFree(S.hist_stage);
-  cudaFree(S.mf.z); cudaFree(S.mf.x); cudaFree(S.mf.y);
-  cudaFree(const_cast<unsigned long long*>(S.mf.kij));
-  cudaFree(S.mf.vt);
+  if (S.h_flags) cudaFreeHost(S.h_flags);
+  for (cudaEvent_t& e : S.flag_ev) if (e) cudaEventDestroy(e);
   S = State{};
 }
 
@@ -1503,7 +1966,6 @@ void free_state() {
 // order within a block) with the positions relative to the block centre, so the writer gets the
 // same SDs in the same order as from the CPU block layout, without moving all SDs to the host.
 struct HistoryPick {
-  const int32_t* nlive;
   const int32_t* cell;
   const int64_t* n;
   const float *r, *asl;
@@ -1511,7 +1973,7 @@ struct HistoryPick {
   HydroParams p;
   bool all;
   __device__ bool operator()(int32_t s) const {
-    if (s >= *nlive || n[s] <= 0) return false;
+    if (n[s] <= 0) return false;  // empty slot
     return all || activated(s);
   }
   // sdm_is_activated, with the single-precision steps of k_numbers
@@ -1589,38 +2051,39 @@ __global__ void k_set_prank(int num, int32_t* __restrict__ tpr, int32_t rank) {
 
 extern "C" {
 
-// capacity: SD slots of the CPU arrays. fit = 1 (a process without neighbours, so that no SDs
-// arrive): the device arrays are sized by the SDs of the first sdm_gpu_load_blocks instead.
+// capacity: SD slots of the CPU arrays (the device slots follow the block layout, build_layout).
+// fit: not used (the device arrays are sized by the SDs of sdm_gpu_load_blocks).
 void sdm_gpu_init(int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS, int JE,
                   int capacity, int fit, int check) {
+  (void)fit;
   if (S.ready) free_state();
   S.g = Grid{KA, KS, KE, IA, IS, IE, JA, JS, JE};
   S.slots = capacity;
   S.check = check != 0;
   const int64_t nc = S.g.size();
-  S.iota_n = 0;
-  if (!fit) alloc_sd_arrays(capacity);
-
-  const int64_t nkeys = nc + int64_t(IA) * JA + 1;  // cells, precipitation columns, removed
-  SDM_CUDA_CHECK(cudaMalloc(&S.cell_start, sizeof(int32_t) * (nkeys + 1)));
-  SDM_CUDA_CHECK(cudaMalloc(&S.mstart, sizeof(int32_t) * (nkeys + 1)));
-  SDM_CUDA_CHECK(cudaMalloc(&S.start_new, sizeof(int32_t) * (nkeys + 1)));
-  SDM_CUDA_CHECK(cudaMalloc(&S.stay, sizeof(int32_t) * nkeys));
-  SDM_CUDA_CHECK(cudaMalloc(&S.lower, sizeof(int32_t) * nkeys));
+  setup_blocks();
   SDM_CUDA_CHECK(cudaMallocHost(&S.h_nm, 2 * sizeof(int32_t)));
-  S.order_known = false;
-  SDM_CUDA_CHECK(cudaMalloc(&S.nsel, 2 * sizeof(int32_t)));
-  SDM_CUDA_CHECK(cudaMalloc(&S.nlive, sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMallocHost(&S.h_flags, 2 * kNumFlags * sizeof(int32_t)));
+  for (cudaEvent_t& e : S.flag_ev) SDM_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  SDM_CUDA_CHECK(cudaMalloc(&S.flags, kNumFlags * sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMemset(S.flags, 0, kNumFlags * sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.nsel, 4 * sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.kstart, sizeof(int32_t) * (S.nb + 1)));
   SDM_CUDA_CHECK(cudaMalloc(&S.prec, sizeof(double) * IA * JA));
   SDM_CUDA_CHECK(cudaMalloc(&S.iarea, sizeof(double) * IA * JA));
   SDM_CUDA_CHECK(cudaMalloc(&S.rhow_old, sizeof(double) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.rhow_new, sizeof(double) * nc));
+  SDM_CUDA_CHECK(cudaMemset(S.rhow_old, 0, sizeof(double) * nc));  // the cells outside the interior stay 0
+  SDM_CUDA_CHECK(cudaMemset(S.rhow_new, 0, sizeof(double) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.ivolume, sizeof(double) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.ecoll, sizeof(float) * 22 * 17));
   SDM_CUDA_CHECK(cudaMalloc(&S.events, sizeof(unsigned long long)));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_flag, sizeof(int32_t) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_cells, sizeof(int32_t) * nc));
-  SDM_CUDA_CHECK(cudaMalloc(&S.coal_n, sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.coal_n, 2 * sizeof(int32_t)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.bflag, sizeof(int32_t) * S.nb));
+  SDM_CUDA_CHECK(cudaMalloc(&S.blist, sizeof(int32_t) * S.nb));
+  SDM_CUDA_CHECK(cudaMemset(S.coal_flag, 0, sizeof(int32_t) * nc));  // the cells outside the interior stay 0
   for (float4** p : {&S.mf.z, &S.mf.x, &S.mf.y}) SDM_CUDA_CHECK(cudaMalloc(p, sizeof(float4) * nc));
   {  // (k, i, j) of every cell for k_motion
     std::vector<unsigned long long> h(nc);
@@ -1640,6 +2103,22 @@ void sdm_gpu_init(int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS
 // Stream of the OpenACC queue (acc_get_cuda_stream); all device work of SDM is queued on it.
 void sdm_gpu_set_stream(intptr_t stream) { S.stream = reinterpret_cast<cudaStream_t>(stream); }
 
+// buf: the buffer of the paper's CPU blocks per cell of every level (Fortran k = 1..KA); the sums over the cells
+// of every device block (block_slots)
+void sdm_gpu_set_buffer(const double* buf, int KA) {
+  if (KA != S.g.KA) {
+    std::fprintf(stderr, "SDM_GPU: sdm_gpu_set_buffer with %d levels, the grid has %d\n", KA, S.g.KA);
+    std::abort();
+  }
+  std::vector<double> sum(S.nb, 0.0);
+  for (size_t c = 0; c < S.h_cblk.size(); ++c)
+    if (S.h_cblk[c] >= 0) sum[S.h_cblk[c]] += buf[c % size_t(KA)];
+  S.h_bbuf.resize(S.nb);
+  for (int b = 0; b < S.nb; ++b) S.h_bbuf[b] = int32_t(std::llround(sum[b]));
+  if (!S.bbuf) SDM_CUDA_CHECK(cudaMalloc(&S.bbuf, sizeof(int32_t) * S.nb));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bbuf, S.h_bbuf.data(), sizeof(int32_t) * S.nb, cudaMemcpyHostToDevice));
+}
+
 void sdm_gpu_finalize() {
   if (S.ready) free_state();
 }
@@ -1658,10 +2137,7 @@ void sdm_gpu_load_blocks(int nb, const int* sst, const int* sen2, const int* ksb
                          const int* isba, const int* jsba, int nzb, int nxb, int nyb,
                          const float* sdrk, const float* sdri, const float* sdrj,
                          const int64_t* sdn, const float* sdr, const float* sdasl) {
-  std::vector<int32_t> cell;
-  std::vector<uint64_t> pos;
-  std::vector<int64_t> n;
-  std::vector<float> r, asl;
+  HostSDs h;
   S.src_index.clear();
   S.src_block.clear();
   S.blk_z0.assign(nb, 0);
@@ -1677,33 +2153,18 @@ void sdm_gpu_load_blocks(int nb, const int* sst, const int* sen2, const int* ksb
       int64_t qz = S.blk_z0[b] + int64_t(sdrk[s]);
       int64_t qx = S.blk_x0[b] + int64_t(sdri[s]);
       int64_t qy = S.blk_y0[b] + int64_t(sdrj[s]);
-      cell.push_back(int32_t(g.lin(qz >> kShiftBits, qx >> kShiftBits, qy >> kShiftBits)));
-      pos.push_back(pack_pos(int(qz & (kQG - 1)), int(qx & (kQG - 1)), int(qy & (kQG - 1))));
-      n.push_back(sdn[s]);
-      r.push_back(sdr[s]);
-      asl.push_back(sdasl[s]);
+      h.cell.push_back(int32_t(g.lin(qz >> kShiftBits, qx >> kShiftBits, qy >> kShiftBits)));
+      h.pos.push_back(pack_pos(int(qz & (kQG - 1)), int(qx & (kQG - 1)), int(qy & (kQG - 1))));
+      h.n.push_back(sdn[s]);
+      h.r.push_back(sdr[s]);
+      h.asl.push_back(sdasl[s]);
+      if (S.check) h.src.push_back(int32_t(S.src_index.size()));
       S.src_index.push_back(s);
       S.src_block.push_back(b);
     }
   }
-  S.num = int(cell.size());
-  if (!S.cell) alloc_sd_arrays(S.num);  // sdm_gpu_init with fit = 1
-  if (S.num > S.cap) {
-    std::fprintf(stderr, "SDM_GPU: %d SDs exceed the capacity %d\n", S.num, S.cap);
-    std::abort();
-  }
-  SDM_CUDA_CHECK(cudaMemcpy(S.cell, cell.data(), sizeof(int32_t) * S.num, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.pos, pos.data(), sizeof(uint64_t) * S.num, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.n, n.data(), sizeof(int64_t) * S.num, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.r, r.data(), sizeof(float) * S.num, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.asl, asl.data(), sizeof(float) * S.num, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.nlive, &S.num, sizeof(int32_t), cudaMemcpyHostToDevice));
-  if (S.src) k_iota<<<blocks_for(S.num, 256), 256, 0, S.stream>>>(S.num, S.src);
+  build_layout(h);
   SDM_CUDA_CHECK(cudaGetLastError());
-  S.sorted = false;
-  S.cells_moved = false;
-  S.motion_keys = false;
-  S.order_known = false;
 }
 
 // Motion of all SDs for one microphysics step. The inputs are face velocities, their
@@ -1720,7 +2181,6 @@ void sdm_gpu_motion(const double* velz, const double* velx, const double* vely,
   S.wrap_y = wrap_y != 0;
   MotionInputs in{velz, velx, vely, velz_dx, velz_dy, velx_dy, velx_dz, vely_dx, vely_dz};
   k_scale_fields<<<blocks_for(nc, th), th, 0, S.stream>>>(nc, in, dt, dz, dx, dy, S.mf);
-  if (S.num == 0) return;
   const float fac = float(1.0 / dz * dt * double(kQG));
   if (do_precipitation)
     k_vterm_coefs<<<blocks_for(nc, th), th, 0, S.stream>>>(nc, dens, temp, pres, S.mf.vt);
@@ -1731,17 +2191,12 @@ void sdm_gpu_motion(const double* velz, const double* velx, const double* vely,
     SDM_CUDA_CHECK(cudaMemsetAsync(S.far, 0, sizeof(unsigned), S.stream));
     far = S.far;
   }
-  // the sort keys of the boundary step (valid until the next sort), with the flags it will use
-  const int64_t ncol = int64_t(S.g.IA) * S.g.JA;
-  const bool flags = S.order_known && S.num >= moved_sort_min();
-  k_motion<<<blocks_for(S.num, th), th, 0, S.stream>>>(S.g, S.mf, S.num, S.nlive, S.cell, S.pos,
-                                                     S.r, do_precipitation ? S.mf.vt : nullptr, fac, S.cell_new,
-                                                     S.wrap_x, S.wrap_y, far, S.key_in,
-                                                     S.cell_start + nc + ncol, flags);
+  k_motion<<<block_grid(), th, 0, S.stream>>>(S.g, S.mf, S.bseg, S.bcnt, S.cblk, S.cell, S.pos, S.r,
+                                              do_precipitation ? S.mf.vt : nullptr, fac, S.cell_new, S.wrap_x,
+                                              S.wrap_y, far, S.mflag, S.nbz, S.nbx, S.nby, S.flags, S.clocal,
+                                              S.lcell_new);
   SDM_CUDA_CHECK(cudaGetLastError());
   S.cells_moved = true;
-  S.motion_keys = true;
-  S.motion_key_flags = flags;
 }
 
 // Compare the device positions with the CPU positions after the same motion step.
@@ -1756,15 +2211,19 @@ void sdm_gpu_compare_positions(const float* sdrk, const float* sdri, const float
   SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
   std::vector<int32_t> cell(S.num), src(S.num);
   std::vector<uint64_t> pos(S.num);
+  std::vector<int64_t> nn(S.num);
+  SDM_CUDA_CHECK(cudaMemcpy(nn.data(), S.n, sizeof(int64_t) * S.num, cudaMemcpyDeviceToHost));
   SDM_CUDA_CHECK(cudaMemcpy(src.data(), S.src, sizeof(int32_t) * S.num, cudaMemcpyDeviceToHost));
   // after sdm_gpu_motion: the new cells, wrapped where the CPU version wraps only in its boundary step
   SDM_CUDA_CHECK(cudaMemcpy(cell.data(), S.cells_moved ? S.cell_new : S.cell, sizeof(int32_t) * S.num,
                             cudaMemcpyDeviceToHost));
   SDM_CUDA_CHECK(cudaMemcpy(pos.data(), S.pos, sizeof(uint64_t) * S.num, cudaMemcpyDeviceToHost));
   const Grid& g = S.g;
-  int nd = 0;
+  int nd = 0, nlive = 0;
   int64_t md = 0;
   for (int s = 0; s < S.num; ++s) {
+    if (nn[s] <= 0) continue;  // empty slot
+    ++nlive;
     int64_t c = cell[s];
     int64_t k = c % g.KA, t = c / g.KA, i = t % g.IA, j = t / g.IA;
     int b = S.src_block[src[s]], q = S.src_index[src[s]];
@@ -1778,7 +2237,7 @@ void sdm_gpu_compare_positions(const float* sdrk, const float* sdri, const float
     if (d != 0) ++nd;
     if (d > md) md = d;
   }
-  *ncompared = S.num;
+  *ncompared = nlive;
   *ndiffer = nd;
   *maxdiff = md;
 }
@@ -1788,21 +2247,19 @@ void sdm_gpu_compare_positions(const float* sdrk, const float* sdri, const float
 // step on the device (sdm_gpu_get_rhow).
 void sdm_gpu_condensation(const float* ss, const float* eq_a, const float* dtivfdk, float aslion,
                           float aslmw, double one_pi, double rho_water) {
-  const int64_t nc = S.g.size();
-  const int th = 256;
-  if (!S.sorted) sort_by_cell();
   CondParams p{};
   p.aslion = aslion;
   p.aslmw = aslmw;
   p.asl_ff_fac = (4.3E-6f * 1.0e18f) / 1.0e12f;  // ASL_FF [m3] -> [um3], [pg] -> [g]
   // the new radii go to the work array, which then becomes the radius array (r_old: the radii
   // before the step)
-  k_condensation<<<blocks_for(S.num, kCondThreads), kCondThreads, 0, S.stream>>>(
-      S.num, S.nlive, S.cell, S.asl, ss, eq_a, dtivfdk, p, S.r, S.r_old);
+  k_condensation<<<block_grid(), kCondThreads, 0, S.stream>>>(S.bseg, S.bcnt, S.cell, S.asl, ss, eq_a, dtivfdk, p,
+                                                              S.r, S.r_old);
   std::swap(S.r, S.r_old);
   const double fac = 4.0 / 3.0 * one_pi * rho_water;
-  k_rhow<<<blocks_for(nc * kRhowLanes, th), th, 0, S.stream>>>(nc, S.cell_start, S.n, S.r_old, S.r, S.ivolume, fac,
-                                     S.rhow_old, S.rhow_new);
+const int nw = block_warps();
+  k_block_rhow<<<S.nb, 32 * nw, 2 * sizeof(double) * nw * S.ncb, S.stream>>>(
+      S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, S.n, S.r_old, S.r, S.ivolume, fac, S.rhow_old, S.rhow_new);
   SDM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1820,9 +2277,13 @@ void sdm_gpu_compare_condensation(const float* sdr, const double* rhow_old, cons
   std::vector<int32_t> src(S.num);
   SDM_CUDA_CHECK(cudaMemcpy(r.data(), S.r, sizeof(float) * S.num, cudaMemcpyDeviceToHost));
   SDM_CUDA_CHECK(cudaMemcpy(src.data(), S.src, sizeof(int32_t) * S.num, cudaMemcpyDeviceToHost));
-  int nd = 0;
+  std::vector<int64_t> nn(S.num);
+  SDM_CUDA_CHECK(cudaMemcpy(nn.data(), S.n, sizeof(int64_t) * S.num, cudaMemcpyDeviceToHost));
+  int nd = 0, nlive = 0;
   float mr = 0.0f;
   for (int s = 0; s < S.num; ++s) {
+    if (nn[s] <= 0) continue;  // empty slot
+    ++nlive;
     float rc = sdr[S.src_index[src[s]]];
     float d = std::fabs(r[s] - rc) / std::fabs(rc);
     if (r[s] != rc) ++nd;
@@ -1841,7 +2302,7 @@ void sdm_gpu_compare_condensation(const float* sdr, const double* rhow_old, cons
         dmax = std::max(dmax, std::max(std::fabs(wo[c] - rhow_old[c]), std::fabs(wn[c] - rhow_new[c])));
         vmax = std::max(vmax, std::max(std::fabs(rhow_old[c]), std::fabs(rhow_new[c])));
       }
-  *ncompared = S.num;
+  *ncompared = nlive;
   *ndiffer = nd;
   *max_rel_r = mr;
   *max_rel_rhow = vmax > 0.0 ? dmax / vmax : dmax;
@@ -1855,6 +2316,7 @@ void sdm_gpu_coalescence_setup(const float* ecoll_t, int seed, int rank, int64_t
   S.seed = uint32_t(seed);
   S.rank = uint32_t(rank);
   S.coal_step = uint32_t(first_step);
+  S.steps = first_step;
 }
 
 // Stochastic coalescence for one microphysics step. dens, temp and pres are the fields after
@@ -1879,8 +2341,6 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
       *tm += double(n[s]) * double(r[s]) * double(r[s]) * double(r[s]);
     }
   };
-  // the cell index is built by the condensation; without it (MP_do_condensation = .false.) it is built here
-  if (!S.sorted) sort_by_cell();
   if (with_totals) totals(n_before, m_before);
   k_vterm_coefs<<<blocks_for(nc, th), th, 0, S.stream>>>(nc, dens, temp, pres, S.mf.vt);
   SDM_CUDA_CHECK(cudaMemsetAsync(S.events, 0, sizeof(unsigned long long), S.stream));
@@ -1895,7 +2355,18 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
   p.k1 = S.coal_step++;
   p.rank = S.rank;
   // the cells to coalesce, then one warp per listed cell (enough warps to fill the GPU once)
-  k_coal_flags<<<blocks_for(nc * kFlagLanes, th), th, 0, S.stream>>>(nc, S.cell_start, temp, S.r, S.asl, p, S.coal_flag);
+  k_block_flags<<<S.nb, 32 * block_warps(), 0, S.stream>>>(S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, temp, S.r,
+                                                            S.asl, p,
+                                             S.coal_flag, S.bflag);
+  if (!S.ord_valid) {  // the cells of the blocks with coalescence by cell
+    thrust::counting_iterator<int32_t> itb(0);
+    size_t bb = 0;
+    cub::DeviceSelect::Flagged(nullptr, bb, itb, S.bflag, S.blist, S.coal_n + 1, S.nb, S.stream);
+    ensure_cub(bb);
+    cub::DeviceSelect::Flagged(S.cub_tmp, bb, itb, S.bflag, S.blist, S.coal_n + 1, S.nb, S.stream);
+    k_block_order<<<S.nb, kOrderThreads, 0, S.stream>>>(S.blist, S.coal_n + 1, S.bseg, S.bcnt, S.bcell, S.ncb,
+                                                        S.lcell, S.ord, S.cstart, S.cend);
+  }
   thrust::counting_iterator<int32_t> it(0);
   size_t bytes = 0;
   cub::DeviceSelect::Flagged(nullptr, bytes, it, S.coal_flag, S.coal_cells, S.coal_n, int(nc), S.stream);
@@ -1909,12 +2380,8 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
     SDM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_coalescence, 128, 0));
     coal_blocks = nsm * std::max(per_sm, 1);
   }
-  // the removed key, moved with the flags of the keys of k_motion (no live SD had it in the last sort)
-  const int32_t removed = int32_t(nc + int64_t(S.g.IA) * S.g.JA);
-  k_coalescence<<<coal_blocks, 128, 0, S.stream>>>(S.coal_cells, S.coal_n, S.cell_start, S.ivolume, S.mf.vt,
-                                                   S.ecoll, p, S.n, S.r, S.asl, S.pair, S.events,
-                                                   S.motion_keys ? S.key_in : nullptr,
-                                                   S.motion_key_flags ? (removed | kMovedBit) : removed);
+  k_coalescence<<<coal_blocks, 128, 0, S.stream>>>(S.coal_cells, S.coal_n, S.cstart, S.cend, S.ord, S.ivolume,
+                                                   S.mf.vt, S.ecoll, p, S.n, S.r, S.asl, S.pair, S.events, S.mflag);
   SDM_CUDA_CHECK(cudaGetLastError());
   if (with_totals) {
     SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
@@ -1933,7 +2400,7 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
 // q(KA,IA,JA,4): NH, NC, NR, SND in the interior cells. Device addresses, launched without waiting.
 void sdm_gpu_numbers(const double* dens, const double* temp, float rqc2qr, float aslion, float aslmw,
                      double* q) {
-  if (!S.sorted) sort_by_cell();
+  ensure_ord();
   const Grid& g = S.g;
   const int64_t nc = g.size();
   const int64_t ncell = int64_t(g.KE - g.KS + 1) * (g.IE - g.IS + 1) * (g.JE - g.JS + 1);
@@ -1944,14 +2411,14 @@ void sdm_gpu_numbers(const double* dens, const double* temp, float rqc2qr, float
   p.curvef_fac = 3.3E-7f * 1.0e6f;
   p.rqc2qr = rqc2qr;
   const int th = 128;
-  k_numbers<<<blocks_for(ncell, th), th, 0, S.stream>>>(g, S.cell_start, S.n, S.r, S.asl, temp, dens, S.ivolume,
+  k_numbers<<<blocks_for(ncell, th), th, 0, S.stream>>>(g, S.cstart, S.cend, S.ord, S.n, S.r, S.asl, temp, dens, S.ivolume,
                                                        p, q, q + nc, q + 2 * nc, q + 3 * nc);
   SDM_CUDA_CHECK(cudaGetLastError());
 }
 
 void sdm_gpu_hydrometeors(const double* dens, const double* temp, float rqc2qr, float aslion,
                           float aslmw, double one_pi, double rho_water, double* q) {
-  if (!S.sorted) sort_by_cell();
+  ensure_ord();
   const Grid& g = S.g;
   const int64_t nc = g.size();
   const int64_t ncell = int64_t(g.KE - g.KS + 1) * (g.IE - g.IS + 1) * (g.JE - g.JS + 1);
@@ -1964,7 +2431,7 @@ void sdm_gpu_hydrometeors(const double* dens, const double* temp, float rqc2qr, 
   p.rho_water = rho_water;
   p.one_pi = one_pi;
   const int th = 128;
-  k_hydrometeors<<<blocks_for(ncell, th), th, 0, S.stream>>>(g, S.cell_start, S.n, S.r, S.asl, temp, dens,
+  k_hydrometeors<<<blocks_for(ncell, th), th, 0, S.stream>>>(g, S.cstart, S.cend, S.ord, S.n, S.r, S.asl, temp, dens,
                                                     S.ivolume, p, q, q + nc, q + 2 * nc);
   SDM_CUDA_CHECK(cudaGetLastError());
 }
@@ -1975,53 +2442,52 @@ void sdm_gpu_get_rhow(double* rhow_old, double* rhow_new) {
   SDM_CUDA_CHECK(cudaMemcpyAsync(rhow_new, S.rhow_new, sizeof(double) * nc, cudaMemcpyDefault, S.stream));
 }
 
-// End of the microphysics step: lateral exchange with the neighbours of
-// PRC_next_2Dtopology in the Fortran communicator comm_f, precipitation through the bottom
-// (sflx_rain, IA*JA), removal above the top and of merged SDs, and the sort by cell.
+// End of the microphysics step: lateral exchange with the neighbours of PRC_next_2Dtopology in the Fortran
+// communicator comm_f, precipitation through the bottom (sflx_rain, IA*JA), removal above the top and of
+// merged SDs, and the movers into their new blocks. With one process (periodic in x and y) the host does
+// not wait for the device.
 void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, double dt,
                       double one_pi, double rho_water, double* sflx_rain) {
   const Grid& g = S.g;
-  const int64_t nc = g.size(), ncol = int64_t(g.IA) * g.JA;
+  const int64_t ncol = int64_t(g.IA) * g.JA;
   const int th = 256;
   MPI_Comm comm = MPI_Comm_f2c(MPI_Fint(comm_f));
   int me = 0;
   MPI_Comm_rank(comm, &me);
-  const bool local = west == me && east == me && south == me && north == me;
-  const bool from_order = S.order_known && S.num >= moved_sort_min();
-  const int P0 = S.num;  // places of the last sort (cell_start ends there)
-  // the cells after the motion (sdm_gpu_motion; without it the cells are those of the last sort)
+  const bool wrap_x = west == me && east == me, wrap_y = south == me && north == me;
+  const bool local = wrap_x && wrap_y;
   const bool moved_now = S.cells_moved;
+  if (moved_now && (wrap_x != S.wrap_x || wrap_y != S.wrap_y)) {
+    std::fprintf(stderr, "SDM_GPU: the wraps of sdm_gpu_motion differ from the neighbours of the boundary step\n");
+    std::abort();
+  }
+  S.wrap_x = wrap_x;
+  S.wrap_y = wrap_y;
+  // the cells after the motion (without it the cells of the step; only merged SDs move then)
   const int32_t* cell_new = moved_now ? S.cell_new : S.cell;
-  // the keys written by k_motion (and k_coalescence) when no sort moved the SDs since then
-  auto keys_done = [&] { return moved_now && S.motion_keys && S.motion_key_flags == from_order; };
-  if (local) {  // no other process: one pass
-    if (S.num > 0 && !keys_done())
-      k_boundary_local<<<blocks_for(S.num, th), th, 0, S.stream>>>(g, S.num, S.nlive, S.n, S.cell, cell_new,
-                                                                  S.key_in, S.cell_start + nc + ncol, from_order);
-    if (moved_now) std::swap(S.cell, S.cell_new);
-    S.cells_moved = false;
-    S.motion_keys = false;
-  } else {
-    if (!S.sorted) sort_by_cell();
-    if (!S.cand) {
-      SDM_CUDA_CHECK(cudaMalloc(&S.cand, sizeof(int32_t) * S.cap));
-      const int64_t nk = g.KE - g.KS + 1, ni = g.IE - g.IS + 1, nj = g.JE - g.JS + 1;
-      SDM_CUDA_CHECK(cudaMalloc(&S.edge_off, sizeof(int32_t) * (2 * nk * std::max(ni, nj) + 1)));
-    }
-    // periodic in a direction with one process: wrapped in k_motion, no exchange in that direction
-    const bool wrap_x = west == me && east == me, wrap_y = south == me && north == me;
-    if (moved_now && (wrap_x != S.wrap_x || wrap_y != S.wrap_y)) {
-      std::fprintf(stderr, "SDM_GPU: the wraps of sdm_gpu_motion differ from the neighbours of the boundary step\n");
-      std::abort();
-    }
-    if (S.num > 0 && !keys_done())
-      k_normalize_keys<<<blocks_for(S.num, th), th, 0, S.stream>>>(g, S.num, S.nlive, S.n, S.cell, cell_new, S.key_in,
-                                                                  from_order);
-    if (moved_now) std::swap(S.cell, S.cell_new);
-    S.cells_moved = false;
-    S.motion_keys = false;
-    // the live SDs only from here (the empty places behind them are refilled by received SDs)
+  // the movers in slot order, and their copies with the keys of their destinations
+  {
+    thrust::counting_iterator<int32_t> it(0);
+    size_t bytes = 0;
+    cub::DeviceSelect::Flagged(nullptr, bytes, it, S.mflag, S.sel, S.nsel, S.cap, S.stream);
+    ensure_cub(bytes);
+    cub::DeviceSelect::Flagged(S.cub_tmp, bytes, it, S.mflag, S.sel, S.nsel, S.cap, S.stream);
+  }
+  static int stage_blocks = 0;
+  if (stage_blocks == 0) {
+    int dev = 0, nsm = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+    stage_blocks = 8 * nsm;
+  }
+  k_stage<<<stage_blocks, th, 0, S.stream>>>(g, S.cblk, S.nb, S.nsel, S.stage_cap, S.sel, cell_new, S.pos, S.n, S.r,
+                                             S.asl, S.src, S.tid, S.tir, S.tpr, S.stage, S.skey, S.flags);
+  const int32_t* rstart = nullptr;
+  const int32_t* ridx = nullptr;
+  if (!local) {
+    SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel, sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
     SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
+    const int nm = *S.h_nm;
     unsigned far = 0;  // counted by k_motion
     if (moved_now) SDM_CUDA_CHECK(cudaMemcpy(&far, S.far, sizeof(unsigned), cudaMemcpyDeviceToHost));
     if (far > 0) {
@@ -2029,37 +2495,49 @@ void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, doub
                    "(a step must move an SD by less than one cell)\n", far);
       std::abort();
     }
-    SDM_CUDA_CHECK(cudaMemcpy(&S.num, S.nlive, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    const int nlive_old = S.num;
-    S.key_flags = from_order;  // for k_pack
-    if (!wrap_x) exchange(comm, 0, west, east, S.num);
-    if (!wrap_y) exchange(comm, 1, south, north, nlive_old);
-    const int P = std::max(S.num, P0);
-    if (S.num > nlive_old)
-      k_keys_received<<<blocks_for(S.num - nlive_old, th), th, 0, S.stream>>>(g, nlive_old, S.num, S.cell, S.n,
-                                                                             S.key_in, from_order);
-    if (from_order) {
-      sort_moved(S.key_in, nc + ncol + 1, P);
-    } else {
-      sort_by_key(S.key_in, nc + ncol + 1);
+    if (nm > S.stage_cap) {
+      std::fprintf(stderr, "SDM_GPU: %d moving SDs exceed the stage of %d\n", nm, S.stage_cap);
+      std::abort();
     }
-    k_precipitation<<<blocks_for(ncol, th), th, 0, S.stream>>>(ncol, nc, S.cell_start, S.n, S.r, S.iarea,
-                                                  4.0 / 3.0 * one_pi * rho_water / dt, S.prec);
-    SDM_CUDA_CHECK(cudaMemcpyAsync(sflx_rain, S.prec, sizeof(double) * ncol, cudaMemcpyDefault, S.stream));
-    SDM_CUDA_CHECK(cudaGetLastError());
-    S.sorted = true;
-    static bool reported = false;  // the work arrays of the sorts and the exchange are allocated by now
-    if (!reported) { report_memory("after the first boundary step"); reported = true; }
-    return;
+    int ns = nm;
+    if (!wrap_x) exchange(comm, 0, west, east, ns);
+    if (!wrap_y) exchange(comm, 1, south, north, ns);
+    const int nr = ns - nm;
+    if (nr > 0) {  // the received SDs by key (stable): the movers into every block among them
+      k_iota_from<<<blocks_for(nr, th), th, 0, S.stream>>>(nr, nm, S.sidx);
+      int bits = 1;
+      while ((int64_t(1) << bits) < int64_t(S.nb) + ncol + 2) ++bits;
+      size_t bytes = 0;
+      cub::DeviceRadixSort::SortPairs(nullptr, bytes, S.skey + nm, S.skey_sorted, S.sidx, S.sidx_sorted, nr, 0, bits,
+                                      S.stream);
+      ensure_cub(bytes);
+      cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, S.skey + nm, S.skey_sorted, S.sidx, S.sidx_sorted, nr, 0, bits,
+                                      S.stream);
+      k_key_starts<<<blocks_for(int64_t(S.nb) + 1, th), th, 0, S.stream>>>(nr, S.nb, S.skey_sorted, S.kstart);
+      rstart = S.kstart;
+      ridx = S.sidx_sorted;
+    }
   }
-  if (from_order) sort_moved(S.key_in, nc + ncol + 1, S.num);
-  else sort_by_key(S.key_in, nc + ncol + 1);
-  k_precipitation<<<blocks_for(ncol, th), th, 0, S.stream>>>(ncol, nc, S.cell_start, S.n, S.r, S.iarea,
-                                                4.0 / 3.0 * one_pi * rho_water / dt, S.prec);
+  const Blocks B = blocks();
+  k_mover_ranges<<<blocks_for(S.nb, th), th, 0, S.stream>>>(S.nb, S.bseg, S.bcnt, S.sel, S.nsel, S.stage_cap, S.lstart);
+  k_precipitation<<<blocks_for(ncol, th), th, 0, S.stream>>>(g, B, S.cblk, S.lstart, S.skey, S.stage, S.iarea,
+                                                            4.0 / 3.0 * one_pi * rho_water / dt, S.prec);
   SDM_CUDA_CHECK(cudaMemcpyAsync(sflx_rain, S.prec, sizeof(double) * ncol, cudaMemcpyDefault, S.stream));
+  if (moved_now) {  // the SDs that stay are in their new cells
+    std::swap(S.cell, S.cell_new);
+    std::swap(S.lcell, S.lcell_new);
+  }
+  const Attrs a{S.cell, S.pos, S.n, S.r, S.asl, S.src, S.tid, S.tir, S.tpr, S.mflag, S.lcell, S.clocal};
+  k_block_fill<<<(S.nb + kFillWarps - 1) / kFillWarps, 32 * kFillWarps, 0, S.stream>>>(
+      B, S.bseg, S.bcap, S.bcnt, S.bnew, S.sel, S.lstart, S.stage, S.skey, rstart, ridx, a, S.flags);
   SDM_CUDA_CHECK(cudaGetLastError());
-  S.sorted = true;
-  static bool reported = false;  // the work arrays of the sorts are allocated by now
+  std::swap(S.bcnt, S.bnew);
+  relayout_blocks();
+  S.cells_moved = false;
+  S.ord_valid = false;
+  defrag_blocks();
+  check_flags();
+  static bool reported = false;  // the work arrays of the boundary step are allocated by now
   if (!reported) { report_memory("after the first boundary step"); reported = true; }
 }
 
@@ -2073,10 +2551,11 @@ void sdm_gpu_store_blocks(int nb, int nbz, int nbx, int nby, int repack, int* ss
                           int nyb, float* sdrk, float* sdri, float* sdrj, int64_t* sdn, float* sdr,
                           float* sdasl, int* sen2, int* sdvnum) {
   const Grid& g = S.g;
+  // for a restart file, every block's SDs in cell order first: a run restarted from the file loads them in
+  // that order (build_layout), so that it continues as this run
+  if (!repack) rewrite_blocks();
   SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
-  SDM_CUDA_CHECK(cudaMemcpy(&S.num, S.nlive, sizeof(int32_t), cudaMemcpyDeviceToHost));
-  const int num = S.num;  // live SDs only (the empty entries behind them are dropped)
-  S.order_known = false;  // cell_start still counts the dropped entries
+  const int num = S.num;  // all slots (the empty ones have n = 0 and are skipped)
   // host copies (not initialised: every element is copied)
   std::unique_ptr<int32_t[]> cell(new int32_t[num]);
   std::unique_ptr<uint64_t[]> pos(new uint64_t[num]);
@@ -2174,7 +2653,7 @@ void sdm_gpu_store_blocks(int nb, int nbz, int nbx, int nby, int repack, int* ss
 }
 
 // Tracking numbers (SDM_FLAG_tracking). load_tracking takes them from the CPU block layout for
-// the SDs of the last load_blocks; store_tracking writes them to the slots of the last store_blocks.
+// the SDs of the last load_blocks (load_src: their slots); store_tracking writes them to the slots of the last store_blocks.
 void sdm_gpu_load_tracking(const int* id, const int* irank, const int* prank) {
   if (!S.tid) {
     SDM_CUDA_CHECK(cudaMalloc(&S.tid, sizeof(int32_t) * S.cap));
@@ -2182,9 +2661,11 @@ void sdm_gpu_load_tracking(const int* id, const int* irank, const int* prank) {
     SDM_CUDA_CHECK(cudaMalloc(&S.tpr, sizeof(int32_t) * S.cap));
   }
   const int num = S.num;
-  std::vector<int32_t> a(num), b(num), c(num);
+  std::vector<int32_t> a(num, 0), b(num, 0), c(num, 0);
   for (int s = 0; s < num; ++s) {
-    const int q = S.src_index[s];
+    const int l = S.load_src[size_t(s)];  // the SD of the load in slot s (-1: empty)
+    if (l < 0) continue;
+    const int q = S.src_index[l];
     a[s] = id[q]; b[s] = irank[q]; c[s] = prank[q];
   }
   SDM_CUDA_CHECK(cudaMemcpy(S.tid, a.data(), sizeof(int32_t) * num, cudaMemcpyHostToDevice));
@@ -2227,7 +2708,7 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
   hp.aslmw = aslmw;
   hp.asl_ff_fac = (4.3E-6f * 1.0e18f) / 1.0e12f;  // as sdm_gpu_numbers
   hp.curvef_fac = 3.3E-7f * 1.0e6f;
-  const HistoryPick pick{S.nlive, S.cell, S.n, S.r, S.asl, temp, hp, all != 0};
+  const HistoryPick pick{S.cell, S.n, S.r, S.asl, temp, hp, all != 0};
   // the selected SDs in their order
   size_t bytes = 0;
   thrust::counting_iterator<int32_t> it(0);
@@ -2253,16 +2734,24 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
   // stable sort by block (the slots of sdm_gpu_store_blocks) and the start of every block
   int bits = 1;
   while ((1 << bits) < nb) ++bits;
-  int32_t *key = S.key_tmp, *key_sorted = S.pair, *idx_sorted = S.perm;  // work arrays of the full sort
+  if (nsel > S.hist_cap) {
+    for (int32_t** q : {&S.hist_key, &S.hist_key_sorted, &S.hist_idx}) {
+      cudaFree(*q);
+      SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * nsel));
+    }
+    S.hist_cap = nsel;
+  }
+  if (!S.hist_start) SDM_CUDA_CHECK(cudaMalloc(&S.hist_start, sizeof(int32_t) * (nb + 1)));
+  int32_t *key = S.hist_key, *key_sorted = S.hist_key_sorted, *idx_sorted = S.hist_idx;
   if (nsel > 0) {
     k_history_keys<<<blocks_for(nsel, th), th, 0, S.stream>>>(g, L, nsel, S.sel, S.cell, key);
     cub::DeviceRadixSort::SortPairs(nullptr, bytes, key, key_sorted, S.sel, idx_sorted, nsel, 0, bits, S.stream);
     ensure_cub(bytes);
     cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, key, key_sorted, S.sel, idx_sorted, nsel, 0, bits, S.stream);
   }
-  k_key_starts<<<blocks_for(int64_t(nb) + 1, th), th, 0, S.stream>>>(nsel, nb, key_sorted, S.mstart);
+  k_key_starts<<<blocks_for(int64_t(nb) + 1, th), th, 0, S.stream>>>(nsel, nb, key_sorted, S.hist_start);
   std::vector<int32_t> start(size_t(nb) + 1);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(start.data(), S.mstart, sizeof(int32_t) * (nb + 1), cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemcpyAsync(start.data(), S.hist_start, sizeof(int32_t) * (nb + 1), cudaMemcpyDeviceToHost, S.stream));
   // attributes and positions in chunks
   const bool with_ids = track != 0 && S.tid;
   if (nsel > 0 && !S.hist_stage) SDM_CUDA_CHECK(cudaMalloc(&S.hist_stage, kHistBytes * kHistChunk));

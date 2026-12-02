@@ -16,6 +16,7 @@ module m_sdm_gpu
   public :: sdm_gpu_finalize
   public :: sdm_gpu_set_grid
   public :: sdm_gpu_set_stream
+  public :: sdm_gpu_set_buffer
   public :: sdm_gpu_load_blocks
   public :: sdm_gpu_motion
   public :: sdm_gpu_compare_positions
@@ -58,6 +59,14 @@ module m_sdm_gpu
        import :: c_intptr_t
        integer(c_intptr_t), value :: stream
      end subroutine sdm_gpu_set_stream
+
+     !> Free slots of the device blocks per cell of every level (the buffer of the CPU blocks: sdm_extbuf % of the
+     !> SDs of the whole height, proportional to the air density); before the first sdm_gpu_load_blocks
+     subroutine sdm_gpu_set_buffer( buf, KA ) bind(C, name='sdm_gpu_set_buffer')
+       import :: c_int, c_double
+       integer(c_int), value :: KA
+       real(c_double), intent(in) :: buf(KA)
+     end subroutine sdm_gpu_set_buffer
 
      !> Copy the SDs from the CPU block layout to the device (host arrays)
      subroutine sdm_gpu_load_blocks( nb, sst, sen2, ksba, isba, jsba, nzb, nxb, nyb, &
