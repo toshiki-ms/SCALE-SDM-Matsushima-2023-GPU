@@ -26,6 +26,20 @@ module scale_file_history
   use openacc, only: &
      acc_is_present
 #endif
+#ifdef SCALE_CUDA
+  use openacc, only: &
+     acc_get_cuda_stream, &
+     acc_async_noval
+  use iso_c_binding, only: &
+     c_ptr,          &
+     c_null_ptr,     &
+     c_associated,   &
+     c_loc,          &
+     c_f_pointer,    &
+     c_int,          &
+     c_double,       &
+     c_intptr_t
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -116,6 +130,25 @@ module scale_file_history
   end interface
   procedure(truncate_4D), pointer :: FILE_HISTORY_truncate_4D => NULL()
   public :: FILE_HISTORY_truncate_4D
+
+  abstract interface
+     !> the part of an nd-dimensional array (nd = 2, 3) that FILE_HISTORY_truncate_<nd>D copies without
+     !> interpolation: box = first element (0-based) and number of elements along k, i, j (k: 0 and 1 for
+     !> 2-D), fill = the 0-based ranges [0,fill(1)), [fill(2),fill(3)) of i and [0,fill(4)),
+     !> [fill(5),fill(6)) of j set to the missing value (all 0 without fill_halo); ok = .false.: the
+     !> truncation interpolates
+     subroutine box( nd, dim_type, zcoord, fill_halo, bx, fill, ok )
+       integer,          intent(in)  :: nd
+       character(len=*), intent(in)  :: dim_type
+       character(len=*), intent(in)  :: zcoord
+       logical,          intent(in)  :: fill_halo
+       integer,          intent(out) :: bx(6)
+       integer,          intent(out) :: fill(6)
+       logical,          intent(out) :: ok
+     end subroutine box
+  end interface
+  procedure(box), pointer :: FILE_HISTORY_box => NULL()
+  public :: FILE_HISTORY_box
 
 
   interface FILE_HISTORY_Set_AssociatedCoordinate
@@ -305,6 +338,33 @@ module scale_file_history
   logical,  allocatable :: dev_active(:)        !< (variant id) the current sum is on the GPU
 #endif
 
+  ! data of arrays that are on the GPU prepared there (scale_file_history_cuda.cu): the part of the
+  ! array in the stored type, in pinned host memory, which the writer takes when it is valid; the
+  ! model does not wait for the GPU to write history
+#ifdef SCALE_CUDA
+  logical :: FILE_HISTORY_use_cuda   = .true.  !< prepare the data of GPU arrays on the GPU
+#else
+  logical :: FILE_HISTORY_use_cuda   = .false.
+#endif
+  logical :: FILE_HISTORY_check_cuda = .false. !< prepare them both ways, log the differences and write the host data
+#ifdef SCALE_CUDA
+  type(c_ptr), allocatable :: dev_staged(:)    !< (variant id) data prepared at the put, c_null_ptr: none
+
+  interface
+     function file_history_stage_c( src, ka, ia, k0, nk, i0, ni, j0, nj, fill, rmiss, div, prec, stream ) &
+          result( staged ) bind(C, name='file_history_stage_c')
+       import c_ptr, c_int, c_double, c_intptr_t
+       real(c_double),      intent(in) :: src(*) ! device address
+       integer(c_int),      value :: ka, ia, k0, nk, i0, ni, j0, nj
+       integer(c_int)             :: fill(6)
+       real(c_double),      value :: rmiss, div
+       integer(c_int),      value :: prec
+       integer(c_intptr_t), value :: stream
+       type(c_ptr)                :: staged
+     end function file_history_stage_c
+  end interface
+#endif
+
   integer                    :: FILE_HISTORY_nvar_inputs
   type(var_in),  allocatable :: FILE_HISTORY_var_inputs(:)
 
@@ -417,6 +477,8 @@ contains
        FILE_HISTORY_AGGREGATE,                 &
        FILE_HISTORY_FORMAT,                    &
        FILE_HISTORY_OPTIONS,                   &
+       FILE_HISTORY_use_cuda,                  &
+       FILE_HISTORY_check_cuda,                &
        debug
 
     character(len=H_SHORT) :: NAME              !> name of variable (in the code)
@@ -514,6 +576,18 @@ contains
        call PRC_abort
     endif
     LOG_NML(PARAM_FILE_HISTORY)
+
+#ifdef SCALE_CUDA
+    if ( ( FILE_HISTORY_use_cuda .or. FILE_HISTORY_check_cuda ) .and. RP /= DP ) then
+       LOG_ERROR("FILE_HISTORY_Setup",*) 'the CUDA version needs double precision'
+       call PRC_abort
+    endif
+#else
+    if ( FILE_HISTORY_use_cuda .or. FILE_HISTORY_check_cuda ) then
+       LOG_ERROR("FILE_HISTORY_Setup",*) 'FILE_HISTORY_use_cuda and FILE_HISTORY_check_cuda need the CUDA build (SCALE_ENABLE_CUDA=T)'
+       call PRC_abort
+    endif
+#endif
 
     select case ( FILE_HISTORY_FORMAT )
     case ( 'NETCDF' )
@@ -1124,6 +1198,7 @@ contains
     logical  :: do_put
 
     integer :: i, id
+    logical :: stage
 
     intrinsic shape
     !---------------------------------------------------------------------------
@@ -1136,15 +1211,22 @@ contains
 
     call PROF_rapstart('FILE_HISTORY_OUT', 2)
 
+    stage = .false.
 #ifdef _OPENACC
     ! an array that lives on the GPU is copied back only when it is put; time averages of it are
-    ! summed on the GPU
+    ! summed on the GPU.
+    ! With FILE_HISTORY_use_cuda, the data of snapshots are prepared on the GPU instead (dev_stage)
     if ( acc_is_present(var) ) then
        if ( dev_put_2D( itemid, var ) ) then
           call PROF_rapend('FILE_HISTORY_OUT', 2)
           return
        endif
-       !$acc update host(var)
+#ifdef SCALE_CUDA
+       stage = dev_stage_ok( itemid, 2 ) .and. is_contiguous(var)
+#endif
+       if ( .not. stage .or. FILE_HISTORY_check_cuda ) then
+          !$acc update host(var)
+       end if
     end if
 #endif
 
@@ -1187,11 +1269,20 @@ contains
          deallocate( buffer )
          FILE_HISTORY_vars(id)%timesum = FILE_HISTORY_vars(id)%timesum + dt
       else
-         call FILE_HISTORY_truncate_2D( var(:,:),               & ! (in)
-                                        FILE_HISTORY_dims(dimid)%name,   & ! (in)
-                                        FILE_HISTORY_vars(id)%zcoord,    & ! (in)
-                                        FILE_HISTORY_vars(id)%fill_halo, & ! (in)
-                                        FILE_HISTORY_vars(id)%varsum(:)  ) ! (out)
+#ifdef SCALE_CUDA
+         if ( stage ) then
+            !$acc host_data use_device(var)
+            call dev_stage( id, 2, var, 1, size(var,1), 1.0_DP )
+            !$acc end host_data
+         end if
+#endif
+         if ( .not. stage .or. FILE_HISTORY_check_cuda ) then
+            call FILE_HISTORY_truncate_2D( var(:,:),               & ! (in)
+                                           FILE_HISTORY_dims(dimid)%name,   & ! (in)
+                                           FILE_HISTORY_vars(id)%zcoord,    & ! (in)
+                                           FILE_HISTORY_vars(id)%fill_halo, & ! (in)
+                                           FILE_HISTORY_vars(id)%varsum(:)  ) ! (out)
+         end if
          FILE_HISTORY_vars(id)%timesum = 0.0_DP
       endif
 
@@ -1271,6 +1362,7 @@ contains
     logical  :: do_put
 
     integer :: i, id
+    logical :: stage
 
     intrinsic shape
     !---------------------------------------------------------------------------
@@ -1283,10 +1375,17 @@ contains
 
     call PROF_rapstart('FILE_HISTORY_OUT', 2)
 
+    stage = .false.
 #ifdef _OPENACC
-    ! an array that lives on the GPU is copied back only when it is put
+    ! an array that lives on the GPU is copied back only when it is put.
+    ! With FILE_HISTORY_use_cuda, the data of snapshots are prepared on the GPU instead (dev_stage)
     if ( acc_is_present(var) ) then
-       !$acc update host(var)
+#ifdef SCALE_CUDA
+       stage = dev_stage_ok( itemid, 3 ) .and. is_contiguous(var)
+#endif
+       if ( .not. stage .or. FILE_HISTORY_check_cuda ) then
+          !$acc update host(var)
+       end if
     end if
 #endif
 
@@ -1326,11 +1425,20 @@ contains
          deallocate( buffer )
          FILE_HISTORY_vars(id)%timesum = FILE_HISTORY_vars(id)%timesum + dt
       else
-         call FILE_HISTORY_truncate_3D( var(:,:,:),               & ! (in)
-                                        FILE_HISTORY_dims(dimid)%name,   & ! (in)
-                                        FILE_HISTORY_vars(id)%zcoord,    & ! (in)
-                                        FILE_HISTORY_vars(id)%fill_halo, & ! (in)
-                                        FILE_HISTORY_vars(id)%varsum(:)  ) ! (out)
+#ifdef SCALE_CUDA
+         if ( stage ) then
+            !$acc host_data use_device(var)
+            call dev_stage( id, 3, var, size(var,1), size(var,2), 1.0_DP )
+            !$acc end host_data
+         end if
+#endif
+         if ( .not. stage .or. FILE_HISTORY_check_cuda ) then
+            call FILE_HISTORY_truncate_3D( var(:,:,:),               & ! (in)
+                                           FILE_HISTORY_dims(dimid)%name,   & ! (in)
+                                           FILE_HISTORY_vars(id)%zcoord,    & ! (in)
+                                           FILE_HISTORY_vars(id)%fill_halo, & ! (in)
+                                           FILE_HISTORY_vars(id)%varsum(:)  ) ! (out)
+         end if
          FILE_HISTORY_vars(id)%timesum = 0.0_DP
       endif
 
@@ -2921,7 +3029,11 @@ contains
     use scale_calendar, only: &
        CALENDAR_sec2unit
     use scale_file, only: &
-       FILE_Write
+       FILE_Write,        &
+       FILE_write_staged, &
+       FILE_staged_release
+    use scale_file_h, only: &
+       FILE_REAL4
     implicit none
 
     integer, intent(in) :: id
@@ -2930,6 +3042,7 @@ contains
     integer  :: dimid, zid
     real(DP) :: time_str, time_end
     real(DP) :: sec_str,  sec_end
+    logical  :: staged
     integer  :: i
     !---------------------------------------------------------------------------
 
@@ -2964,7 +3077,12 @@ contains
 #ifdef _OPENACC
     call dev_fetch( id )
 #endif
-    if ( .NOT. FILE_HISTORY_vars(id)%flag_clear .AND. FILE_HISTORY_vars(id)%taverage ) then
+    staged = .false.
+#ifdef SCALE_CUDA
+    if ( allocated(dev_staged) ) staged = c_associated( dev_staged(id) )
+#endif
+    if ( .NOT. FILE_HISTORY_vars(id)%flag_clear .AND. FILE_HISTORY_vars(id)%taverage &
+         .AND. ( .NOT. staged .OR. FILE_HISTORY_check_cuda ) ) then
        do i = 1, FILE_HISTORY_vars(id)%size
           if ( FILE_HISTORY_vars(id)%varsum(i) /= RMISS ) then
              FILE_HISTORY_vars(id)%varsum(i) = FILE_HISTORY_vars(id)%varsum(i) / FILE_HISTORY_vars(id)%timesum
@@ -2999,19 +3117,45 @@ contains
           ! being 0 indicates a 1D history variable, which will only be written by the
           ! south-most processes in parallel, or a z axis to be written by rank 0 only
 
-          call FILE_Write( FILE_HISTORY_vars(id)%vid,                   & ! [IN]
-                           FILE_HISTORY_vars(id)%varsum(:),             & ! [IN]
-                           time_str,                                    & ! [IN]
-                           time_end,                                    & ! [IN]
-                           ndims=FILE_HISTORY_dims(dimid)%ndims,        & ! ndims before reshape
-                           count=FILE_HISTORY_dims(dimid)%count(:,zid), & ! global subarray lengths
-                           start=FILE_HISTORY_dims(dimid)%start(:,zid)  ) ! global subarray start indices
+#ifdef SCALE_CUDA
+          if ( staged ) then
+             if ( FILE_HISTORY_check_cuda ) then
+                call dev_check( id )
+             else
+                call FILE_write_staged( FILE_HISTORY_vars(id)%vid,                             & ! [IN]
+                                        dev_staged(id),                                        & ! [IN]
+                                        merge(4, 8, FILE_HISTORY_vars(id)%dtype == FILE_REAL4), & ! [IN]
+                                        time_str,                                              & ! [IN]
+                                        time_end,                                              & ! [IN]
+                                        FILE_HISTORY_dims(dimid)%ndims,                        & ! ndims before reshape
+                                        FILE_HISTORY_dims(dimid)%count(:,zid),                 & ! global subarray lengths
+                                        FILE_HISTORY_dims(dimid)%start(:,zid)                  ) ! global subarray start indices
+                dev_staged(id) = c_null_ptr ! released by the writer
+             end if
+          end if
+#endif
+          if ( .NOT. staged .OR. FILE_HISTORY_check_cuda ) then
+             call FILE_Write( FILE_HISTORY_vars(id)%vid,                   & ! [IN]
+                              FILE_HISTORY_vars(id)%varsum(:),             & ! [IN]
+                              time_str,                                    & ! [IN]
+                              time_end,                                    & ! [IN]
+                              ndims=FILE_HISTORY_dims(dimid)%ndims,        & ! ndims before reshape
+                              count=FILE_HISTORY_dims(dimid)%count(:,zid), & ! global subarray lengths
+                              start=FILE_HISTORY_dims(dimid)%start(:,zid)  ) ! global subarray start indices
+          end if
        end if
     else
        if ( laststep_write < step_now ) then
           LOG_PROGRESS(*) 'history output is suppressed'
        endif
     endif
+
+#ifdef SCALE_CUDA
+    if ( staged ) then ! not written (suppressed, or the check)
+       if ( c_associated( dev_staged(id) ) ) call FILE_staged_release( dev_staged(id) )
+       dev_staged(id) = c_null_ptr
+    end if
+#endif
 
     FILE_HISTORY_vars(id)%laststep_write = step_now
     FILE_HISTORY_vars(id)%flag_clear     = .true.
@@ -3335,6 +3479,15 @@ contains
     off = dev_off(id)
     n1 = dev_n1(id)
     n2 = dev_n2(id)
+#ifdef SCALE_CUDA
+    ! the time average prepared on the GPU (FILE_HISTORY_use_cuda)
+    if ( dev_stage_var_ok( id, 2 ) ) then
+       !$acc host_data use_device(dev_pool)
+       call dev_stage( id, 2, dev_pool(off+1), 1, n1, FILE_HISTORY_vars(id)%timesum )
+       !$acc end host_data
+       if ( .not. FILE_HISTORY_check_cuda ) return
+    end if
+#endif
     !$acc update host(dev_pool(off+1:off+n1*n2))
     allocate( work(n1,n2) )
     do j = 1, n2
@@ -3352,6 +3505,147 @@ contains
 
     return
   end subroutine dev_fetch
+#endif
+
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> whether the data of variant id of an nd-dimensional item (nd = 2, 3) can be prepared on the GPU:
+  !> FILE_HISTORY_use_cuda or FILE_HISTORY_check_cuda, a floating-point type, and no interpolation
+  function dev_stage_var_ok( id, nd ) result( ok )
+    use scale_file_h, only: &
+       FILE_REAL4, &
+       FILE_REAL8
+    implicit none
+    integer, intent(in) :: id
+    integer, intent(in) :: nd
+    logical :: ok
+
+    integer :: bx(6), fill(6)
+    !---------------------------------------------------------------------------
+
+    ok = .false.
+    if ( .not. ( FILE_HISTORY_use_cuda .or. FILE_HISTORY_check_cuda ) ) return
+    if ( .not. associated(FILE_HISTORY_box) ) return
+    if ( FILE_HISTORY_vars(id)%dtype /= FILE_REAL4 .and. FILE_HISTORY_vars(id)%dtype /= FILE_REAL8 ) return
+    call FILE_HISTORY_box( nd, FILE_HISTORY_dims(FILE_HISTORY_vars(id)%dimid)%name, & ! (in)
+                           FILE_HISTORY_vars(id)%zcoord, FILE_HISTORY_vars(id)%fill_halo, & ! (in)
+                           bx, fill, ok )                                                  ! (out)
+    if ( ok ) ok = bx(2) * bx(4) * bx(6) == FILE_HISTORY_vars(id)%size
+
+    return
+  end function dev_stage_var_ok
+
+  !-----------------------------------------------------------------------------
+  !> whether the data of all variants of item itemid (snapshots) can be prepared on the GPU
+  function dev_stage_ok( itemid, nd ) result( ok )
+    implicit none
+    integer, intent(in) :: itemid
+    integer, intent(in) :: nd
+    logical :: ok
+
+    integer :: iv, id
+    !---------------------------------------------------------------------------
+
+    ok = .false.
+    do iv = 1, FILE_HISTORY_var_inputs(itemid)%nvariants
+       id = FILE_HISTORY_var_inputs(itemid)%variants(iv)
+       if ( FILE_HISTORY_vars(id)%taverage ) return
+       if ( .not. dev_stage_var_ok( id, nd ) ) return
+    enddo
+    ok = .true.
+
+    return
+  end function dev_stage_ok
+
+  !-----------------------------------------------------------------------------
+  !> prepare the data of variant id on the GPU (scale_file_history_cuda.cu) from src, the device
+  !> address of an nd-dimensional array with leading dimensions ka and ia (nd = 2: ka = 1); div: the
+  !> time of a time average (its sums are divided by it), 1 for a snapshot. The data are taken by
+  !> FILE_HISTORY_Write_OneVar.
+  subroutine dev_stage( id, nd, src, ka, ia, div )
+    use scale_file, only: &
+       FILE_staged_release
+    use scale_file_h, only: &
+       RMISS => FILE_RMISS, &
+       FILE_REAL4
+    implicit none
+    integer,  intent(in) :: id
+    integer,  intent(in) :: nd
+    real(DP), intent(in) :: src(*)
+    integer,  intent(in) :: ka
+    integer,  intent(in) :: ia
+    real(DP), intent(in) :: div
+
+    integer :: bx(6), fill(6), prec
+    logical :: ok
+    !---------------------------------------------------------------------------
+
+    call FILE_HISTORY_box( nd, FILE_HISTORY_dims(FILE_HISTORY_vars(id)%dimid)%name, & ! (in)
+                           FILE_HISTORY_vars(id)%zcoord, FILE_HISTORY_vars(id)%fill_halo, & ! (in)
+                           bx, fill, ok )                                                  ! (out)
+    if ( .not. allocated(dev_staged) ) then
+       allocate( dev_staged(size(FILE_HISTORY_vars)) )
+       dev_staged(:) = c_null_ptr
+    endif
+    if ( c_associated(dev_staged(id)) ) call FILE_staged_release( dev_staged(id) )
+    prec = 8
+    if ( FILE_HISTORY_vars(id)%dtype == FILE_REAL4 ) prec = 4
+    dev_staged(id) = file_history_stage_c( src, ka, ia, bx(1), bx(2), bx(3), bx(4), bx(5), bx(6), fill, &
+                                           RMISS, div, prec, acc_get_cuda_stream(acc_async_noval)      )
+
+    return
+  end subroutine dev_stage
+
+  !-----------------------------------------------------------------------------
+  !> FILE_HISTORY_check_cuda: compare the data of variant id prepared on the GPU with the host data
+  !> (varsum in the stored type) and log the number of values that are not bitwise equal; the host
+  !> data are written
+  subroutine dev_check( id )
+    use scale_file, only: &
+       FILE_staged_wait, &
+       FILE_staged_release
+    use scale_file_h, only: &
+       FILE_REAL4
+    implicit none
+    integer, intent(in) :: id
+
+    type(c_ptr)       :: data
+    real(SP), pointer :: d4(:)
+    real(DP), pointer :: d8(:)
+    real(SP) :: h4
+    real(DP) :: dmax
+    integer  :: n, ndiff, i
+    !---------------------------------------------------------------------------
+
+    call FILE_staged_wait( dev_staged(id), data )
+    n = FILE_HISTORY_vars(id)%size
+    ndiff = 0
+    dmax = 0.0_DP
+    if ( FILE_HISTORY_vars(id)%dtype == FILE_REAL4 ) then
+       call c_f_pointer( data, d4, (/ n /) )
+       do i = 1, n
+          h4 = real( FILE_HISTORY_vars(id)%varsum(i), SP )
+          if ( transfer(d4(i), 0) /= transfer(h4, 0) ) then
+             ndiff = ndiff + 1
+             dmax = max( dmax, abs( real(d4(i),DP) - real(h4,DP) ) )
+          end if
+       enddo
+    else
+       call c_f_pointer( data, d8, (/ n /) )
+       do i = 1, n
+          if ( transfer(d8(i), 0_8) /= transfer(FILE_HISTORY_vars(id)%varsum(i), 0_8) ) then
+             ndiff = ndiff + 1
+             dmax = max( dmax, abs( d8(i) - FILE_HISTORY_vars(id)%varsum(i) ) )
+          end if
+       enddo
+    end if
+    LOG_INFO("FILE_HISTORY_check_cuda",*) trim(FILE_HISTORY_vars(id)%name), ': ', ndiff, ' of ', n, &
+                                          ' values differ, max |difference| = ', dmax
+    call FILE_staged_release( dev_staged(id) )
+    dev_staged(id) = c_null_ptr
+
+    return
+  end subroutine dev_check
 #endif
 
 end module scale_file_history

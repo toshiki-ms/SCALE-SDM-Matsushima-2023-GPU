@@ -87,7 +87,8 @@ contains
        FILE_HISTORY_Set_NowDate, &
        FILE_HISTORY_truncate_1D, &
        FILE_HISTORY_truncate_2D, &
-       FILE_HISTORY_truncate_3D
+       FILE_HISTORY_truncate_3D, &
+       FILE_HISTORY_box
     use scale_prc, only: &
        PRC_masterrank, &
        PRC_myrank
@@ -265,6 +266,7 @@ contains
     FILE_HISTORY_truncate_1D => FILE_HISTORY_CARTESC_truncate_1D
     FILE_HISTORY_truncate_2D => FILE_HISTORY_CARTESC_truncate_2D
     FILE_HISTORY_truncate_3D => FILE_HISTORY_CARTESC_truncate_3D
+    FILE_HISTORY_box         => FILE_HISTORY_CARTESC_box
 
     return
   end subroutine FILE_HISTORY_CARTESC_setup
@@ -737,6 +739,118 @@ contains
 
     return
   end subroutine FILE_HISTORY_CARTESC_truncate_2D
+
+  !-----------------------------------------------------------------------------
+  !> the part of an array that FILE_HISTORY_CARTESC_truncate_2D (nd = 2) or _3D (nd = 3) copies
+  !> without interpolation; see FILE_HISTORY_box in scale_file_history
+  subroutine FILE_HISTORY_CARTESC_box( &
+       nd, dim_type, zcoord, fill_halo, &
+       bx, fill, ok )
+    use scale_interp_vert, only: &
+       INTERP_available
+    use scale_prc_cartesC, only: &
+       PRC_HAS_D
+    implicit none
+
+    integer,          intent(in)  :: nd
+    character(len=*), intent(in)  :: dim_type
+    character(len=*), intent(in)  :: zcoord
+    logical,          intent(in)  :: fill_halo
+    integer,          intent(out) :: bx(6)
+    integer,          intent(out) :: fill(6)
+    logical,          intent(out) :: ok
+
+    integer :: isize,  jsize,  ksize
+    integer :: istart, jstart, kstart
+    logical :: atmos
+    !---------------------------------------------------------------------------
+
+    ok = .false.
+    bx(:) = 0
+    fill(:) = 0
+
+    select case ( nd )
+    case ( 2 )
+       select case( dim_type )
+       case ( 'XY', 'XYH' )
+          isize  = im
+          istart = ims
+       case ( 'XHY', 'XHYH' )
+          isize  = imh
+          istart = imsh
+       case default
+          return
+       end select
+       select case ( dim_type )
+       case ( 'XY', 'XHY' )
+          jsize  = jm
+          jstart = jms
+       case ( 'XYH', 'XHYH' )
+          jsize  = jmh
+          jstart = jmsh
+       case default
+          return
+       end select
+       ksize  = 1
+       kstart = 1
+    case ( 3 )
+       if ( index( dim_type, 'XH' ) == 0 ) then
+          isize  = im
+          istart = ims
+       else
+          isize  = imh
+          istart = imsh
+       end if
+       if ( index( dim_type, 'YH' ) == 0 ) then
+          jsize  = jm
+          jstart = jms
+       else
+          jsize  = jmh
+          jstart = jmsh
+       end if
+       select case( dim_type(1:1) )
+       case ( 'Z' )
+          ksize  = KMAX
+          kstart = KS
+          atmos = .true.
+       case ( 'O' )
+          ksize  = OKMAX
+          kstart = OKS
+          atmos = .false.
+       case ( 'L' )
+          ksize  = LKMAX
+          kstart = LKS
+          atmos = .false.
+       case ( 'U' )
+          ksize  = UKMAX
+          kstart = UKS
+          atmos = .false.
+       case default
+          return
+       end select
+       if ( dim_type(2:2) == 'H' ) then
+          if( PRC_HAS_D ) then
+             ksize  = KMAX
+             kstart = KS
+          else
+             ksize  = KMAX+1
+             kstart = KS-1
+          endif
+       end if
+       if ( atmos .and. ( ksize == FILE_HISTORY_CARTESC_MODEL_nlayer .or. ksize == FILE_HISTORY_CARTESC_MODEL_nlayer+1 ) ) then
+          if ( zcoord == "z" .and. INTERP_available ) return
+          if ( zcoord == "pressure" ) return
+       end if
+    case default
+       return
+    end select
+
+    bx(:) = (/ kstart-1, ksize, istart-1, isize, jstart-1, jsize /)
+    if ( fill_halo ) fill(:) = (/ IS-istart, IE-istart+1, ime-istart+1, JS-jstart, JE-jstart+1, jme-jstart+1 /)
+    ok = .true.
+
+    return
+  end subroutine FILE_HISTORY_CARTESC_box
 
   !-----------------------------------------------------------------------------
   !> truncate 3D data to history buffer

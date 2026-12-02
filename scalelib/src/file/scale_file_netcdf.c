@@ -146,6 +146,8 @@ static int nt = 0;
  * file_aio_call_c queues a call of a function (a writer that uses NetCDF directly, as the SD history)
  * that the worker makes in the same order; its data must stay unchanged until the next wait. The
  * function returns a NetCDF status, which is reported like the other errors of the worker.
+ * file_write_staged_c queues a write of data that become valid later (file_staged_t): the worker
+ * waits for them (ready) and releases them after the write, without a copy by the model.
  */
 #include <pthread.h>
 #include <string.h>
@@ -162,6 +164,7 @@ typedef struct aio_op {
   size_t ndims;             /* AIO_PUT_VARA */
   size_t start[NC_MAX_VAR_DIMS], count[NC_MAX_VAR_DIMS];
   void *data;
+  file_staged_t *staged;    /* AIO_PUT_VARA of staged data (data NULL) */
   size_t bytes;
   int (*fn)( void );        /* AIO_CALL */
   int (*job)( void* );      /* AIO_JOB: called with arg, which it frees */
@@ -197,12 +200,18 @@ static void *aio_worker( void *arg )
     case AIO_PUT_VAR1_DOUBLE:
       status = nc_put_var1_double(op->ncid, op->varid, op->index, &op->value);
       break;
-    case AIO_PUT_VARA:
-      if ( op->precision == 8 )
-        status = nc_put_vara_double(op->ncid, op->varid, op->start, op->count, (const double*)op->data);
+    case AIO_PUT_VARA: {
+      const void *data = op->data;
+      if ( op->staged ) data = op->staged->ready(op->staged) == 0 ? op->staged->data : NULL;
+      if ( data == NULL )
+        status = FILE_STAGED_ERROR;
+      else if ( op->precision == 8 )
+        status = nc_put_vara_double(op->ncid, op->varid, op->start, op->count, (const double*)data);
       else
-        status = nc_put_vara_float(op->ncid, op->varid, op->start, op->count, (const float*)op->data);
+        status = nc_put_vara_float(op->ncid, op->varid, op->start, op->count, (const float*)data);
+      if ( op->staged ) op->staged->release(op->staged);
       break;
+    }
     case AIO_SYNC:
       status = nc_sync(op->ncid);
       break;
@@ -265,6 +274,10 @@ int file_aio_drain_c( void )
   pthread_mutex_unlock(&aio_mutex);
   if ( status == ZARR_JOB_ERROR ) {
     fprintf(stderr, "Error: in the output worker (Zarr chunk; see above)\n");
+    return ERROR_CODE;
+  }
+  if ( status == FILE_STAGED_ERROR ) {
+    fprintf(stderr, "Error: in the output worker (staged data; see above)\n");
     return ERROR_CODE;
   }
   if ( status != NC_NOERR ) {
@@ -2200,17 +2213,11 @@ int file_flush_c( const int fid ) // (in)
   return SUCCESS_CODE;
 }
 
-int file_write_data_c( const int     fid,       // (in)
-		       const int     vid,       // (in)
-		       const void   *var,       // (in)
-		       const double  t_start,   // (in)
-		       const double  t_end,     // (in)
-		       const int     ndims,     // (in)
-		       const int     precision, // (in)
-		       const int    *start,     // (in)
-		       const int    *count)     // (in)
+/* the data are var, or staged (async files only), which the worker releases */
+static int write_data( const int fid, const int vid, const void *var, file_staged_t *staged,
+		       const double t_start, const double t_end, const int ndims,
+		       const int precision, const int *start, const int *count )
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_data(files[fid]->zarr, vid, var, t_start, t_end, ndims, precision, start, count);
   int ncid, varid;
   MPI_Offset *str, *cnt;
   int ret;
@@ -2331,8 +2338,12 @@ int file_write_data_c( const int     fid,       // (in)
       n *= op->count[i];
     }
     op->bytes = n * (size_t)precision;
-    op->data = malloc(op->bytes > 0 ? op->bytes : 1);
-    memcpy(op->data, var, op->bytes);
+    if ( staged ) {
+      op->staged = staged;
+    } else {
+      op->data = malloc(op->bytes > 0 ? op->bytes : 1);
+      memcpy(op->data, var, op->bytes);
+    }
     return aio_push(op);
   }
 
@@ -2360,6 +2371,56 @@ int file_write_data_c( const int     fid,       // (in)
   }
 
   return SUCCESS_CODE;
+}
+
+int file_write_data_c( const int     fid,       // (in)
+		       const int     vid,       // (in)
+		       const void   *var,       // (in)
+		       const double  t_start,   // (in)
+		       const double  t_end,     // (in)
+		       const int     ndims,     // (in)
+		       const int     precision, // (in)
+		       const int    *start,     // (in)
+		       const int    *count)     // (in)
+{
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_data(files[fid]->zarr, vid, var, t_start, t_end, ndims, precision, start, count);
+  return write_data(fid, vid, var, NULL, t_start, t_end, ndims, precision, start, count);
+}
+
+/* as file_write_data_c, with data that become valid later; staged is released by the writer */
+int file_write_staged_c( const int      fid,       // (in)
+			 const int      vid,       // (in)
+			 file_staged_t *staged,    // (in)
+			 const double   t_start,   // (in)
+			 const double   t_end,     // (in)
+			 const int      ndims,     // (in)
+			 const int      precision, // (in)
+			 const int     *start,     // (in)
+			 const int     *count)     // (in)
+{
+  int ret;
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_write_staged(files[fid]->zarr, vid, staged, t_start, t_end, ndims, precision, start, count);
+  if ( files[fid] != NULL && files[fid]->async ) return write_data(fid, vid, NULL, staged, t_start, t_end, ndims, precision, start, count);
+  if ( staged->ready(staged) != 0 ) {  /* written now */
+    staged->release(staged);
+    return ERROR_CODE;
+  }
+  ret = write_data(fid, vid, staged->data, NULL, t_start, t_end, ndims, precision, start, count);
+  staged->release(staged);
+  return ret;
+}
+
+/* wait for staged data (0: valid); data: their address */
+int file_staged_wait_c( file_staged_t *staged, // (in)
+			void **data )          // (out)
+{
+  *data = staged->data;
+  return staged->ready(staged) == 0 ? SUCCESS_CODE : ERROR_CODE;
+}
+
+void file_staged_release_c( file_staged_t *staged ) // (in)
+{
+  staged->release(staged);
 }
 
 int file_close_c( const int  fid,    // (in)

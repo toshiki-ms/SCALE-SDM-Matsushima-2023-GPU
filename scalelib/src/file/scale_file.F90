@@ -73,6 +73,9 @@ module scale_file
   public :: FILE_redef
   public :: FILE_flush
   public :: FILE_aio_wait
+  public :: FILE_write_staged
+  public :: FILE_staged_wait
+  public :: FILE_staged_release
   public :: FILE_close
   public :: FILE_close_all
   public :: FILE_attach_buffer
@@ -5599,6 +5602,79 @@ contains
 
     return
   end subroutine FILE_aio_wait
+
+  !-----------------------------------------------------------------------------
+  !> Write data that become valid later, as the history data staged on the GPU (file_staged_t in
+  !> scale_file_staged.h), with precision 4 (REAL4) or 8 (REAL8); the writer waits for them and
+  !> releases them. ndims, count and start as in FILE_write of 1-D data.
+  subroutine FILE_write_staged( &
+      vid, staged, precision, &
+      t_start, t_end,         &
+      ndims, count, start     )
+    implicit none
+
+    integer,     intent(in) :: vid
+    type(c_ptr), intent(in) :: staged
+    integer,     intent(in) :: precision
+    real(DP),    intent(in) :: t_start
+    real(DP),    intent(in) :: t_end
+    integer,     intent(in) :: ndims
+    integer,     intent(in) :: count(:)
+    integer,     intent(in) :: start(:)
+
+    integer :: fid
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    fid = FILE_vars(vid)%fid
+
+    if ( .not. FILE_opened(fid) ) then
+       LOG_ERROR("FILE_write_staged",*) 'File is not opened. fid = ', fid
+       call PRC_abort
+    end if
+
+    error = file_write_staged_c( FILE_files(fid)%fid, FILE_vars(vid)%vid, staged, & ! (in)
+                                 t_start, t_end, ndims, precision, start, count  ) ! (in)
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_write_staged",*) 'failed to write data: ', trim(FILE_vars(vid)%name)
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_write_staged
+
+  !-----------------------------------------------------------------------------
+  !> Wait for staged data (see FILE_write_staged); data: their address
+  subroutine FILE_staged_wait( staged, data )
+    implicit none
+
+    type(c_ptr), intent(in)  :: staged
+    type(c_ptr), intent(out) :: data
+
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    error = file_staged_wait_c( staged, data )
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_staged_wait",*) 'staged data are not valid'
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_staged_wait
+
+  !-----------------------------------------------------------------------------
+  !> Release staged data that are not written (see FILE_write_staged)
+  subroutine FILE_staged_release( staged )
+    implicit none
+
+    type(c_ptr), intent(in) :: staged
+    !---------------------------------------------------------------------------
+
+    call file_staged_release_c( staged )
+
+    return
+  end subroutine FILE_staged_release
 
   !-----------------------------------------------------------------------------
   subroutine FILE_close( fid, abort )
