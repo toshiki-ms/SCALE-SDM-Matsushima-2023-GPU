@@ -267,8 +267,9 @@ Following settings should be carefully chosen if computational performance is cr
  SDM_init_use_dens = .true.,
 /
 ```
-The GPU version does not use the blocks for its computation, but the SD history and restart files are written in the block layout:
+The GPU version keeps the SDs in its own blocks of cells ([doc/GPU_PORT.md](doc/GPU_PORT.md)); the blocks set here are those of the SD history and restart files:
 a block may span at most 16 cells in each horizontal direction, because the SD history stores positions as 16-bit integers relative to the block centre.
+`sdm_extbuf` also sets the free slots of the blocks of the GPU version.
 
 If you want to change aerosol number concentrations, following lines should be included in run.conf
 ```
