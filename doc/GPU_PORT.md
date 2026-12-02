@@ -32,7 +32,7 @@ Other schemes have not been ported (see Limitations).
   - packing and unpacking of halos;
   - hydrostatic pressure;
   - the reductions of the value checks.
-- The SDM is rewritten in CUDA C (`contrib/SDM/gpu/sdm_gpu.cu`). It follows the steps and formulas of the CPU version, with a data layout suited to the GPU.
+- The SDM is rewritten in CUDA C (`contrib/SDM/gpu/sdm_gpu.cu`). It follows the steps and formulas of the CPU version and the data layout of Sect. 3.3 of the paper: the super-droplets are kept in blocks of cells, and in each step only those that leave their block are moved (SDM on the GPU, in Implementation).
 - The model state stays in GPU memory. Data are copied to the CPU only when the CPU needs them: for output, or when a value check finds an invalid value.
 - GPU work is queued asynchronously, so the CPU does not wait for the GPU within a time step.
 
@@ -136,6 +136,14 @@ Every part with a CUDA C version has the same two items in its own namelist: `*_
 
 The `*_use_cuda` and `*_check_cuda` items stop the model with a message when they are set to `.true.` in a build without `SCALE_ENABLE_CUDA`.
 The SDM on the GPU needs `SDM_Movement_Use_int = .false.` and `SDM_DCI_Order = 2`; with other settings the GPU build stops with a message (set them, or `SDM_use_cuda = .false.`).
+The existing item `sdm_extbuf` (`PARAM_ATMOS_PHY_MP_SDM`) also sets the free slots of the blocks on the GPU (SDM on the GPU).
+
+Environment variables of the SDM on the GPU (for tuning):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SDM_GPU_BLOCK=bz,bx,by` | `4,4,4`, with the longest side halved while there are fewer than 4 blocks per streaming multiprocessor | Cells of a block in z, x and y (at most 256 cells) |
+| `SDM_GPU_DEFRAG=n` | `60` | The super-droplets of every block are rewritten in cell order every `n` steps; `0`: never |
 
 ## 6. Implementation
 
@@ -147,11 +155,30 @@ The SDM on the GPU needs `SDM_Movement_Use_int = .false.` and `SDM_DCI_Order = 2
 | Dynamics | The large time step, tracer advection, FCT, UD1 and UD5 use OpenACC. One RK4 stage of the short time step is one CUDA kernel (one thread per grid point and variable; face fluxes are computed where they are used) | `scalelib/src/atmos-rm/dynamics/*`, `scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu` |
 | Turbulence and diagnostics | The Smagorinsky scheme and its tendencies are four CUDA kernels. Hydrostatic pressure (`get_phyd`) is a CUDA kernel with one warp per column. Other diagnostics, saturation and thermodynamics use OpenACC | `scale_atmos_phy_tb_smg_cuda.cu`, `scale_atmos_diagnostic_cuda.cu`, `scalelib/src/atmosphere/common/*` |
 | Checks without waiting | Range checks, CFL check and the statistics of W, U, V are computed by two-stage CUDA reductions, copied asynchronously to pinned host memory and evaluated at the end of the step. The OpenACC build evaluates them at once with OpenACC reductions. Surface precipitation and time-averaged 2-D history items are computed on the GPU | `mod_atmos_vars.F90`, `scale_statistics.F90`, `scale_statistics_cuda.cu`, `scale_file_history.F90` |
-| SDM | Super-droplet attributes are kept on the GPU as a structure of arrays. Motion (RK2, terminal velocity), condensation (Newton iteration per super-droplet), coalescence (list of cloudy cells, one warp per cell, Philox random numbers), boundary conditions, exchange with neighbouring processes (CUDA-aware MPI) and a stable radix sort by cell (cub). The coupling with the fluid (velocities, condensation coefficients, tendencies) is an OpenACC version of the formulas of the CPU version | `contrib/SDM/gpu/sdm_gpu.cu`, `contrib/SDM/sdm_gpu.F90`, `contrib/SDM/scale_atmos_phy_mp_sdm.F90` |
+| SDM | Super-droplets kept in blocks of cells on the GPU, as in Sect. 3.3 of the paper (SDM on the GPU, below): motion, condensation, coalescence, boundary conditions and the exchange with neighbouring processes (CUDA-aware MPI). The coupling with the fluid (velocities, condensation coefficients, tendencies) is an OpenACC version of the formulas of the CPU version | `contrib/SDM/gpu/sdm_gpu.cu`, `contrib/SDM/sdm_gpu.F90`, `contrib/SDM/scale_atmos_phy_mp_sdm.F90` |
 | SDM output | Grid quantities (QC, QR, NC, SND, ...) are summed per cell on the GPU. For the SD history, the super-droplets to be written are selected on the GPU and copied in the block order of the CPU version. All super-droplets are copied to the CPU layout only for restart files | `sdm_gpu.cu`, `scale_atmos_phy_mp_sdm.F90`, `sdm_file.F90` |
 | File output | The history in one Zarr store: chunks of one process and output time, sharded and compressed by Blosc, written by their process; compression and writes are queued to an output thread (`zarr:async=1`). netCDF writes likewise (`netcdf:async=1`). The SD history is written by the same thread | `scale_file_zarr.c`, `scale_file_netcdf.c`, `scale_file.F90`, `sdm_file.F90` |
 | SD restart files | Optional multithreaded compression with direct HDF5 chunk I/O | `contrib/SDM/sdm_h5chunk.c`, `sdm_file.F90` |
 | Build | `SCALE_ENABLE_CUDA=T` compiles the `.cu` files with `nvcc` into the same libraries and defines the macro `SCALE_CUDA` for the Fortran code. The files generated from the ERB templates (`scale_file.F90`, `scale_file_history.F90`, `scale_atmos_dyn_fvm_flux*.F90`) are part of the source tree and are not regenerated by the build; after editing a template, run `make erb` in `scalelib/src` | `Mkinclude`, `scalelib/src/Makefile`, `contrib/SDM/Makefile` |
+
+### SDM on the GPU
+
+The SDM on the GPU keeps the super-droplets as the paper does (Sect. 3.3): in blocks of cells, each with its own range of slots in the arrays.
+The table lists the parts of the paper and how the GPU version does them.
+
+| Part (paper) | Paper (A64FX) | GPU version |
+|---|---|---|
+| Blocks of cells (3.3.1) | The super-droplets of a block of cells (at most 8×8×8) are processed together in the cache | Blocks of 4×4×4 cells (`SDM_GPU_BLOCK`). One CUDA thread block works on one block of cells; the sums over the cells of a block (liquid water before and after condensation, the cells that take part in coalescence) are kept in shared memory and added in a fixed order, so repeated runs give identical results |
+| Super-droplet data (3.3.2) | Less information per super-droplet (positions relative to the block) | The cell (index in the full grid), the cell within the block (1 byte), and the position within the cell in units of 2⁻²¹ cell, as the CPU version (three 21-bit fractions in one 64-bit word) |
+| Activation–condensation (3.3.3) | BDF1 with Newton iterations; the uniqueness of the solution decides between the iteration (two Newton steps per loop, until all super-droplets of the group converge) and substeps; the super-droplets are listed per case so that the loops are SIMD vectors | The same solver, uniqueness condition, two Newton steps per loop, and substeps, with one thread per super-droplet: a warp (32 super-droplets) iterates until all its super-droplets converge. No lists: a warp runs its threads that need substeps by itself while other warps go on, and they are rare (0.005 % of the super-droplets per step in SCMS 100 m). Blocks that are entirely subsaturated use the same solver (no separate loop) |
+| Coalescence (3.3.4) | Only in blocks with clouds; only the cell indices are sorted, not the attributes | Only the cells with two or more super-droplets and an activated droplet, and only the blocks that have such a cell: in these blocks an index of the slots by cell is built (the attributes are not sorted); one warp per cell, Philox random numbers per cell |
+| Movement between blocks (3.3.5) | Only the super-droplets that move to an adjacent block are copied; every block has buffer slots | In each step only the super-droplets that leave their block are moved: to a neighbouring block, to another process (exchanged with CUDA-aware MPI from GPU buffers), out at the bottom (surface precipitation, summed per column on the GPU), or removed by coalescence. Each block takes the super-droplets that arrive from its 26 neighbours into its free slots, and fills the slots of those that left with its last super-droplets. The others are not moved. With one process (periodic boundaries), the host does not wait for the GPU in this step |
+| Free slots | `sdm_extbuf` % of the super-droplets of the whole height, distributed in proportion to the air density (as the buffer of the CPU blocks); the paper notes that adapting the block sizes to the air density and to fluctuations would reduce the buffer | Each block gets its super-droplets, the same density-proportional share of `sdm_extbuf`, and a fixed part of 1/8 of the mean number per block. In SCMS, the fixed part covers the super-droplets that updrafts lift above the top of the initial super-droplets (`sdm_zupper`) and the rain that collects in the lowest blocks. When a block has fewer free slots than 1/16 of its slots (at least 32), all blocks get new ranges from their current numbers in the same step, on the GPU (the arrays keep their addresses; the host only writes a line to the LOG) |
+| Order within a block | No explicit defragmentation: the movement and the sorting with blocks as the key in every step are expected to defragment the arrays | Every 60 steps (`SDM_GPU_DEFRAG`) the super-droplets of every block are rewritten in cell order, since the super-droplets that change their cell within a block stay in their slots |
+
+GPU memory for the super-droplets: about 56 bytes per slot (68 with SD tracking), including the buffers for the super-droplets that move.
+The arrays have the slots of the blocks and room for later new ranges (32 slots per block and 1/32 of the super-droplets).
+In SCMS with the size of the paper on one GPU (7.17×10⁸ super-droplets, 1.04×10⁹ slots), the GPU used 70.0 GB after the first step and at most 71.7 GiB (Performance).
 
 Changes to the original code that also concern the CPU version:
 
@@ -177,8 +204,8 @@ Changes to the original code that also concern the CPU version:
 | GPU version and CPU version | Equal within rounding and random-number differences; compared statistically | Check mode; warm bubble ensembles with 4 random seeds; BOMEX with 8 SDs per cell for 1 h (cloud statistics) |
 | OpenACC version and CPU version (SDM on the CPU in both) | Differences of about 1e-7 of the maximum after 50 s | Warm bubble, CPU version with one thread (same SDM random numbers) |
 | CPU version: original and modified code | Bitwise identical with nvfortran. With the Fujitsu compiler (`-Kfast`), differences of about 1e-8 of the maximum after 50 s (RHOT and QHYD_sd identical) | Warm bubble, same number of threads; SCMS and BOMEX also run on A64FX |
-| GPU version: repeated runs, number of processes per GPU, SD tracking on or off, `COMM_USE_MPI_PC` on or off | Bitwise identical | Warm bubble, BOMEX, SCMS |
-| GPU version on a node with 8 GPUs: automatic GPU selection, `CUDA_VISIBLE_DEVICES` set for each process, a subset of the GPUs visible, two processes per GPU | Bitwise identical; each process on GPU (rank within the node) mod (number of visible GPUs) | Warm bubble, 1800 s, 4 and 8 processes on one node of Wisteria-Aquarius (A100-SXM4-40GB, HPC SDK 25.9, CUDA 13.0) |
+| GPU version: repeated runs, 4 processes on one GPU or on four, SD tracking on or off, `COMM_USE_MPI_PC` on or off | Bitwise identical | Warm bubble, 4 processes: 60 s with 128 SDs per cell, and the tracking case (`warmbubble/tracking`, 1800 s) |
+| GPU selection on a node with 8 GPUs: automatic, `CUDA_VISIBLE_DEVICES` set for each process, a subset of the GPUs visible, two processes per GPU | Each process on GPU (rank within the node) mod (number of visible GPUs); results bitwise identical | Warm bubble, 1800 s, 4 and 8 processes on one node of Wisteria-Aquarius (A100-SXM4-40GB, HPC SDK 25.9, CUDA 13.0) |
 | CPU version with ifx (Intel oneAPI 2024.0, `Linux64-intel-impi`) and with nvfortran | Maxima of QC_sd identical up to 600 s; domain mean of QHYD_sd within 1% up to 1800 s | Warm bubble, 1800 s, 4 processes × 18 threads (Intel Xeon Platinum 8360Y and NVIDIA Grace) |
 | Debug build with ifx (`SCALE_QUICKDEBUG=T`: unset reals are set to NaN, and floating-point exceptions and out-of-bounds indices stop the run) | Runs to the end | Warm bubble, 1800 s, 4 processes × 1 and × 18 threads; BOMEX, 60 s |
 | Debug build with ifx (`SCALE_DEBUG=T`: `-O0`, `-check all` and the checks of the code for unset values) | No stop up to 694 s (the run was ended there because it is slow) | Warm bubble, 4 processes × 18 threads |
@@ -190,13 +217,17 @@ Reasons why the GPU and CPU versions are not bitwise identical:
 - fused multiply-adds (FMA) are used in different places;
 - random numbers: the CPU version uses Mersenne Twister streams per OpenMP thread, the GPU version a counter-based Philox generator;
 - the Newton iteration of condensation stops on the largest residual of a block in the CPU version and per super-droplet in the GPU version;
-- with periodic boundaries inside one process, the GPU version moves super-droplets in place, so their order within a cell differs.
+- the GPU version keeps the super-droplets in blocks and moves only those that leave a block, so their order within a cell differs from the CPU version; the order sets the pairs of coalescence and the order of sums.
+
+The results of the GPU version depend on the order of the super-droplets within the blocks.
+When the blocks get new ranges (SDM on the GPU), their super-droplets are rewritten in cell order, so a run in which this happens at another step (for example after a change of `sdm_extbuf`) is not bitwise identical, though equal in statistics.
 
 Results of the check mode (warm bubble, 128 SDs per cell):
 
-- motion: more than 99.9% of the positions are identical; the others differ by 1 or 2 units of 2^-21 cell;
-- condensation: the relative difference of the radii is below 1e-4;
-- the warm bubble ensembles of the two versions overlap in cloud water and rain water.
+- motion: more than 99.99% of the positions are identical; the others differ by 1 unit of 2^-21 cell;
+- condensation: the relative differences are below 1e-4 for the radii and below 1e-6 for the liquid water density of the cells;
+- BOMEX (8 SDs per cell, 1 h, the same initial atmosphere): the fraction of cloudy columns differs from that of the CPU version by at most 0.004, and the cloud top by at most 80 m;
+- warm bubble ensembles (4 random seeds each, 1 process, 1400 s): the domain-mean cloud water of the GPU version is 0.4–0.6 % above that of the CPU version from 1000 s on, more than the spread of the members; the rain water, which has just formed then, differs by up to 10 %, about as much as the spread of the members.
 
 The CPU version has random-number streams per process and OpenMP thread, so, as in the original code, its results depend on the domain decomposition and the number of threads.
 The results of the GPU version also depend on the domain decomposition, but not on how the processes are distributed over GPUs.
@@ -232,8 +263,8 @@ Bottom: the GPU version with `warmbubble/tracking/run.conf` and `SDM_DCI_Order =
 
 Contoured frequency by altitude diagrams of the cloud droplet number concentration, the LWC, and the mean and standard deviation of the radius.
 Top: the top row of Fig. 9 (SDM128, α = 1.0, t = 6600 s).
-Bottom: the 4-node GPU run of Performance at t = 6360 s.
-The paper takes the snapshot when the cloud top first almost reaches its local maximum; in the GPU run this happens at 6360 s (5.2 km; `cloud_top.py`, with the cloud top as the highest level that has a cell with cloud and rain water of at least 0.01 g m⁻³).
+Bottom: the 4-node GPU run of Performance at t = 6300 s.
+The paper takes the snapshot when the cloud top first almost reaches its local maximum; in the GPU run this happens at 6300 s (5.05 km; `cloud_top.py`, with the cloud top as the highest level that has a cell with cloud and rain water of at least 0.01 g m⁻³).
 Both scripts take the run directory and the directory of the reference state, which `SCMS/50m_sdm/run.miyabi-gpu.conf` writes to `LOCALTMP/refstate` (`ATMOS_REFSTATE_OUT_BASENAME`).
 The script of the paper was not published, so `plot_fig9.py` follows the definitions in the text of the paper:
 - the variables of a cell are statistics of the super-droplets in that cell;
@@ -245,11 +276,11 @@ The choices that the paper does not state (most undiluted cells, cloud base) are
 
 SCMS 50 m with the size of the paper: 200×200×160 grid points, 128 SDs per cell (7.17×10⁸ SDs), 10800 s (54000 steps), history every 60 s.
 
-| System | Node hours | Elapsed time | Energy |
-|---|---|---|---|
-| A64FX (FX1000), 2 nodes, from the paper | 12.4 (boost) – 13.0 | 6.2 – 6.5 h | 1.5 – 1.8 kWh |
-| GH200, 1 GPU | 1.16 (10.7 – 11.2 times less) | 4163 s (5.4 – 5.6 times shorter) | about 0.8 kWh |
-| GH200, 4 nodes | 1.43 (8.7 – 9.1 times less) | 1285 s (17 – 18 times shorter) | about 0.9 kWh |
+| System | Node hours | Elapsed time | Energy | GPU memory (peak) |
+|---|---|---|---|---|
+| A64FX (FX1000), 2 nodes, from the paper | 12.4 (boost) – 13.0 | 6.2 – 6.5 h | 1.5 – 1.8 kWh | – |
+| GH200, 1 GPU | 0.97 (12.8 – 13.4 times less) | 3495 s (6.4 – 6.7 times shorter) | 0.73 kWh (2.0 – 2.5 times less) | 71.7 GiB |
+| GH200, 4 nodes | 1.21 (10.2 – 10.7 times less) | 1093 s (20 – 21 times shorter) | 0.81 kWh (1.9 – 2.2 times less) | 19.2 GiB per GPU |
 
 Conditions:
 
@@ -259,7 +290,9 @@ Conditions:
   (they avoid staging GPU buffers through host memory; the elapsed time was about the same without them).
 - 1 GPU: `init.miyabi-gpu.conf` and `run.miyabi-gpu.conf` with `PRC_NUM_X = PRC_NUM_Y = 1` and `IMAX = JMAX = 200` (the initial files are made again for this layout), and in the run file `nbx = 20`, `nby = 40`.
 - A64FX: node hours and energy read from Fig. 8 of the paper; elapsed time = node hours / 2 nodes.
-- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory) times elapsed time.
+- GH200: elapsed time of the run (`scale-rm run.conf`, without making the initial files); node hours = nodes × elapsed time. Built without c-blosc, so the history is written as NetCDF files (`netcdf:async=1`).
+- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory), averaged over the samples of the run every 10 s, times elapsed time; for 4 nodes, the power of the first node times 4 (756 W on 1 GPU, 669 W per node on 4 nodes).
+- GPU memory: the largest `memory.used` of `nvidia-smi` during the run (first node for 4 nodes).
 
 ## 10. Limitations
 
@@ -270,5 +303,6 @@ Conditions:
 - If a condition is not met, the model stops with a message. Setting `ATMOS_DYN_use_cuda = .false.` or `ATMOS_PHY_TB_SMG_use_cuda = .false.` selects the OpenACC version instead.
 - Halo exchange on the GPU: horizontally periodic boundaries, no vertical domain decomposition (the SCMS surface fluxes stop the GPU version with a message when `PRC_NUM_Z > 1`; the CPU version supports it as before).
 - SDM on the GPU: real-number positions only (`SDM_Movement_Use_int = .false.`, `SDM_DCI_Order = 2`). Restart files use the block layout of the CPU version.
+- SDM on the GPU: if the blocks need more slots than were allocated at the start (SDM on the GPU), the run stops with a message; a larger `sdm_extbuf` gives more slots.
 - The OpenACC and GPU builds do not use OpenMP.
 - The halo exchange on the GPU does not use MPI persistent communication.
