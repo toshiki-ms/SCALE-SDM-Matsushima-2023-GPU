@@ -48,6 +48,9 @@ extern int file_create_zarr_c(       int  *fid,    // (out)
                                const char *fname,  // (in)
                                const int   comm);  // (in)
 
+extern int file_open_zarr_c(       int  *fid,    // (out)
+                             const char *fname ); // (in) a store <fname>.zarr, read by this process
+
 extern int file_zarr_set_chunk_c( const char *dim_name, // (in)
                                   const int   len );    // (in)
 
@@ -77,6 +80,18 @@ extern int file_zarr_write_c( const int     fid,     // (in)
                               const int    *start,   // (in) Fortran order, 1-based
                               const int    *count,   // (in)
                               const int     pad );   // (in) first dimension filled up to pad
+extern int file_zarr_read_c( const int   fid,    // (in) a store opened for reading
+                             const char *name,   // (in)
+                             void       *data,   // (out)
+                             const int   oprec,  // (in) 4: float, 8: double, 0: the type of the array
+                             const int   ndims,  // (in)
+                             const int  *start,  // (in) Fortran order, 1-based
+                             const int  *count );// (in)
+extern int file_zarr_inq_var_c( const int   fid,    // (in) a store opened for reading
+                                const char *name,   // (in)
+                                int        *dtype,  // (out) File_* type
+                                int        *ndims,  // (out)
+                                int        *shape );// (out) Fortran order
 
 extern int file_get_dim_length_c(       int  *len,      // (out)
 				  const int   fid,      // (in)

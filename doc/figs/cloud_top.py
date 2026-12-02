@@ -6,13 +6,11 @@ of a run, to choose the CFAD time as in the paper: the time when the cloud top f
 Usage:
   python cloud_top.py RUN_DIR REFSTATE_DIR
 
-RUN_DIR holds the history (history.pe*.nc or history.zarr); REFSTATE_DIR holds refstate.pe*.nc.
+RUN_DIR holds the history (history.pe*.nc or history.zarr); REFSTATE_DIR holds refstate.zarr or refstate.pe*.nc.
 """
-import glob
 import os
 import sys
 
-import netCDF4
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -23,8 +21,7 @@ DZ = 50.0
 
 def main():
     run, refdir = sys.argv[1:3]
-    with netCDF4.Dataset(sorted(glob.glob(os.path.join(refdir, "refstate.pe*.nc")))[0]) as d:
-        dref = np.asarray(d["DENS_ref"][:], dtype=np.float64)[:, None, None]
+    dref = history_io.refstate_profiles(refdir, ["DENS_ref"])["DENS_ref"][:, None, None]
     times = history_io.grid_times(run)
     top = np.zeros(len(times))
     for it in range(len(times)):

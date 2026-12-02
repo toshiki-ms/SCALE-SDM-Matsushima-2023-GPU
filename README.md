@@ -53,12 +53,12 @@ Here, we briefly provide additional information necessary to use the developed m
 | Hardware | NVIDIA GPU of compute capability 9.0 (Hopper; tested on GH200) | any (x86-64, Arm including A64FX) |
 | Compilers | NVIDIA HPC SDK (`nvfortran`, `nvcc`; tested with 25.9) | C/Fortran compilers |
 | MPI | CUDA-aware MPI (tested with HPC-X 2.24 of the HPC SDK) | MPI |
-| Libraries | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr history | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr history |
+| Libraries | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr stores | netcdf-c with NetCDF-4 (HDF5) support, netcdf-fortran; c-blosc 1.x for the Zarr stores |
 | Tools | GNU make, rsync | GNU make, rsync |
 
 * The install paths of netCDF are found with nc-config and nf-config, or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually.
-* The SD restart files of the SDM are NetCDF-4 files, so netcdf-c must be built with HDF5.
-* Built with c-blosc 1.x (`SCALE_BLOSC`, see [Installing c-blosc](#installing-c-blosc)), the model writes the history as Zarr stores by default ([Zarr output](#zarr-output)); built without it, as NetCDF files of each process. `FILE_HISTORY_FORMAT` selects either.
+* The SD restart files of the SDM in NetCDF are NetCDF-4 files, so netcdf-c must be built with HDF5.
+* Built with c-blosc 1.x (`SCALE_BLOSC`, see [Installing c-blosc](#installing-c-blosc)), the model writes the history, the initial and the restart files as Zarr stores by default ([Zarr output](#zarr-output)); built without it, as NetCDF files of each process. `FILE_HISTORY_FORMAT` and `FILE_CARTESC_FORMAT` select either.
 * The CUDA C parts include `mpi.h`; its directory is found with `mpicc --showme:incdirs` of Open MPI (HPC-X of the NVIDIA HPC SDK). With another MPI, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
 * The CPU version is built with `SCALE_ENABLE_OPENMP=T` and the `SCALE_SYS` of the compiler:
 
@@ -147,7 +147,23 @@ Settings in the run configuration:
 ```
 * The SD history follows `FILE_HISTORY_FORMAT`. `history_sd.zarr` has the variables of the NetCDF file of a process with the process as one more dimension, e.g. `X(process, step, index)`, `NSD(time, process)` and `range(time, process, nv)`; as in the NetCDF files, the SDs of process `p` at output time `t` are in the steps `range[t, p, 0]` to `range[t, p, 1]`, numbered from 1.
 * A horizontal direction divided among processes must be periodic (`PRC_PERIODIC_X`, `PRC_PERIODIC_Y`); `PRC_NUM_Z = 1` and `FILE_HISTORY_CARTESC_BOUNDARY = .false.` are needed.
-* The initial and restart files stay NetCDF.
+
+The initial and restart files are Zarr stores as well (`FILE_CARTESC_FORMAT = 'ZARR'`, the default when built with c-blosc; `'NETCDF'`: NetCDF files of each process as before): `init_*.zarr` and `restart_*.zarr` of the grid (also the reference state and other files of the domain), `restart_sd_*.zarr` of the SDs and `restart_rn_*.zarr` of the random numbers.
+A run reads the store `<basename>.zarr` if it exists, otherwise the NetCDF files, so the basenames in the configuration are the same for both; if both exist (the NetCDF files of all processes), it reads the format of `FILE_CARTESC_FORMAT`.
+A run restarted from stores may use other processes than the run that wrote them:
+* The grid arrays hold the whole domain without halos, the subdomain of a process as a chunk; every process reads its subdomain and fills the halos by communication.
+* A grid read from a file (`ATMOS_GRID_CARTESC_IN_BASENAME`; also the ocean, land and urban grids) comes from the store whenever it exists, because the grid is set up before `FILE_CARTESC_FORMAT` is read; every process takes its part of the grid of the whole domain. Without a store, it comes from the NetCDF files of each process.
+* The SD store keeps the arrays of every process with its block layout (`Block_start`, `Offset_*`, `NSDB`). With other processes or blocks, every process takes the SDs inside its subdomain from the processes of the store and puts them into its blocks; the positions stay exact, and the run stops if the SDs of all processes differ from those of the store or if a block has no room for its SDs (`sdm_extbuf`).
+* With another process grid (`PRC_NUM_X`, `PRC_NUM_Y`) or other OpenMP threads, the random numbers start from the seed, so such a run does not continue the earlier one bit for bit.
+
+```
+&PARAM_FILE_CARTESC
+ FILE_CARTESC_FORMAT = 'ZARR',   ! the default with c-blosc; 'NETCDF': NetCDF files of each process
+/
+```
+* Stores of the initial and restart files need periodic lateral boundaries (`PRC_PERIODIC_X`, `PRC_PERIODIC_Y`) and `PRC_NUM_Z = 1`; time series (boundary files) are not written to stores. Use `'NETCDF'` for such cases.
+* The SD restart store needs the same number of SD slots on every process (the run stops at the start otherwise). The input of offline nesting from a parent SCALE-RM run reads NetCDF files, so write the files of the parent run with `'NETCDF'`.
+* With `ATMOS_REFSTATE_TYPE = "INIT"`, a restarted run computes the reference state from the restart state, not from the initial state (as with NetCDF files); to keep the reference state of the first run, write it (`ATMOS_REFSTATE_OUT_BASENAME`) and read it in the restarted run (`ATMOS_REFSTATE_IN_BASENAME`).
 
 ## Numerical experiments for Matsushima et al., 2023
 
@@ -326,6 +342,49 @@ Following settings are required:
 PRC_NUM_X, PRC_NUM_Y, and PRC_NUM_Z are divisios for 3D domain decomposition.
 PRC_NUM_XL and PRC_NUM_YL are used for 2D domain decomposition. Set so that PRC_NUM_Z = PRC_NUM_XL*PRC_NUM_YL.
 For grid conversion, IMAX, JMAX should be a multiple of PRC_NUM_XL and PRC_NUM_YL, respectively.
+
+### Restart
+
+A run writes the files to continue from with these settings in run.conf (at the end of the run, or every `TIME_DT_ATMOS_RESTART` in `PARAM_TIME`):
+```
+&PARAM_RESTART
+ RESTART_OUTPUT = .true.,
+ RESTART_OUT_BASENAME = "LOCALTMP/restart",       ! grid: restart_<time>
+/
+&PARAM_ATMOS_REFSTATE
+ ATMOS_REFSTATE_TYPE = "INIT",
+ ATMOS_REFSTATE_OUT_BASENAME = "LOCALTMP/refstate",  ! reference state of this run
+/
+&PARAM_RANDOM_MT
+ RANDOM_OUT_BASENAME = "LOCALTMP/restart_rn",     ! random numbers of the SDM: restart_rn_<time>
+/
+&PARAM_ATMOS_PHY_MP_SDM
+ SDM_RESTART_OUT_BASENAME = "LOCALTMP/restart_sd", ! SDs: restart_sd_<time>
+/
+```
+`<time>` is the time of the files, e.g. `00000101-001000.000` at 600 s from 0000-01-01 00:00:00.
+The run that continues starts at that time and reads them:
+```
+&PARAM_TIME
+ TIME_STARTDATE = 0000, 1, 1, 0, 10, 0,
+/
+&PARAM_RESTART
+ RESTART_IN_BASENAME = "LOCALTMP/restart_00000101-001000.000",
+/
+&PARAM_ATMOS_REFSTATE
+ ATMOS_REFSTATE_TYPE = "INIT",
+ ATMOS_REFSTATE_IN_BASENAME = "LOCALTMP/refstate",
+/
+&PARAM_RANDOM_MT
+ RANDOM_IN_BASENAME = "LOCALTMP/restart_rn_00000101-001000.000",
+/
+&PARAM_ATMOS_PHY_MP_SDM
+ SDM_RESTART_IN_BASENAME = "LOCALTMP/restart_sd_00000101-001000.000",
+/
+```
+* Without `ATMOS_REFSTATE_IN_BASENAME`, the run that continues computes the reference state from the restart state, so it differs from the first run.
+* The files are Zarr stores or NetCDF files of each process (`FILE_CARTESC_FORMAT`, [Zarr output](#zarr-output)); a run that continues from stores may use other processes than the run that wrote them.
+* The random numbers of the GPU version continue from the start time (`SDM_cuda_seed`); those of the CPU version continue from `restart_rn` with the same processes and OpenMP threads.
 
 ### Note
 

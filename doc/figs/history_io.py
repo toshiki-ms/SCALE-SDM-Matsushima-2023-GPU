@@ -6,6 +6,7 @@ Grid history: grid_times, grid_global (fields of the whole domain), grid_blocks 
 the whole domain from a store) and grid_xarray (an xarray dataset of the whole domain).
 SD history: sd_sources lists one source per process; open_sd(source) gives a netCDF4 dataset without masking and
 scaling, or a view of the store that indexes like it (the store has the process as one more dimension).
+Reference state: refstate_profiles reads the vertical profiles from refstate.zarr or refstate.pe*.nc.
 """
 import contextlib
 import glob
@@ -82,6 +83,19 @@ def grid_xarray(run, npx, npy, name="history"):
     files = _files(run, name)
     grid = [[xr.open_dataset(files[i + j * npx], chunks={"time": 1}) for j in range(npy)] for i in range(npx)]
     return xr.combine_nested(grid, concat_dim=["x", "y"])
+
+
+# ------------------------------------------------------------------ reference state
+
+def refstate_profiles(refdir, names):
+    """vertical profiles of the reference state (horizontally uniform): from refstate.zarr, or from the first
+    refstate.pe*.nc (the same in every file), in refdir"""
+    store = _store(refdir, "refstate")
+    if store:
+        g = _group(store)
+        return {name: np.asarray(g[name][:], dtype=np.float64) for name in names}
+    with netCDF4.Dataset(_files(refdir, "refstate")[0]) as d:
+        return {name: np.asarray(d[name][:], dtype=np.float64) for name in names}
 
 
 # ------------------------------------------------------------------ SD history

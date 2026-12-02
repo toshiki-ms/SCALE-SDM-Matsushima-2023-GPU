@@ -436,6 +436,26 @@ int file_open_c(       int  *fid,      // (out)
   return SUCCESS_CODE;
 }
 
+/* a Zarr store read by this process (scale_file_zarr.c) */
+int file_open_zarr_c(       int  *fid,   // (out)
+                      const char *fname ) // (in)
+{
+  zfile_t *z;
+  AIO_DRAIN
+  if ( nfile >= FILE_MAX ) {
+    fprintf(stderr, "exceed max number of file limit\n");
+    return ERROR_CODE;
+  }
+  if ( zarr_open(&z, fname) != SUCCESS_CODE ) return ERROR_CODE;
+  files[nfile] = (fileinfo_t*) calloc(1, sizeof(fileinfo_t));
+  files[nfile]->ncid = -1 - nfile;  /* matches no NetCDF id */
+  files[nfile]->zarr = z;
+  strncpy(files[nfile]->fname, fname, sizeof(files[nfile]->fname)-1);
+  *fid = nfile;
+  nfile++;
+  return SUCCESS_CODE;
+}
+
 /* a Zarr store shared by the processes of icomm (scale_file_zarr.c) */
 int file_create_zarr_c(       int  *fid,   // (out)
                         const char *fname, // (in)
@@ -450,7 +470,7 @@ int file_create_zarr_c(       int  *fid,   // (out)
   files[nfile] = (fileinfo_t*) calloc(1, sizeof(fileinfo_t));
   files[nfile]->ncid = -1 - nfile;  /* matches no NetCDF id */
   files[nfile]->zarr = z;
-  strcpy(files[nfile]->fname, fname);
+  strncpy(files[nfile]->fname, fname, sizeof(files[nfile]->fname)-1);
   *fid = nfile;
   nfile++;
   return SUCCESS_CODE;
@@ -483,12 +503,28 @@ int file_zarr_write_c( const int fid, const int vid, const void *data, const int
   return zarr_write_typed(files[fid]->zarr, vid, data, sprec, t_start, t_end, ndims, start, count, pad);
 }
 
+/* a region (Fortran order, 1-based) of an array of a store opened for reading, in its stored type
+   (oprec 0) or as float or double (oprec 4, 8) */
+int file_zarr_read_c( const int fid, const char *name, void *data, const int oprec, const int ndims,
+                      const int *start, const int *count )
+{
+  ZARR_FILE(fid)
+  return zarr_read_typed(files[fid]->zarr, name, data, oprec, ndims, start, count);
+}
+
+/* the File_* type, the number of dimensions and the shape (Fortran order) of an array */
+int file_zarr_inq_var_c( const int fid, const char *name, int *dtype, int *ndims, int *shape )
+{
+  ZARR_FILE(fid)
+  return zarr_inq_var(files[fid]->zarr, name, dtype, ndims, shape);
+}
+
 int file_get_dim_length_c(       int  *len,     // (out)
 			   const int   fid,     // (in)
 			   const char *dimname) // (in)
 			       
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_dim_length(files[fid]->zarr, dimname, len);
   AIO_DRAIN
   int ncid, dimid;
 
@@ -534,7 +570,7 @@ int file_set_option_c( const int   fid,      // (in)
 int file_get_nvars_c(       int *nvars, // (out)
 		      const int  fid)   // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_nvars(files[fid]->zarr, nvars);
   AIO_DRAIN
   int ncid;
   int ndims, ngatts, unlimdim;
@@ -555,7 +591,7 @@ int file_get_varname_c(       char *name, // (out)
 			const int   vid,  // (in)
 			const int   len ) // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_varname(files[fid]->zarr, vid, name, len);
   AIO_DRAIN
   int ncid, varid;
   char buf[MAX_NC_NAME+1];
@@ -583,7 +619,7 @@ int file_get_datainfo_c(       datainfo_t *dinfo,   // (out)
 			 const int         step,    // (in)
 			 const bool        suppress)// (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_datainfo(files[fid]->zarr, dinfo, varname, step, suppress, fid);
   AIO_DRAIN
   int ncid, varid;
   nc_type xtype;
@@ -878,7 +914,7 @@ int file_get_step_size_c( int        *len,     // (out)
 			  const int   fid,     // (in)
 			  const char *varname) // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_step_size(files[fid]->zarr, varname, len);
   AIO_DRAIN
   int ncid, varid;
 
@@ -938,6 +974,8 @@ int file_read_data_c(       void       *var,       // (out)
 		      const int        *start,    // (in)
 		      const int        *count )   // (in)
 {
+  if ( files[dinfo->fid] != NULL && files[dinfo->fid]->zarr )
+    return zarr_read_data(files[dinfo->fid]->zarr, var, dinfo, precision, start, count);
   AIO_DRAIN
   int ncid, varid;
   int rank;
@@ -1105,7 +1143,7 @@ int file_get_attribute_text_c(       char *value,    // (out)
 			       const bool  suppress, // (in)
 			       const int   len)      // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_attribute(files[fid]->zarr, vname, key, File_TEXT, value, len, suppress);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1154,7 +1192,7 @@ int file_get_attribute_int_c(       int  *value,    // (out)
 			      const bool  suppress, // (in)
 			      const int   len)      // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_attribute(files[fid]->zarr, vname, key, File_INTEGER4, value, len, suppress);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1199,7 +1237,7 @@ int file_get_attribute_float_c(       float *value,    // (out)
 				const bool   suppress, // (in)
 				const int    len)      // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_attribute(files[fid]->zarr, vname, key, File_REAL4, value, len, suppress);
   AIO_DRAIN
   int ncid;
   int varid;
@@ -1244,7 +1282,7 @@ int file_get_attribute_double_c(       double *value,    // (out)
 				 const bool    suppress, // (in)
 				 const int     len)      // (in)
 {
-  if ( files[fid] != NULL && files[fid]->zarr ) { fprintf(stderr, "Error: reading a Zarr store is not supported\n"); return ERROR_CODE; }
+  if ( files[fid] != NULL && files[fid]->zarr ) return zarr_get_attribute(files[fid]->zarr, vname, key, File_REAL8, value, len, suppress);
   AIO_DRAIN
   int ncid;
   int varid;

@@ -17,6 +17,35 @@
        integer(c_int)                        :: error
      end function file_create_zarr_c
 
+     function file_open_zarr_c(fid, fname) result(error) BIND(C)
+       import c_int, c_char
+       integer(c_int),           intent(out) :: fid
+       character(c_char),        intent(in)  :: fname(*)
+       integer(c_int)                        :: error
+     end function file_open_zarr_c
+
+     function file_zarr_read_c(fid, name, data, oprec, ndims, start, count) result(error) BIND(C)
+       import c_int, c_char, c_ptr
+       integer(c_int),    VALUE, intent(in)  :: fid
+       character(c_char),        intent(in)  :: name(*)
+       type(c_ptr),       VALUE, intent(in)  :: data
+       integer(c_int),    VALUE, intent(in)  :: oprec
+       integer(c_int),    VALUE, intent(in)  :: ndims
+       integer(c_int),           intent(in)  :: start(*)
+       integer(c_int),           intent(in)  :: count(*)
+       integer(c_int)                        :: error
+     end function file_zarr_read_c
+
+     function file_zarr_inq_var_c(fid, name, dtype, ndims, shape) result(error) BIND(C)
+       import c_int, c_char
+       integer(c_int),    VALUE, intent(in)  :: fid
+       character(c_char),        intent(in)  :: name(*)
+       integer(c_int),           intent(out) :: dtype
+       integer(c_int),           intent(out) :: ndims
+       integer(c_int),           intent(out) :: shape(*)
+       integer(c_int)                        :: error
+     end function file_zarr_inq_var_c
+
      function file_zarr_set_chunk_c(dim_name, len) result(error) BIND(C)
        import c_int, c_char
        character(c_char),        intent(in)  :: dim_name(*)

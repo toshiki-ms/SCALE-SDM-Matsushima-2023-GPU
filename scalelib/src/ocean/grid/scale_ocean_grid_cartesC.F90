@@ -155,19 +155,21 @@ contains
   !> Read ocean grid
   subroutine OCEAN_GRID_CARTESC_read
     use scale_file, only: &
-       FILE_open, &
+       FILE_open_grid, &
        FILE_read
     use scale_prc, only: &
        PRC_myrank
     implicit none
 
     integer  :: fid
+    logical  :: zarr
     !---------------------------------------------------------------------------
 
     LOG_NEWLINE
     LOG_INFO("OCEAN_GRID_CARTESC_read",*) 'Input ocean grid file '
 
-    call FILE_open( OCEAN_GRID_CARTESC_IN_BASENAME, fid, rankid=PRC_myrank, aggregate=OCEAN_GRID_CARTESC_IN_AGGREGATE )
+    call FILE_open_grid( OCEAN_GRID_CARTESC_IN_BASENAME, fid, zarr, & ! the store or the NetCDF files
+                         rankid=PRC_myrank, aggregate=OCEAN_GRID_CARTESC_IN_AGGREGATE )
 
     call FILE_read( fid, 'OCZ',  OCEAN_GRID_CARTESC_CZ (:) )
     call FILE_read( fid, 'OCDZ', OCEAN_GRID_CARTESC_CDZ(:) )

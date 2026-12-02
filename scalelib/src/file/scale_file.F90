@@ -44,6 +44,11 @@ module scale_file
   public :: FILE_zarr_def_var
   public :: FILE_zarr_write
   public :: FILE_zarr_flush
+  public :: FILE_zarr_exists
+  public :: FILE_open_grid
+  public :: FILE_zarr_read
+  public :: FILE_zarr_inq_var
+  public :: FILE_get_zarr
   public :: FILE_get_dimLength
   public :: FILE_set_option
   public :: FILE_def_axis
@@ -213,6 +218,7 @@ module scale_file
      logical                   :: aggregate
      logical                   :: single
      integer(8)                :: buffer_size
+     logical                   :: zarr
   end type file
   type(file) :: FILE_files(FILE_FILE_MAX)
   integer    :: FILE_nfiles = 0
@@ -524,6 +530,134 @@ contains
   end function FILE_zarr_flush
 
   !-----------------------------------------------------------------------------
+  !> whether the Zarr store <basename>.zarr (or basename, if it ends with .zarr) exists
+  function FILE_zarr_exists( basename ) result(exists)
+    implicit none
+
+    character(len=*), intent(in) :: basename
+    logical                      :: exists
+
+    character(len=FILE_HLONG) :: fname
+    !---------------------------------------------------------------------------
+
+    call IO_get_fname( fname, basename ) ! with the I/O prefix, as FILE_get_fid
+    if ( len_trim(fname) < 5 .or. index(fname, '.zarr', back=.true.) /= max(len_trim(fname)-4,1) ) fname = trim(fname)//'.zarr'
+    inquire( file=trim(fname)//'/zarr.json', exist=exists )
+
+    return
+  end function FILE_zarr_exists
+
+  !-----------------------------------------------------------------------------
+  !> open the input of a grid: the Zarr store <basename>.zarr when every process sees it (it holds
+  !> the grid of the whole domain, for any process count), otherwise the NetCDF files (as FILE_open)
+  subroutine FILE_open_grid( &
+       basename, fid, zarr, &
+       rankid, aggregate    )
+    use mpi
+    use scale_prc, only: &
+       PRC_LOCAL_COMM_WORLD
+    implicit none
+
+    character(len=*), intent(in)  :: basename
+    integer,          intent(out) :: fid
+    logical,          intent(out) :: zarr
+    integer,          intent(in), optional :: rankid
+    logical,          intent(in), optional :: aggregate
+
+    logical :: here, any_
+    integer :: ierr
+    !---------------------------------------------------------------------------
+
+#ifdef SCALE_ZARR
+    here = FILE_zarr_exists( basename )
+#else
+    here = .false. ! a build without Zarr reads the NetCDF files
+#endif
+    call MPI_Allreduce( here, zarr, 1, MPI_LOGICAL, MPI_LAND, PRC_LOCAL_COMM_WORLD, ierr )
+    call MPI_Allreduce( here, any_, 1, MPI_LOGICAL, MPI_LOR,  PRC_LOCAL_COMM_WORLD, ierr )
+    if ( any_ .and. .not. zarr ) then ! the NetCDF files (FILE_open stops if they are missing)
+       LOG_INFO("FILE_open_grid",*) 'some processes do not see the store ', trim(basename), '.zarr: the NetCDF files'
+    end if
+
+    if ( zarr ) then
+       LOG_INFO("FILE_open_grid",*) 'the grid from the Zarr store ', trim(basename), '.zarr'
+       call FILE_open( basename, fid, zarr=.true. )
+    else
+       call FILE_open( basename, fid, rankid=rankid, aggregate=aggregate )
+    end if
+
+    return
+  end subroutine FILE_open_grid
+
+  !-----------------------------------------------------------------------------
+  !> read a region (start and count in Fortran order) of an array of a Zarr store opened for
+  !> reading into the address data: oprec 4 real(SP), 8 real(DP), 0 of the type of the array
+  subroutine FILE_zarr_read( &
+       fid, name, data, oprec, &
+       start, count            )
+    implicit none
+
+    integer,          intent(in) :: fid
+    character(len=*), intent(in) :: name
+    type(c_ptr),      intent(in) :: data
+    integer,          intent(in) :: oprec
+    integer,          intent(in) :: start(:)
+    integer,          intent(in) :: count(:)
+
+    integer :: error
+    !---------------------------------------------------------------------------
+
+    error = file_zarr_read_c( FILE_files(fid)%fid, cstr(name), data, oprec, size(start), start, count )
+    if ( error /= FILE_SUCCESS_CODE ) then
+       LOG_ERROR("FILE_zarr_read",*) 'failed to read ', trim(name), ' from ', trim(FILE_files(fid)%name), '.zarr'
+       call PRC_abort
+    end if
+
+    return
+  end subroutine FILE_zarr_read
+
+  !-----------------------------------------------------------------------------
+  !> type (FILE_REAL4, ...), number of dimensions and shape (Fortran order) of an array of a Zarr
+  !> store opened for reading; found is .false. if there is no such array
+  subroutine FILE_zarr_inq_var( &
+       fid, name,           &
+       dtype, ndims, shape, &
+       found                )
+    implicit none
+
+    integer,          intent(in)  :: fid
+    character(len=*), intent(in)  :: name
+    integer,          intent(out) :: dtype
+    integer,          intent(out) :: ndims
+    integer,          intent(out) :: shape(:)
+    logical,          intent(out) :: found
+
+    integer :: shape_(FILE_RANK_MAX)
+    !---------------------------------------------------------------------------
+
+    found = file_zarr_inq_var_c( FILE_files(fid)%fid, cstr(name), dtype, ndims, shape_ ) == FILE_SUCCESS_CODE
+    shape(:) = 0
+    if ( found ) shape(1:min(ndims,size(shape))) = shape_(1:min(ndims,size(shape)))
+
+    return
+  end subroutine FILE_zarr_inq_var
+
+  !-----------------------------------------------------------------------------
+  !> whether the file is a Zarr store
+  function FILE_get_zarr( fid ) result(zarr)
+    implicit none
+
+    integer, intent(in) :: fid
+    logical             :: zarr
+    !---------------------------------------------------------------------------
+
+    zarr = .false.
+    if ( FILE_opened(fid) ) zarr = FILE_files(fid)%zarr
+
+    return
+  end function FILE_get_zarr
+
+  !-----------------------------------------------------------------------------
   subroutine FILE_get_var_num( &
        fid, nvars_limit, &
        nvars             )
@@ -651,7 +785,8 @@ contains
       single,    &
       aggregate, &
       rankid,    &
-      postfix    )
+      postfix,   &
+      zarr       )
     implicit none
 
     character(len=*), intent( in) :: basename
@@ -661,6 +796,7 @@ contains
     logical,          intent( in), optional :: aggregate
     integer,          intent( in), optional :: rankid
     character(len=*), intent( in), optional :: postfix
+    logical,          intent( in), optional :: zarr   !< the Zarr store <basename>.zarr, read by this process
 
     integer :: mode_
     integer :: rankid_
@@ -684,7 +820,8 @@ contains
 
     call FILE_get_fid( basename, mode_, rankid_, single_,   & ! (in)
                        fid, existed,                        & ! (out)
-                       aggregate=aggregate, postfix=postfix ) ! (in)
+                       aggregate=aggregate, postfix=postfix, & ! (in)
+                       zarr=zarr                            ) ! (in)
 
     return
   end subroutine FILE_open
@@ -3887,6 +4024,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 1 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realSP_1D",*) 'rank of '//trim(varname)//' is not 1', dinfo%rank
@@ -4007,6 +4151,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 1 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realDP_1D",*) 'rank of '//trim(varname)//' is not 1', dinfo%rank
@@ -4127,6 +4278,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 2 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realSP_2D",*) 'rank of '//trim(varname)//' is not 2', dinfo%rank
@@ -4247,6 +4405,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 2 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realDP_2D",*) 'rank of '//trim(varname)//' is not 2', dinfo%rank
@@ -4367,6 +4532,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 3 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realSP_3D",*) 'rank of '//trim(varname)//' is not 3', dinfo%rank
@@ -4487,6 +4659,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 3 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realDP_3D",*) 'rank of '//trim(varname)//' is not 3', dinfo%rank
@@ -4607,6 +4786,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 4 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realSP_4D",*) 'rank of '//trim(varname)//' is not 4', dinfo%rank
@@ -4727,6 +4913,13 @@ contains
        end if
     end if
 
+    if ( FILE_files(fid)%zarr .and. present(start) ) then
+       if ( size(start) /= dinfo%rank ) then
+          LOG_ERROR("FILE_read_var",*) 'rank of '//trim(varname)//' in the Zarr store differs from the request', &
+                                       dinfo%rank, size(start)
+          call PRC_abort
+       end if
+    end if
     if ( dinfo%rank /= 4 ) then
        if ( (.not. present(start)) .and. (.not. present(count)) ) then
           LOG_ERROR("FILE_read_var_realDP_4D",*) 'rank of '//trim(varname)//' is not 4', dinfo%rank
@@ -5529,7 +5722,7 @@ contains
 
     logical,          intent( in), optional :: aggregate
     character(len=*), intent( in), optional :: postfix
-    logical,          intent( in), optional :: zarr
+    logical,          intent( in), optional :: zarr   !< a Zarr store: created by all processes (aggregate), or read by this process
 
     character(len=FILE_HSHORT) :: rwname(0:2)
     data rwname / 'READ','WRITE','APPEND' /
@@ -5546,12 +5739,16 @@ contains
 
     !--- check aggregate (parallel I/O on a single shared netCDF file)
 
+    zarr_ = .false.
+    if ( present(zarr) ) zarr_ = zarr
+
     ! check to do PnetCDF I/O
     if ( present(aggregate) ) then
        aggregate_ = aggregate
     else
        aggregate_ = FILE_AGGREGATE
     end if
+    if ( zarr_ .and. mode == FILE_FREAD ) aggregate_ = .false. ! read by each process on its own
 
     if ( aggregate_ ) then
        mpi_comm = PRC_LOCAL_COMM_WORLD
@@ -5561,7 +5758,7 @@ contains
 
     if ( present(postfix) ) then
        call IO_get_fname(fname, trim(basename)//trim(postfix))
-    elseif ( aggregate_ ) then
+    elseif ( aggregate_ .or. zarr_ ) then
        call IO_get_fname(fname, basename)
     elseif ( single ) then
        call IO_get_fname(fname, basename, rank=-1)
@@ -5572,7 +5769,7 @@ contains
     !--- search existing file
     fid = -1
     do n = 1, FILE_nfiles
-       if ( fname == FILE_files(n)%name ) then
+       if ( fname == FILE_files(n)%name .and. ( FILE_files(n)%zarr .eqv. zarr_ ) ) then ! the same name and format
           fid = n
           exit
        end if
@@ -5583,12 +5780,20 @@ contains
        return
     end if
 
-    zarr_ = .false.
-    if ( present(zarr) ) zarr_ = zarr
-
-    if ( zarr_ ) then
-       if ( .not. aggregate_ .or. mode /= FILE_FWRITE ) then
-          LOG_ERROR("FILE_get_fid",*) 'a Zarr store is only created, by all processes (aggregate): '//trim(fname)
+    if ( zarr_ .and. mode == FILE_FREAD ) then
+       error = file_open_zarr_c( cfid,       & ! (out)
+                                 cstr(fname) ) ! (in)
+       if ( error /= FILE_SUCCESS_CODE ) then
+          LOG_ERROR("FILE_get_fid",*) 'failed to open Zarr store :'//trim(fname)//'.zarr'
+          call PRC_abort
+       end if
+    elseif ( zarr_ ) then
+       if ( mode == FILE_FAPPEND ) then
+          LOG_ERROR("FILE_get_fid",*) 'variables are added to a Zarr store only while it is open;', &
+                                      ' a closed store is not reopened: '//trim(fname)
+          call PRC_abort
+       else if ( .not. aggregate_ .or. mode /= FILE_FWRITE ) then
+          LOG_ERROR("FILE_get_fid",*) 'a Zarr store is created by all processes (aggregate) or read: '//trim(fname)
           call PRC_abort
        end if
        error = file_create_zarr_c( cfid,                 & ! (out)
@@ -5614,6 +5819,7 @@ contains
     FILE_files(fid)%aggregate = aggregate_
     FILE_files(fid)%single    = single
     FILE_files(fid)%buffer_size = -1
+    FILE_files(fid)%zarr      = zarr_
 
     LOG_NEWLINE
     LOG_INFO("FILE_get_fid",'(1x,A,A6,A,I3.3,2A)') &
