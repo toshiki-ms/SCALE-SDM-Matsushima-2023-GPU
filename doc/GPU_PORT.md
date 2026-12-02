@@ -289,8 +289,8 @@ SCMS 50 m with the size of the paper: 200×200×160 grid points, 128 SDs per cel
 | System | Node hours | Elapsed time | Energy | GPU memory (peak) |
 |---|---|---|---|---|
 | A64FX (FX1000), 2 nodes, from the paper | 12.4 (boost) – 13.0 | 6.2 – 6.5 h | 1.5 – 1.8 kWh | – |
-| GH200, 1 GPU | 0.97 (12.8 – 13.4 times less) | 3495 s (6.4 – 6.7 times shorter) | 0.73 kWh (2.0 – 2.5 times less) | 71.7 GiB |
-| GH200, 4 nodes | 1.21 (10.2 – 10.7 times less) | 1093 s (20 – 21 times shorter) | 0.81 kWh (1.9 – 2.2 times less) | 19.2 GiB per GPU |
+| GH200, 1 GPU | 0.93 (13.3 – 14.0 times less) | 3350 s (6.7 – 7.0 times shorter) | 0.72 kWh (2.1 – 2.5 times less) | 71.7 GiB |
+| GH200, 4 nodes | 1.18 (10.5 – 11.0 times less) | 1063 s (21 – 22 times shorter) | 0.79 kWh (1.9 – 2.3 times less) | 19.2 GiB per GPU |
 
 Conditions:
 
@@ -301,7 +301,7 @@ Conditions:
 - 1 GPU: `init.miyabi-gpu.conf` and `run.miyabi-gpu.conf` with `PRC_NUM_X = PRC_NUM_Y = 1` and `IMAX = JMAX = 200` (the initial files are made again for this layout), and in the run file `nbx = 20`, `nby = 40`.
 - A64FX: node hours and energy read from Fig. 8 of the paper; elapsed time = node hours / 2 nodes.
 - GH200: elapsed time of the run (`scale-rm run.conf`, without making the initial files); node hours = nodes × elapsed time. Built without c-blosc, so the history is written as NetCDF files (`netcdf:async=1`).
-- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory), averaged over the samples of the run every 10 s, times elapsed time; for 4 nodes, the power of the first node times 4 (756 W on 1 GPU, 669 W per node on 4 nodes).
+- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory), averaged over the samples of the run every 10 s, times elapsed time; for 4 nodes, the power of the first node times 4 (771 W on 1 GPU, 673 W per node on 4 nodes).
 - GPU memory: the largest `memory.used` of `nvidia-smi` during the run (first node for 4 nodes).
 
 ## 10. Limitations
