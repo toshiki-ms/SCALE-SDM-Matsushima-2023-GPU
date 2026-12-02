@@ -963,6 +963,27 @@ contains
 
       if( flag_first_call ) then
 
+#ifdef SCALE_CUDA
+         if( SDM_check_cuda .or. SDM_use_cuda ) then
+            ! the free slots of the device blocks: the buffer of the CPU blocks below (bufsiz_s2c distributed
+            ! over the whole height proportional to the air density, as CDF2), per cell of every level
+            block
+              real(DP) :: gpu_buf(KA1)
+              real(DP) :: wsum
+              wsum = 0.0_DP
+              do k = KS1, KE1
+                 wsum = wsum + ATMOS_REFSTATE1D_DENS(k) * ( GRID_FZ(k) - GRID_FZ(k-1) )
+              enddo
+              gpu_buf(:) = 0.0_DP
+              do k = KS1, KE1
+                 gpu_buf(k) = real(bufsiz_s2c, DP) * ATMOS_REFSTATE1D_DENS(k) * ( GRID_FZ(k) - GRID_FZ(k-1) ) &
+                            / wsum / real( (IE1-IS1+1) * (JE1-JS1+1), DP )
+              enddo
+              call sdm_gpu_set_buffer( gpu_buf, KA1 )
+            end block
+         endif
+#endif
+
          ! the initial SDs are made on the host
          !$acc update host(DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1) &
          !$acc        if(gpu_resident)
