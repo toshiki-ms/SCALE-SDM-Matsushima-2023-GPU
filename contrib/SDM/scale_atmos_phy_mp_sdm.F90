@@ -2894,9 +2894,9 @@ contains
                !OCL SIMD
                do j = sst_t, sen_t
                   if( sdn_tmp(j-sst_t+1,i) < check - 1 ) then
-                     ! stochastic rounding
+                     ! stochastic rounding: up with the probability of the fraction
                      sdn(j) = int( sdn_tmp(j-sst_t+1,i), kind=DP )
-                     if( sdn_tmp(j-sst_t+1,i) - sdn(j) <=  1.0_DP - sd_dtmp1(j-sst_t+1,i) ) then
+                     if( sdn_tmp(j-sst_t+1,i) - sdn(j) >=  1.0_DP - sd_dtmp1(j-sst_t+1,i) ) then
                         sdn(j) = sdn(j) + 1
                      endif
                   end if
@@ -3002,9 +3002,9 @@ contains
                !OCL SIMD
                do j = sst_t, sen_t
                   if( sdn_tmp(j-sst_t+1,i) < check - 1 ) then
-                     ! stochastic rounding
+                     ! stochastic rounding: up with the probability of the fraction
                      sdn(j) = int( sdn_tmp(j-sst_t+1,i), kind=DP )
-                     if( sdn_tmp(j-sst_t+1,i) - sdn(j) <=  1.0_DP - sd_dtmp1(j-sst_t+1,i) ) then
+                     if( sdn_tmp(j-sst_t+1,i) - sdn(j) >=  1.0_DP - sd_dtmp1(j-sst_t+1,i) ) then
                         sdn(j) = sdn(j) + 1
                      endif
                   end if
