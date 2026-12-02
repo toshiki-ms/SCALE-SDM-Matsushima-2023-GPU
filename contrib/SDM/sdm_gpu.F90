@@ -8,7 +8,7 @@
 !!
 !-------------------------------------------------------------------------------
 module m_sdm_gpu
-  use iso_c_binding, only: c_int, c_int8_t, c_float, c_double, c_int64_t, c_intptr_t
+  use iso_c_binding, only: c_int, c_int8_t, c_float, c_double, c_int64_t, c_intptr_t, c_ptr
   implicit none
   private
 
@@ -31,7 +31,7 @@ module m_sdm_gpu
   public :: sdm_gpu_store_blocks
   public :: sdm_gpu_load_tracking
   public :: sdm_gpu_store_tracking
-  public :: sdm_gpu_history_sds
+  public :: sdm_gpu_history_stage, sdm_gpu_history_wait, sdm_gpu_history_buffers, sdm_gpu_history_release
 
   interface
 
@@ -204,27 +204,47 @@ module m_sdm_gpu
        integer(c_int),     intent(out)   :: sen2(*), sdvnum(*)
      end subroutine sdm_gpu_store_blocks
 
-     !> SDs of the SD history selected on the device: the live SDs, only the activated ones unless
-     !> all = 1, in the order of the CPU block layout (counts per block) in slots 1:nsel of the CPU
-     !> arrays (cap slots); act (all = 1) the activation flags; with track = 1 the tracking numbers,
-     !> and the prank of every device SD becomes rank. Returns nsel.
-     function sdm_gpu_history_sds( temp, aslion, aslmw, all, nb, nbx, nby, ksba, isba, jsba, nzb, nxb, nyb, &
-          cap, counts, sdrk, sdri, sdrj, sdn, sdr, sdasl, act, id, irank, prank, track, rank ) &
-          result( nsel ) bind(C, name='sdm_gpu_history_sds')
-       import :: c_int, c_int8_t, c_float, c_double, c_int64_t
+     !> The SDs of the SD history (all = 0: the activated ones, all = 1: every live SD) in pinned host
+     !> memory for the output worker, in the order of the CPU block layout; with track = 1 the tracking
+     !> numbers, and the prank of every device SD becomes rank. temp: device address of the SDM-grid
+     !> temperature; time: the time of the output; nsel: the SDs. The host waits only for nsel.
+     function sdm_gpu_history_stage( temp, aslion, aslmw, all, nb, nbx, nby, ksba, isba, jsba, nzb, nxb, nyb, &
+          track, rank, time, nsel ) result( stage ) bind(C, name='sdm_gpu_history_stage')
+       import :: c_int, c_float, c_double, c_ptr
        real(c_double),     intent(in)    :: temp(*)
        real(c_float),      value         :: aslion, aslmw
        integer(c_int),     value         :: all, nb, nbx, nby
        integer(c_int),     intent(in)    :: ksba(*), isba(*), jsba(*)
-       integer(c_int),     value         :: nzb, nxb, nyb, cap
-       integer(c_int),     intent(out)   :: counts(*)
-       real(c_float),      intent(inout) :: sdrk(*), sdri(*), sdrj(*), sdr(*), sdasl(*)
-       integer(c_int64_t), intent(inout) :: sdn(*)
-       integer(c_int8_t),  intent(inout) :: act(*)
-       integer(c_int),     intent(inout) :: id(*), irank(*), prank(*)
+       integer(c_int),     value         :: nzb, nxb, nyb
        integer(c_int),     value         :: track, rank
-       integer(c_int)                    :: nsel
-     end function sdm_gpu_history_sds
+       real(c_double),     value         :: time
+       integer(c_int),     intent(out)   :: nsel
+       type(c_ptr)                       :: stage
+     end function sdm_gpu_history_stage
+
+     !> Wait for the data of a stage of sdm_gpu_history_stage (output worker); 0: valid
+     function sdm_gpu_history_wait( stage ) result( error ) bind(C, name='sdm_gpu_history_wait')
+       import :: c_int, c_ptr
+       type(c_ptr), value :: stage
+       integer(c_int)     :: error
+     end function sdm_gpu_history_wait
+
+     !> The data of a stage: nsel SDs (arrays with room for nsel + 1), the 0-based starts of the
+     !> CPU blocks (nb + 1) and the time of the output
+     subroutine sdm_gpu_history_buffers( stage, nsel, time, start, n, rk, ri, rj, r, asl, act, id, irank, prank ) &
+          bind(C, name='sdm_gpu_history_buffers')
+       import :: c_int, c_double, c_ptr
+       type(c_ptr), value          :: stage
+       integer(c_int), intent(out) :: nsel
+       real(c_double), intent(out) :: time
+       type(c_ptr),    intent(out) :: start, n, rk, ri, rj, r, asl, act, id, irank, prank
+     end subroutine sdm_gpu_history_buffers
+
+     !> Return a stage of sdm_gpu_history_stage after its write
+     subroutine sdm_gpu_history_release( stage ) bind(C, name='sdm_gpu_history_release')
+       import :: c_ptr
+       type(c_ptr), value :: stage
+     end subroutine sdm_gpu_history_release
 
   end interface
 

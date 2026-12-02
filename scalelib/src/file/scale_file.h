@@ -11,6 +11,7 @@
 
 
 #include "scale_file_const.h"
+#include "scale_file_staged.h"
 
 
 typedef float (real32_t);
@@ -261,6 +262,21 @@ extern int file_write_data_c( const int     fid,       // (in)
 			      const int     precision, // (in)
 			      const int    *start,     // (in)
 			      const int    *count);    // (in)
+
+extern int file_write_staged_c( const int      fid,       // (in)
+			        const int      vid,       // (in)
+			        file_staged_t *staged,    // (in) released by the writer
+			        const double   t_start,   // (in)
+			        const double   t_end,     // (in)
+			        const int      ndims,     // (in)
+			        const int      precision, // (in)
+			        const int     *start,     // (in)
+			        const int     *count);    // (in)
+
+extern int file_staged_wait_c( file_staged_t *staged, // (in)
+			       void **data );         // (out)
+
+extern void file_staged_release_c( file_staged_t *staged ); // (in)
 
 extern int file_enddef_c( const int fid ); // (in)
 extern int file_redef_c( const int fid ); // (in)

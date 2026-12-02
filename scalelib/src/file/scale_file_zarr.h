@@ -43,6 +43,9 @@ extern int zarr_add_variable( zfile_t *z, int *vid, const char *varname, const c
 extern int zarr_write_data( zfile_t *z, const int vid, const void *var, const double t_start,
                             const double t_end, const int ndims, const int precision,
                             const int *start, const int *count );
+extern int zarr_write_staged( zfile_t *z, const int vid, file_staged_t *staged, const double t_start,
+                              const double t_end, const int ndims, const int precision,
+                              const int *start, const int *count );
 /* direct use (SD history): growing dimensions, arrays of any type, whole chunks only */
 extern int zarr_def_dim( zfile_t *z, const char *name, const int len );
 extern int zarr_def_var( zfile_t *z, int *vid, const char *name, const int dtype, const char **dims,

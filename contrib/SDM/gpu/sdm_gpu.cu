@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -198,7 +199,7 @@ struct State {
   std::vector<int> src_index;    // 0-based index in the CPU SD arrays
   std::vector<int> src_block;    // 0-based CPU block
   std::vector<int64_t> blk_z0, blk_x0, blk_y0;  // block-centre origin, fixed-point units
-  // SD history (sdm_gpu_history_sds)
+  // SD history (sdm_gpu_history_stage)
   int32_t *hist_blk = nullptr;   // ksba, isba, jsba of the CPU blocks (3 * hist_nb)
   int32_t *hist_key = nullptr, *hist_key_sorted = nullptr, *hist_idx = nullptr, *hist_start = nullptr;
   int hist_nb = 0, hist_cap = 0;
@@ -2049,6 +2050,56 @@ __global__ void k_set_prank(int num, int32_t* __restrict__ tpr, int32_t rank) {
   if (s < num) tpr[s] = rank;
 }
 
+// The SD history in pinned host memory, written by the output worker (MP_sdm_gpu_history_job): the
+// buffers hold cap SDs (one allocation: n, rk ri rj r asl, id irank prank, act) and the starts of the
+// CPU blocks; done follows the copies into them.
+struct HistStage {
+  cudaEvent_t done = nullptr;
+  size_t cap = 0;
+  int nb_cap = 0;
+  char* mem = nullptr;
+  int32_t* start = nullptr;
+  int nsel = 0, nb = 0;
+  double time = 0.0;
+};
+std::mutex hist_pool_mutex;
+std::vector<HistStage*> hist_pool;  // released stages
+
+// a released stage for need SDs and nb blocks, or a new one (a smaller released one is freed)
+HistStage* hist_acquire(size_t need, int nb) {
+  HistStage* h = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(hist_pool_mutex);
+    for (size_t q = 0; q < hist_pool.size(); ++q) {
+      if (hist_pool[q]->cap >= need && hist_pool[q]->nb_cap >= nb + 1) {
+        h = hist_pool[q];
+        hist_pool[q] = hist_pool.back();
+        hist_pool.pop_back();
+        return h;
+      }
+    }
+    if (!hist_pool.empty()) {
+      h = hist_pool.back();
+      hist_pool.pop_back();
+    }
+  }
+  if (!h) {
+    h = new HistStage;
+    SDM_CUDA_CHECK(cudaEventCreateWithFlags(&h->done, cudaEventDisableTiming));
+  }
+  if (h->cap < need) {
+    if (h->mem) SDM_CUDA_CHECK(cudaFreeHost(h->mem));
+    h->cap = (need + need / 4 + 7) / 8 * 8;  // room for more SDs at the next outputs
+    SDM_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&h->mem), kHistBytes * h->cap));
+  }
+  if (h->nb_cap < nb + 1) {
+    if (h->start) SDM_CUDA_CHECK(cudaFreeHost(h->start));
+    h->nb_cap = nb + 1;
+    SDM_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&h->start), sizeof(int32_t) * h->nb_cap));
+  }
+  return h;
+}
+
 extern "C" {
 
 // capacity: SD slots of the CPU arrays (the device slots follow the block layout, build_layout).
@@ -2690,17 +2741,17 @@ void sdm_gpu_store_tracking(int* id, int* irank, int* prank) {
   }
 }
 
-// The SDs of the SD history on the host (HistoryPick, all = 1: every live SD): the selected SDs of
-// all blocks in the slots [0, nsel) of the CPU arrays (cap slots) in the order of the CPU block
-// layout, counts[b] of them in block b. act (all = 1 only) gets the activation flags (1/0), and with
-// track = 1 id, irank and prank the tracking numbers, after which the prank of every device SD
-// becomes rank (as sdm_history_write does for the CPU arrays). temp: device address of the SDM-grid
-// temperature. Returns nsel.
-int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, int nb, int nbx,
-                        int nby, const int* ksba, const int* isba, const int* jsba, int nzb,
-                        int nxb, int nyb, int cap, int* counts, float* sdrk, float* sdri,
-                        float* sdrj, int64_t* sdn, float* sdr, float* sdasl, int8_t* act,
-                        int* id, int* irank, int* prank, int track, int rank) {
+// The SDs of the SD history (HistoryPick, all = 1: every live SD) for the output worker: the
+// selected SDs of all blocks in the order of the CPU block layout, in pinned host memory with
+// room for one SD more (sdm_gpu_history_buffers); act (all = 1 only) gets the activation flags
+// (1/0), and with track = 1 id, irank and prank the tracking numbers, after which the prank of
+// every device SD becomes rank (as sdm_history_write does for the CPU arrays). temp: device
+// address of the SDM-grid temperature; time: the time of the output. The host waits only for the
+// number of SDs (nsel); the copies end with the work queued on the SDM stream so far
+// (sdm_gpu_history_wait).
+void* sdm_gpu_history_stage(const double* temp, float aslion, float aslmw, int all, int nb, int nbx,
+                            int nby, const int* ksba, const int* isba, const int* jsba, int nzb,
+                            int nxb, int nyb, int track, int rank, double time, int* nsel_out) {
   const Grid& g = S.g;
   const int num = S.num, th = 256;
   HydroParams hp{};
@@ -2718,28 +2769,25 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
   SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel, sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
   SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
   const int nsel = *S.h_nm;
-  if (nsel > cap) {
-    std::fprintf(stderr, "SDM_GPU: %d SDs for the SD history, the CPU arrays have %d slots\n", nsel, cap);
-    std::abort();
-  }
   if (S.hist_nb != nb) {
     cudaFree(S.hist_blk);
     SDM_CUDA_CHECK(cudaMalloc(&S.hist_blk, sizeof(int32_t) * 3 * nb));
+    SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk, ksba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+    SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk + nb, isba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+    SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk + 2 * nb, jsba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
     S.hist_nb = nb;
   }
-  SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk, ksba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk + nb, isba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.hist_blk + 2 * nb, jsba, sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
   const BlockLayout L{nbx, nby, nzb, nxb, nyb, S.hist_blk, S.hist_blk + nb, S.hist_blk + 2 * nb};
   // stable sort by block (the slots of sdm_gpu_store_blocks) and the start of every block
   int bits = 1;
   while ((1 << bits) < nb) ++bits;
   if (nsel > S.hist_cap) {
+    const int cap = nsel + nsel / 4;  // room for more SDs at the next outputs
     for (int32_t** q : {&S.hist_key, &S.hist_key_sorted, &S.hist_idx}) {
       cudaFree(*q);
-      SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * nsel));
+      SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * cap));
     }
-    S.hist_cap = nsel;
+    S.hist_cap = cap;
   }
   if (!S.hist_start) SDM_CUDA_CHECK(cudaMalloc(&S.hist_start, sizeof(int32_t) * (nb + 1)));
   int32_t *key = S.hist_key, *key_sorted = S.hist_key_sorted, *idx_sorted = S.hist_idx;
@@ -2750,9 +2798,12 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
     cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, key, key_sorted, S.sel, idx_sorted, nsel, 0, bits, S.stream);
   }
   k_key_starts<<<blocks_for(int64_t(nb) + 1, th), th, 0, S.stream>>>(nsel, nb, key_sorted, S.hist_start);
-  std::vector<int32_t> start(size_t(nb) + 1);
-  SDM_CUDA_CHECK(cudaMemcpyAsync(start.data(), S.hist_start, sizeof(int32_t) * (nb + 1), cudaMemcpyDeviceToHost, S.stream));
-  // attributes and positions in chunks
+  HistStage* h = hist_acquire(size_t(nsel) + 1, nb);
+  h->nsel = nsel;
+  h->nb = nb;
+  h->time = time;
+  SDM_CUDA_CHECK(cudaMemcpyAsync(h->start, S.hist_start, sizeof(int32_t) * (nb + 1), cudaMemcpyDeviceToHost, S.stream));
+  // attributes and positions in chunks, copied into the stage
   const bool with_ids = track != 0 && S.tid;
   if (nsel > 0 && !S.hist_stage) SDM_CUDA_CHECK(cudaMalloc(&S.hist_stage, kHistBytes * kHistChunk));
   char* w = static_cast<char*>(S.hist_stage);
@@ -2763,6 +2814,13 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
   int32_t* ids = reinterpret_cast<int32_t*>(f + 5 * kHistChunk);
   if (with_ids) { o.id = ids; o.irank = ids + kHistChunk; o.prank = ids + 2 * kHistChunk; }
   if (all) o.act = reinterpret_cast<int8_t*>(ids + 3 * kHistChunk);
+  HistoryOut d{};  // the stage
+  d.n = reinterpret_cast<int64_t*>(h->mem);
+  float* hf = reinterpret_cast<float*>(h->mem + 8 * h->cap);
+  d.rk = hf; d.ri = hf + h->cap; d.rj = hf + 2 * h->cap; d.r = hf + 3 * h->cap; d.asl = hf + 4 * h->cap;
+  int32_t* hi = reinterpret_cast<int32_t*>(hf + 5 * h->cap);
+  d.id = hi; d.irank = hi + h->cap; d.prank = hi + 2 * h->cap;
+  d.act = reinterpret_cast<int8_t*>(hi + 3 * h->cap);
   for (int off = 0; off < nsel; off += kHistChunk) {
     const int m = std::min(kHistChunk, nsel - off);
     k_history_gather<<<blocks_for(m, th), th, 0, S.stream>>>(g, L, pick, m, idx_sorted + off, S.pos,
@@ -2771,17 +2829,50 @@ int sdm_gpu_history_sds(const double* temp, float aslion, float aslmw, int all, 
     auto get = [&](void* dst, const void* src, size_t bytes1) {
       SDM_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes1 * m, cudaMemcpyDeviceToHost, S.stream));
     };
-    get(sdn + off, o.n, 8);
-    get(sdrk + off, o.rk, 4); get(sdri + off, o.ri, 4); get(sdrj + off, o.rj, 4);
-    get(sdr + off, o.r, 4); get(sdasl + off, o.asl, 4);
-    if (with_ids) { get(id + off, o.id, 4); get(irank + off, o.irank, 4); get(prank + off, o.prank, 4); }
-    if (all) get(act + off, o.act, 1);
+    get(d.n + off, o.n, 8);
+    get(d.rk + off, o.rk, 4); get(d.ri + off, o.ri, 4); get(d.rj + off, o.rj, 4);
+    get(d.r + off, o.r, 4); get(d.asl + off, o.asl, 4);
+    if (with_ids) { get(d.id + off, o.id, 4); get(d.irank + off, o.irank, 4); get(d.prank + off, o.prank, 4); }
+    if (all) get(d.act + off, o.act, 1);
   }
   if (with_ids) k_set_prank<<<blocks_for(num, th), th, 0, S.stream>>>(num, S.tpr, rank);
-  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
   SDM_CUDA_CHECK(cudaGetLastError());
-  for (int b = 0; b < nb; ++b) counts[b] = start[b + 1] - start[b];
-  return nsel;
+  SDM_CUDA_CHECK(cudaEventRecord(h->done, S.stream));
+  *nsel_out = nsel;
+  return h;
+}
+
+// Wait for the copies of a stage of sdm_gpu_history_stage; 0: done
+int sdm_gpu_history_wait(void* stage) {
+  const cudaError_t err = cudaEventSynchronize(static_cast<HistStage*>(stage)->done);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "SDM_GPU: %s (SD history)\n", cudaGetErrorString(err));
+    return 1;
+  }
+  return 0;
+}
+
+// The data of a stage: the SDs (nsel), their arrays (room for nsel + 1), the starts of the CPU
+// blocks (nb + 1, 0-based) and the time of the output
+void sdm_gpu_history_buffers(void* stage, int* nsel, double* time, int32_t** start, int64_t** n,
+                             float** rk, float** ri, float** rj, float** r, float** asl, int8_t** act,
+                             int32_t** id, int32_t** irank, int32_t** prank) {
+  HistStage* h = static_cast<HistStage*>(stage);
+  *nsel = h->nsel;
+  *time = h->time;
+  *start = h->start;
+  *n = reinterpret_cast<int64_t*>(h->mem);
+  float* hf = reinterpret_cast<float*>(h->mem + 8 * h->cap);
+  *rk = hf; *ri = hf + h->cap; *rj = hf + 2 * h->cap; *r = hf + 3 * h->cap; *asl = hf + 4 * h->cap;
+  int32_t* hi = reinterpret_cast<int32_t*>(hf + 5 * h->cap);
+  *id = hi; *irank = hi + h->cap; *prank = hi + 2 * h->cap;
+  *act = reinterpret_cast<int8_t*>(hi + 3 * h->cap);
+}
+
+// Return a stage of sdm_gpu_history_stage after its write
+void sdm_gpu_history_release(void* stage) {
+  std::lock_guard<std::mutex> lock(hist_pool_mutex);
+  hist_pool.push_back(static_cast<HistStage*>(stage));
 }
 
 }  // extern "C"

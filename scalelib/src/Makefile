@@ -280,6 +280,7 @@ OBJS += $(BUILD_DIR)/scale_comm_cartesC_cuda.o
 OBJS += $(BUILD_DIR)/scale_atmos_phy_tb_smg_cuda.o
 OBJS += $(BUILD_DIR)/scale_statistics_cuda.o
 OBJS += $(BUILD_DIR)/scale_atmos_diagnostic_cuda.o
+OBJS += $(BUILD_DIR)/scale_file_history_cuda.o
 endif
 
 build:

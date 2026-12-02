@@ -803,9 +803,12 @@ static int zjob_run( void *arg )
   return ret;
 }
 
+/* set while the output worker makes the chunks of a staged write: their jobs run at once */
+static __thread int zarr_inline = 0;
+
 static int run_job( zfile_t *z, zjob_t *j )
 {
-  if ( z->async ) return file_aio_job_c(zjob_run, j, j->nbytes);
+  if ( z->async && ! zarr_inline ) return file_aio_job_c(zjob_run, j, j->nbytes);
   return zjob_run(j) == 0 ? SUCCESS_CODE : ERROR_CODE;
 }
 
@@ -1127,27 +1130,44 @@ static int write_chunks_threads( zfile_t *z, zarray_t *a, const size_t *rs, cons
 
 /* write the region rs..rs+rc (C order, global) of array ia from data (C order, sprec as in put_elems);
    a write that covers parts of chunks is staged if allowed (stage_ok), otherwise it is an error */
+/* check the region of a write to array ia and lengthen the growing dimensions; empty: nothing to
+   write, aligned: the region covers whole chunks */
+static int region_check( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, int *empty, int *aligned )
+{
+  const zarray_t *a = z->arrays[ia];
+  size_t len;
+  int d;
+  *empty = 0;
+  *aligned = 1;
+  for (d=0; d<a->ndims; d++) {
+    zdim_t *dm = &z->dims[a->dim[d]];
+    if ( rc[d] == 0 ) {
+      *empty = 1;
+      return SUCCESS_CODE;
+    }
+    if ( dm->grow && rs[d] + rc[d] > dm->len ) dm->len = rs[d] + rc[d];
+    len = dim_len(z, a->dim[d]);
+    if ( rs[d] + rc[d] > len ) {
+      fprintf(stderr, "Error: zarr: write of %s out of the array (dimension %d: %zu + %zu > %zu)\n",
+              a->name, d, rs[d], rc[d], len);
+      return ERROR_CODE;
+    }
+    if ( rs[d] % a->chunk[d] != 0 || ( rc[d] % a->chunk[d] != 0 && rs[d] + rc[d] != len ) ) *aligned = 0;
+  }
+  return SUCCESS_CODE;
+}
+
+static int write_chunks( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, const void *data, const int sprec );
+
 static int write_region_( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, const void *data, const int sprec,
                           const int stage_ok )
 {
   const zarray_t *a = z->arrays[ia];
   const int nd = a->ndims;
-  const size_t es = esize(a->dtype);
-  size_t len[RANK_MAX], k0[RANK_MAX], k1[RANK_MAX], k[RANK_MAX], csz = es, nck = 1;
-  int aligned = 1, d;
+  int empty, aligned, d;
 
-  for (d=0; d<nd; d++) {
-    zdim_t *dm = &z->dims[a->dim[d]];
-    if ( rc[d] == 0 ) return SUCCESS_CODE;
-    if ( dm->grow && rs[d] + rc[d] > dm->len ) dm->len = rs[d] + rc[d];
-    len[d] = dim_len(z, a->dim[d]);
-    if ( rs[d] + rc[d] > len[d] ) {
-      fprintf(stderr, "Error: zarr: write of %s out of the array (dimension %d: %zu + %zu > %zu)\n",
-              a->name, d, rs[d], rc[d], len[d]);
-      return ERROR_CODE;
-    }
-    if ( rs[d] % a->chunk[d] != 0 || ( rc[d] % a->chunk[d] != 0 && rs[d] + rc[d] != len[d] ) ) aligned = 0;
-  }
+  if ( region_check(z, ia, rs, rc, &empty, &aligned) != SUCCESS_CODE ) return ERROR_CODE;
+  if ( empty ) return SUCCESS_CODE;
 
   if ( ! aligned ) {
     if ( a->tdim >= 0 || ! stage_ok ) {
@@ -1158,6 +1178,17 @@ static int write_region_( zfile_t *z, const int ia, const size_t *rs, const size
     }
     return stage(z, ia, rs, rc, data, sprec);
   }
+  return write_chunks(z, ia, rs, rc, data, sprec);
+}
+
+/* the chunks of a region that covers whole chunks */
+static int write_chunks( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, const void *data, const int sprec )
+{
+  const zarray_t *a = z->arrays[ia];
+  const int nd = a->ndims;
+  const size_t es = esize(a->dtype);
+  size_t k0[RANK_MAX], k1[RANK_MAX], k[RANK_MAX], csz = es, nck = 1;
+  int d;
 
   for (d=0; d<nd; d++) {
     k0[d] = rs[d] / a->chunk[d];
@@ -1738,12 +1769,11 @@ int zarr_add_variable( zfile_t *z, int *vid, const char *varname, const char *de
   return SUCCESS_CODE;
 }
 
-int zarr_write_data( zfile_t *z, const int vid, const void *var, const double t_start,
-                     const double t_end, const int ndims, const int precision,
-                     const int *start, const int *count )
+/* the region of a write of array vid at time t_end (a new record when t_end is later than the last) */
+static int region_of( zfile_t *z, const int vid, const double t_start, const double t_end, const int ndims,
+                      const int precision, const int *start, const int *count, size_t *rs, size_t *rc )
 {
   zarray_t *a;
-  size_t rs[RANK_MAX], rc[RANK_MAX];
   int nsp, d;
   if ( vid < 0 || vid >= z->narrays ) return ERROR_CODE;
   a = z->arrays[vid];
@@ -1781,7 +1811,76 @@ int zarr_write_data( zfile_t *z, const int vid, const void *var, const double t_
     rs[a->ndims-d-1] = start[d] - 1;
     rc[a->ndims-d-1] = count[d];
   }
+  return SUCCESS_CODE;
+}
+
+int zarr_write_data( zfile_t *z, const int vid, const void *var, const double t_start,
+                     const double t_end, const int ndims, const int precision,
+                     const int *start, const int *count )
+{
+  size_t rs[RANK_MAX], rc[RANK_MAX];
+  if ( region_of(z, vid, t_start, t_end, ndims, precision, start, count, rs, rc) != SUCCESS_CODE ) return ERROR_CODE;
   return write_region(z, vid, rs, rc, var, precision);
+}
+
+/* a write of staged data: the record and the region are taken now; the chunks are made when the
+   data are valid, by the output worker with "zarr:async=1" (their compression in the same job) */
+typedef struct {
+  zfile_t *z;
+  int ia, sprec;
+  size_t rs[RANK_MAX], rc[RANK_MAX];
+  file_staged_t *s;
+} zstaged_t;
+
+static int zstaged_run( void *arg )
+{
+  zstaged_t *w = (zstaged_t*) arg;
+  int ret = 0;
+  if ( w->s->ready(w->s) != 0 ) {
+    ret = FILE_STAGED_ERROR;
+  } else {
+    zarr_inline = 1;
+    if ( write_chunks(w->z, w->ia, w->rs, w->rc, w->s->data, w->sprec) != SUCCESS_CODE ) ret = ZARR_JOB_ERROR;
+    zarr_inline = 0;
+  }
+  w->s->release(w->s);
+  free(w);
+  return ret;
+}
+
+int zarr_write_staged( zfile_t *z, const int vid, file_staged_t *staged, const double t_start,
+                       const double t_end, const int ndims, const int precision,
+                       const int *start, const int *count )
+{
+  zstaged_t *w;
+  size_t bytes = (size_t)precision;
+  int empty, aligned, d, ret;
+  w = (zstaged_t*) calloc(1, sizeof(zstaged_t));
+  w->z = z;
+  w->ia = vid;
+  w->sprec = precision;
+  w->s = staged;
+  if ( region_of(z, vid, t_start, t_end, ndims, precision, start, count, w->rs, w->rc) != SUCCESS_CODE
+       || region_check(z, vid, w->rs, w->rc, &empty, &aligned) != SUCCESS_CODE ) {
+    staged->release(staged);
+    free(w);
+    return ERROR_CODE;
+  }
+  if ( empty ) {
+    staged->release(staged);
+    free(w);
+    return SUCCESS_CODE;
+  }
+  if ( ! aligned ) {
+    fprintf(stderr, "Error: zarr: a staged write of %s does not cover whole chunks\n", z->arrays[vid]->name);
+    staged->release(staged);
+    free(w);
+    return ERROR_CODE;
+  }
+  for (d=0; d<z->arrays[vid]->ndims; d++) bytes *= w->rc[d];
+  if ( z->async ) return file_aio_job_c(zstaged_run, w, bytes);
+  ret = zstaged_run(w);
+  return ret == 0 ? SUCCESS_CODE : ERROR_CODE;
 }
 
 int zarr_flush( zfile_t *z )

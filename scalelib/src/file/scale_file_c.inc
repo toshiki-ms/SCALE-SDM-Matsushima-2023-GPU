@@ -396,6 +396,32 @@
        integer(c_int) :: error
      end function file_aio_drain_c
 
+     function file_write_staged_c(fid, vid, staged, t_start, t_end, ndims, precision, start, count) result(error) BIND(C)
+       import c_int, c_double, c_ptr
+       integer(c_int),    VALUE, intent(in) :: fid
+       integer(c_int),    VALUE, intent(in) :: vid
+       type(c_ptr),       VALUE, intent(in) :: staged
+       real(c_double),    VALUE, intent(in) :: t_start
+       real(c_double),    VALUE, intent(in) :: t_end
+       integer(c_int),    VALUE, intent(in) :: ndims
+       integer(c_int),    VALUE, intent(in) :: precision
+       integer(c_int),           intent(in) :: start(*)
+       integer(c_int),           intent(in) :: count(*)
+       integer(c_int)                       :: error
+     end function file_write_staged_c
+
+     function file_staged_wait_c(staged, data) result(error) BIND(C)
+       import c_int, c_ptr
+       type(c_ptr), VALUE, intent(in)  :: staged
+       type(c_ptr),        intent(out) :: data
+       integer(c_int)                  :: error
+     end function file_staged_wait_c
+
+     subroutine file_staged_release_c(staged) BIND(C)
+       import c_ptr
+       type(c_ptr), VALUE, intent(in) :: staged
+     end subroutine file_staged_release_c
+
      function file_flush_c(fid) result(error) BIND(C)
        import c_int
        integer(c_int), VALUE, intent(in) :: fid
