@@ -36,6 +36,7 @@
 #include <mpi.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1616,6 +1617,39 @@ void ensure_stage(int64_t total) {
     SDM_CUDA_CHECK(cudaMalloc(q, sizeof(int32_t) * want));
 }
 
+// The block segments for count[b] SDs of every block (block_caps), with room for the relayouts: the slot
+// arrays (empty), the segments, capacities and counts of the blocks on the device. Returns the segments.
+BlockCaps prepare_layout(const std::vector<int64_t>& count, int64_t N, bool track) {
+  const int nb = S.nb;
+  BlockCaps L = block_caps(count);
+  // allocated slots: the layout, then room for the relayouts (relayout_blocks): their rounding to 32 slots
+  // per block and 1/32 more SDs (a process may receive more SDs than it sends)
+  const int64_t total = std::min<int64_t>(INT32_MAX - 1, (L.total + 32LL * nb + N / 32 + 31) / 32 * 32);
+  {
+    int dev = 0, optin = 0;
+    SDM_CUDA_CHECK(cudaGetDevice(&dev));
+    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    S.cmax = std::min((L.max_cap + L.max_cap / 4 + 31) / 32 * 32, optin / 8 / 32 * 32);
+  }
+  free_sd_arrays();
+  alloc_sd_arrays(int(total), track);
+  S.max_bcap = L.max_cap;
+  if (S.max_bcap > S.cmax) {
+    std::fprintf(stderr, "SDM_GPU: blocks of %d slots exceed the shared memory of the rewrite in cell order (%d slots); "
+                 "use smaller blocks (SDM_GPU_BLOCK)\n", S.max_bcap, S.cmax);
+    std::abort();
+  }
+  std::vector<int32_t> bcnt(nb);
+  for (int b = 0; b < nb; ++b) bcnt[b] = int32_t(count[b]);
+  SDM_CUDA_CHECK(cudaMemcpy(S.bseg, L.bseg.data(), sizeof(int32_t) * (nb + 1), cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bcap, L.bcap.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+  SDM_CUDA_CHECK(cudaMemcpy(S.bcnt, bcnt.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
+  S.ord_valid = false;
+  S.cells_moved = false;
+  ensure_stage(total);
+  return L;
+}
+
 // Places the SDs into the block segments (paper Fig. 3): by block, by cell within a block, then in their
 // order (block_caps). load_src: the index in h of every slot (-1: empty).
 void build_layout(const HostSDs& h) {
@@ -1644,17 +1678,9 @@ void build_layout(const HostSDs& h) {
   for (int t = 0; t < nt; ++t)
     for (int b = 0; b < nb; ++b) count[b] += cnt[size_t(t) * nb + b];
   for (int b = 0; b < nb; ++b) gstart[b + 1] = gstart[b] + count[b];
-  const BlockCaps L = block_caps(count);
+  const BlockCaps L = prepare_layout(count, N, !h.tid.empty());
   const std::vector<int32_t>& bseg = L.bseg;
-  // allocated slots: the layout, then room for the relayouts (relayout_blocks): their rounding to 32 slots
-  // per block and 1/32 more SDs (a process may receive more SDs than it sends)
-  const int64_t total = std::min<int64_t>(INT32_MAX - 1, (L.total + 32LL * nb + N / 32 + 31) / 32 * 32);
-  {
-    int dev = 0, optin = 0;
-    SDM_CUDA_CHECK(cudaGetDevice(&dev));
-    SDM_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-    S.cmax = std::min((L.max_cap + L.max_cap / 4 + 31) / 32 * 32, optin / 8 / 32 * 32);
-  }
+  const int64_t total = S.cap;
   // grouped by block in their order
   std::vector<int64_t> first(size_t(nt) * nb);
   for (int b = 0; b < nb; ++b) {
@@ -1680,14 +1706,6 @@ void build_layout(const HostSDs& h) {
       }
     }
   });
-  free_sd_arrays();
-  alloc_sd_arrays(int(total), !h.tid.empty());
-  S.max_bcap = L.max_cap;
-  if (S.max_bcap > S.cmax) {
-    std::fprintf(stderr, "SDM_GPU: blocks of %d slots exceed the shared memory of the rewrite in cell order (%d slots); "
-                 "use smaller blocks (SDM_GPU_BLOCK)\n", S.max_bcap, S.cmax);
-    std::abort();
-  }
   // every attribute through one staging buffer
   std::vector<char> buf(size_t(total) * 8);
   auto up = [&](void* dev, size_t size, auto get) {
@@ -1708,14 +1726,6 @@ void build_layout(const HostSDs& h) {
     up(S.tir, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.tir[q]; std::memcpy(d, &v, 4); });
     up(S.tpr, 4, [&](char* d, int q) { const int32_t v = q < 0 ? 0 : h.tpr[q]; std::memcpy(d, &v, 4); });
   }
-  std::vector<int32_t> bcnt(nb);
-  for (int b = 0; b < nb; ++b) bcnt[b] = int32_t(count[b]);
-  SDM_CUDA_CHECK(cudaMemcpy(S.bseg, bseg.data(), sizeof(int32_t) * (nb + 1), cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.bcap, L.bcap.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
-  SDM_CUDA_CHECK(cudaMemcpy(S.bcnt, bcnt.data(), sizeof(int32_t) * nb, cudaMemcpyHostToDevice));
-  S.ord_valid = false;
-  S.cells_moved = false;
-  ensure_stage(total);
 }
 
 // ord, cstart and cend for the current cells of the SDs
@@ -2100,6 +2110,326 @@ HistStage* hist_acquire(size_t need, int nb) {
   return h;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Initial SDs on the device (sdm_gpu_mkinit), as MP_sdm_mkinit_position_rp, MP_sdm_mkinit_id and
+// MP_sdm_mkinit_attribute of the CPU version (real-number positions). SD k (0-based) of CPU block b takes, in each of the dimensions z, x, y and aerosol radius,
+// point idx0 + b * advance + k of the Sobol sequence (the point that QRANDOM_uniform gives it in the
+// CPU version with one thread), or Philox random numbers without SDM_Use_qmc; the stochastic rounding of
+// the multiplicity takes Philox random numbers where the CPU version takes the Mersenne Twister. The
+// operations follow the CPU version in order and precision, without fused multiply-adds (the CPU build
+// has none there), so that the positions and the radii are the same up to the last bit of exp and log.
+// The SDs go straight into the device layout: the first kernel makes every SD of a CPU block, iterates
+// their equilibrium radii as long as one of the block has not converged (as sdm_condevp_mkinit), and
+// gives each SD the key of its device block and cell; after a stable sort of the keys, the second
+// kernel makes every SD again and writes it into its slot.
+
+constexpr int kInitThreads = 256;
+constexpr int kSobolBits = 62;              // log_max of sdm_qrandom.F90
+constexpr uint32_t kInitPurpose = 0x53444D49u;  // Philox counter word of the initial SDs ('SDMI')
+
+struct InitCfg {
+  Grid g;
+  int nbc, nzb, nxb, nyb;                 // CPU blocks and their cells
+  const int32_t* sst;                     // first CPU slot (1-based) of every CPU block
+  const int32_t* nvalid;                  // SDs made in every CPU block
+  const int64_t* qstart;                  // first SD (0-based, all CPU blocks) of every CPU block (nbc + 1)
+  const int32_t *ksba, *isba, *jsba;      // first cell (Fortran index) of every CPU block
+  const double* cdfb;                     // nzb + 1 per CPU block: CDFB(KS2-1:KE2) (use_dens)
+  int use_dens, use_qmc, stochastic, do_cond;
+  const int64_t* vt;                      // Sobol direction numbers, kSobolBits per dimension 1..4
+  double recipd;
+  int64_t idx0, advance;
+  // proposal distribution of the aerosol radius (alpha < 1): log r, its CDF and density at nmesh points
+  int table, nmesh, iters, alpha0;
+  const double *tx, *tcdf, *tdist;
+  double n12;                             // n1 + n2 (alpha = 0: the density is n0 / n12)
+  // aerosol (MP_sdm_mkinit_attribute): log(rmin), log(rmax)-log(rmin), 4/3*pi, rho_amsul, 10^12, log(rb1),
+  // 2 log(sgm1)^2, log(rb2), 2 log(sgm2)^2, n1, sqrt(2 pi) log(sgm1), n2, sqrt(2 pi) log(sgm2),
+  // inisdnc/sdnmlvol, sdnumasl, 1/(log(rmax)-log(rmin))
+  double lmin, lrange, c43pi, rho, fac_aero, lrb1, den1, lrb2, den2, n1, s1, n2, s2, c_nc, nasl, delta2;
+  const double* dens_ref;                 // reference density of every level (0-based: Fortran k - 1)
+  double dens50, check;
+  const float *ss, *eqa;                  // per cell: supersaturation, curvature term (sdm_condevp_mkinit)
+  float aslion, aslmw, asl_ff_fac, error;
+  uint32_t k0, rank;
+};
+
+// Point m of the Sobol sequence of one dimension (direction numbers v), as i8_sobol_selected_dim_array
+__device__ inline double sobol_point(const int64_t* __restrict__ v, int64_t m, double recipd) {
+  const uint64_t gray = uint64_t(m) ^ (uint64_t(m) >> 1);
+  int64_t x = 0;
+  for (int l = 0; l < kSobolBits; ++l)
+    if ((gray >> l) & 1u) x ^= v[l];
+  return __dmul_rn(double(x), recipd);
+}
+
+// Philox number in [0, 1) with 53 bits for SD k of CPU block b and purpose dim
+__device__ inline double init_philox(const InitCfg& c, int b, int k, uint32_t dim) {
+  const uint32_t slot = uint32_t(c.sst[b] - 1 + k);
+  const U4 v = philox4x32_10(U4{slot, dim, kInitPurpose, c.rank}, c.k0, 0xFFFFFFFFu);
+  return (double(v.x >> 5) * 67108864.0 + double(v.y >> 6)) * (1.0 / 9007199254740992.0);
+}
+
+// The number of dimension dim (1: z, 2: x, 3: y, 4: aerosol radius) of SD k of CPU block b
+__device__ inline double init_uniform(const InitCfg& c, int b, int k, int dim) {
+  if (c.use_qmc) return sobol_point(c.vt + kSobolBits * (dim - 1), c.idx0 + int64_t(b) * c.advance + k, c.recipd);
+  return init_philox(c, b, k, uint32_t(dim));
+}
+
+// floor((cells * u - cells / 2) * QG) as a float: the position relative to the block centre
+__device__ inline float init_coord(int cells, double u) {
+  return float(int(floor(__dmul_rn(__dsub_rn(__dmul_rn(double(cells), u), double(cells / 2)), double(kQG)))));
+}
+
+// Position of SD k of CPU block b in fixed-point units of the SDM grid (MP_sdm_mkinit_position_rp and the
+// conversion of sdm_gpu_load_blocks)
+__device__ inline void init_position(const InitCfg& c, int b, int k, int64_t& qz, int64_t& qx, int64_t& qy) {
+  double u = init_uniform(c, b, k, 1);
+  if (c.use_dens) {
+    // the level of the CDF of the block that holds u, linear inside it
+    const double* cd = c.cdfb + size_t(b) * (c.nzb + 1);
+    int l = 0;
+    while (l < c.nzb - 1 && !(cd[l] <= u && cd[l + 1] > u)) ++l;
+    const double alpha = __ddiv_rn(__dsub_rn(u, cd[l]), __dsub_rn(cd[l + 1], cd[l]));
+    u = __ddiv_rn(__dadd_rn(__dmul_rn(__dsub_rn(1.0, alpha), double(l)), __dmul_rn(alpha, double(l + 1))),
+                  double(c.nzb));
+  }
+  const float rk = init_coord(c.nzb, u);
+  const float ri = init_coord(c.nxb, init_uniform(c, b, k, 2));
+  const float rj = init_coord(c.nyb, init_uniform(c, b, k, 3));
+  qz = (int64_t(c.ksba[b] - 1) + c.nzb / 2) * kQG + int64_t(rk);
+  qx = (int64_t(c.isba[b] - 1) + c.nxb / 2) * kQG + int64_t(ri);
+  qy = (int64_t(c.jsba[b] - 1) + c.nyb / 2) * kQG + int64_t(rj);
+}
+
+// Aerosol mass and multiplicity of SD k of CPU block b at level (0-based) lev (MP_sdm_mkinit_attribute);
+// tmp: the multiplicity before rounding, over: it exceeds the integer range
+__device__ inline void init_attribute(const InitCfg& c, int b, int k, int lev, float& asl, int64_t& n,
+                                      double& tmp, bool& over) {
+  const double u = init_uniform(c, b, k, 4);
+  double val;  // log of the dry radius
+  if (c.table) {
+    // the inverse of the CDF of the proposal distribution: binary search in iters steps, linear inside
+    int m1 = 0, m2 = c.nmesh - 1;
+    for (int m = 0; m < c.iters; ++m) {
+      const int l = m1 + (m2 - m1) / 2;
+      if (u >= c.tcdf[l]) m1 = l;
+      else m2 = l;
+    }
+    const int l = min(m1, c.nmesh - 2);
+    const double a = __ddiv_rn(__dsub_rn(u, c.tcdf[l]), __dsub_rn(c.tcdf[l + 1], c.tcdf[l]));
+    val = __dadd_rn(__dmul_rn(__dsub_rn(1.0, a), c.tx[l]), __dmul_rn(a, c.tx[l + 1]));
+  } else {
+    val = __dadd_rn(c.lmin, __dmul_rn(c.lrange, u));
+  }
+  const double dry_r = exp(val);
+  asl = float(__dmul_rn(__dmul_rn(__dmul_rn(c.c43pi, __dmul_rn(__dmul_rn(dry_r, dry_r), dry_r)), c.rho), c.fac_aero));
+  const double ld = log(dry_r);
+  double d1 = __dsub_rn(ld, c.lrb1);
+  d1 = __ddiv_rn(-__dmul_rn(d1, d1), c.den1);
+  double d2 = __dsub_rn(ld, c.lrb2);
+  d2 = __ddiv_rn(-__dmul_rn(d2, d2), c.den2);
+  const double n0 = __dadd_rn(__ddiv_rn(__dmul_rn(c.n1, exp(d1)), c.s1), __ddiv_rn(__dmul_rn(c.n2, exp(d2)), c.s2));
+  const double densb = c.use_dens ? c.dens_ref[lev] : c.dens50;
+  const double e1 = __ddiv_rn(__ddiv_rn(__dmul_rn(c.c_nc, densb), c.dens50), c.nasl);
+  double delta2 = c.delta2;  // the density of the proposal distribution at val
+  if (c.table) {
+    if (c.alpha0) {
+      delta2 = __ddiv_rn(n0, c.n12);
+    } else {
+      const int l = min(int(__ddiv_rn(__dmul_rn(__dsub_rn(val, c.lmin), double(c.nmesh - 1)), c.lrange)), c.nmesh - 2);
+      const double a = __ddiv_rn(__dsub_rn(val, c.tx[l]), __dsub_rn(c.tx[l + 1], c.tx[l]));
+      delta2 = __dadd_rn(__dmul_rn(__dsub_rn(1.0, a), c.tdist[l]), __dmul_rn(a, c.tdist[l + 1]));
+    }
+  }
+  tmp = __ddiv_rn(n0, __dmul_rn(e1, delta2));
+  over = !(tmp < c.check - 1.0);
+  n = 0;
+  if (over) return;
+  if (c.stochastic) {
+    n = int64_t(tmp);
+    if (__dsub_rn(tmp, double(n)) >= __dsub_rn(1.0, init_philox(c, b, k, 5))) ++n;  // up with the probability of the fraction
+  } else {
+    n = llround(tmp);
+  }
+}
+
+// The terms of the equilibrium radius of an SD (sdm_condevp_mkinit): a = eq_a/eq_c, b = eq_b/eq_c, a3 = a^3;
+// true when the radius is iterated
+__device__ inline bool eq_iterated(float eq_a, float eq_b, float eq_c) {
+  float a = 0.0f, b = 1.0f, a3 = 7.0f;
+  if (eq_c > 0.0f) {
+    a = __fdiv_rn(eq_a, eq_c);
+    b = __fdiv_rn(eq_b, eq_c);
+    a3 = __fmul_rn(__fmul_rn(a, a), a);
+  }
+  return !(a3 < __fmul_rn(b, 6.75f));
+}
+
+// Two Newton steps of the equilibrium radius; res: |df| of the second
+__device__ inline float eq_newton2(float rdi, float eq_a, float eq_b, float eq_c, float& res) {
+  float df = 0.0f;
+  for (int s = 0; s < 2; ++s) {
+    const float rd2 = __fmul_rn(rdi, rdi);
+    const float d1 = __fadd_rn(__fmul_rn(__fmul_rn(rd2, rdi), eq_c), __fsub_rn(eq_b, __fmul_rn(eq_a, rd2)));
+    const float d2 = __fmul_rn(rd2, __fsub_rn(__fmul_rn(__fmul_rn(3.0f, rdi), eq_c), __fmul_rn(2.0f, eq_a)));
+    df = __fdiv_rn(d1, d2);
+    rdi = __fsub_rn(rdi, __fmul_rn(rdi, df));
+  }
+  res = fabsf(df);
+  return rdi;
+}
+
+__device__ inline float block_max(float v, float* sh) {
+  sh[threadIdx.x] = v;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + s]);
+    __syncthreads();
+  }
+  const float r = sh[0];
+  __syncthreads();
+  return r;
+}
+
+// One CUDA block per CPU block: the SDs of the block (key: device block * ncb + cell in it, invalid: none),
+// their equilibrium radii (sdr), and per CPU block the valid SDs and the range of the multiplicities
+__global__ void __launch_bounds__(kInitThreads) k_init_make(InitCfg c, const int32_t* __restrict__ cblk,
+                                                             const int32_t* __restrict__ clocal, int ncb,
+                                                             uint32_t invalid, uint32_t* __restrict__ key,
+                                                             int32_t* __restrict__ val, float* __restrict__ sdr,
+                                                             int32_t* __restrict__ qcell, float* __restrict__ qeqb,
+                                                             int32_t* __restrict__ sdvnum, double* __restrict__ nmax,
+                                                             double* __restrict__ nmin, int* __restrict__ over) {
+  __shared__ double sh_max[kInitThreads], sh_min[kInitThreads];
+  __shared__ float sh_res[kInitThreads];
+  __shared__ int sh_cnt[kInitThreads];
+  const int b = blockIdx.x;
+  const int nv = c.nvalid[b];
+  const int64_t q0 = c.qstart[b];
+  double tmax = -DBL_MAX, tmin = DBL_MAX;
+  int cnt = 0;
+  bool ov = false;
+  for (int k = threadIdx.x; k < nv; k += blockDim.x) {
+    int64_t qz, qx, qy;
+    init_position(c, b, k, qz, qx, qy);
+    const int64_t cell = c.g.lin(qz >> kShiftBits, qx >> kShiftBits, qy >> kShiftBits);
+    float asl;
+    int64_t n;
+    double tmp;
+    bool o;
+    init_attribute(c, b, k, int(qz >> kShiftBits), asl, n, tmp, o);
+    tmax = fmax(tmax, tmp);
+    tmin = fmin(tmin, tmp);
+    ov |= o;
+    const int64_t q = q0 + k;
+    key[q] = n != 0 ? uint32_t(cblk[cell]) * uint32_t(ncb) + uint32_t(clocal[cell]) : invalid;
+    val[q] = int32_t(q);
+    if (n != 0) ++cnt;
+    if (c.do_cond) {
+      const float eq_b = __fmul_rn(__fadd_rn(0.0f, __fdiv_rn(__fmul_rn(asl, c.aslion), c.aslmw)), c.asl_ff_fac);
+      const float eq_a = c.eqa[cell], eq_c = c.ss[cell];
+      const float rat = __fdiv_rn(eq_b, eq_a);
+      sdr[q] = eq_iterated(eq_a, eq_b, eq_c) ? __fsqrt_rn(rat) : __fsqrt_rn(__fmul_rn(rat, 3.0f));
+      qcell[q] = int32_t(cell);
+      qeqb[q] = eq_b;
+    } else {
+      sdr[q] = 0.0f;
+    }
+  }
+  // the iterations of the equilibrium radii, while one SD of the block has not converged
+  if (c.do_cond) {
+    __syncthreads();
+    for (int m = 2; m <= 20; m += 2) {
+      float tres = 0.0f;
+      for (int k = threadIdx.x; k < nv; k += blockDim.x) {
+        const int64_t q = q0 + k;
+        const int32_t cell = qcell[q];
+        const float eq_a = c.eqa[cell], eq_c = c.ss[cell], eq_b = qeqb[q];
+        if (!eq_iterated(eq_a, eq_b, eq_c)) continue;
+        float res;
+        sdr[q] = eq_newton2(sdr[q], eq_a, eq_b, eq_c, res);
+        tres = fmaxf(tres, res);
+      }
+      if (block_max(tres, sh_res) < c.error) break;
+    }
+  }
+  sh_max[threadIdx.x] = tmax;
+  sh_min[threadIdx.x] = tmin;
+  sh_cnt[threadIdx.x] = cnt + (ov ? 1 << 30 : 0);
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      sh_max[threadIdx.x] = fmax(sh_max[threadIdx.x], sh_max[threadIdx.x + s]);
+      sh_min[threadIdx.x] = fmin(sh_min[threadIdx.x], sh_min[threadIdx.x + s]);
+      sh_cnt[threadIdx.x] = (sh_cnt[threadIdx.x] & ((1 << 30) - 1)) + (sh_cnt[threadIdx.x + s] & ((1 << 30) - 1)) +
+                            ((sh_cnt[threadIdx.x] | sh_cnt[threadIdx.x + s]) & (1 << 30));
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    sdvnum[b] = sh_cnt[0] & ((1 << 30) - 1);
+    nmax[b] = sh_max[0];
+    nmin[b] = sh_min[0];
+    if (sh_cnt[0] & (1 << 30)) atomicExch(over, 1);
+  }
+}
+
+// The first sorted SD of every device block (key / ncb; nb: after the last)
+__global__ void k_init_starts(int64_t num, int nb, int ncb, const uint32_t* __restrict__ key,
+                              int32_t* __restrict__ start) {
+  const int64_t c = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (c > nb) return;
+  int64_t lo = 0, hi = num;
+  while (lo < hi) {
+    const int64_t mid = (lo + hi) >> 1;
+    if (int64_t(key[mid] / uint32_t(ncb)) < c) lo = mid + 1;
+    else hi = mid;
+  }
+  start[c] = int32_t(lo);
+}
+
+// SD p of the sorted order (val: its SD) into its slot: made again as in k_init_make, with the radius of it
+__global__ void k_init_place(InitCfg c, int64_t num, const int32_t* __restrict__ val, const float* __restrict__ sdr,
+                             const int32_t* __restrict__ gstart, const int32_t* __restrict__ bseg,
+                             const int32_t* __restrict__ cblk, const int32_t* __restrict__ clocal,
+                             int32_t* __restrict__ cell_out, uint8_t* __restrict__ lcell_out,
+                             uint64_t* __restrict__ pos_out, int64_t* __restrict__ n_out, float* __restrict__ r_out,
+                             float* __restrict__ asl_out, int32_t* __restrict__ tid, int32_t* __restrict__ tir,
+                             int32_t* __restrict__ tpr) {
+  const int64_t p = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (p >= num) return;
+  const int64_t q = val[p];
+  int lo = 0, hi = c.nbc;  // the CPU block of q: qstart[b] <= q < qstart[b + 1]
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) >> 1;
+    if (c.qstart[mid] <= q) lo = mid;
+    else hi = mid;
+  }
+  const int b = lo, k = int(q - c.qstart[b]);
+  int64_t qz, qx, qy;
+  init_position(c, b, k, qz, qx, qy);
+  const int64_t cell = c.g.lin(qz >> kShiftBits, qx >> kShiftBits, qy >> kShiftBits);
+  float asl;
+  int64_t n;
+  double tmp;
+  bool o;
+  init_attribute(c, b, k, int(qz >> kShiftBits), asl, n, tmp, o);
+  const int gb = cblk[cell];
+  const int64_t slot = bseg[gb] + (p - gstart[gb]);
+  cell_out[slot] = int32_t(cell);
+  lcell_out[slot] = uint8_t(clocal[cell]);
+  pos_out[slot] = pack_pos(int(qz & (kQG - 1)), int(qx & (kQG - 1)), int(qy & (kQG - 1)));
+  n_out[slot] = n;
+  r_out[slot] = sdr[q];
+  asl_out[slot] = asl;
+  if (tid) {
+    tid[slot] = c.sst[b] + k;
+    tir[slot] = int32_t(c.rank);
+    tpr[slot] = int32_t(c.rank);
+  }
+}
+
 extern "C" {
 
 // capacity: SD slots of the CPU arrays (the device slots follow the block layout, build_layout).
@@ -2178,6 +2508,149 @@ void sdm_gpu_finalize() {
 void sdm_gpu_set_grid(const double* ivolume, const double* iarea) {
   SDM_CUDA_CHECK(cudaMemcpy(S.ivolume, ivolume, sizeof(double) * S.g.size(), cudaMemcpyDefault));
   SDM_CUDA_CHECK(cudaMemcpy(S.iarea, iarea, sizeof(double) * S.g.IA * S.g.JA, cudaMemcpyDefault));
+}
+
+// The initial SDs made on the device (see InitCfg) straight into the device layout. CPU block b (0-based) has
+// its first slot sst[b] (1-based) and nvalid[b] SDs, its first cell (ksba, isba, jsba) and nzb x nxb x nyb
+// cells; cdfb: CDFB(KS2-1:KE2) of every block (use_dens); vt: the Sobol direction numbers of dimensions 1..4,
+// idx0 + b * advance the first point of block b; table = 1: the aerosol radius from the proposal distribution of
+// tx, tcdf, tdist (nmesh points, binary search in iters steps; alpha0 = 1: the density n0 / n12); aer: the aerosol
+// terms of InitCfg (lmin .. delta2);
+// dens_ref: the reference density of the KA levels; ss, eq_a: host arrays of the SDM grid (do_cond).
+// Returns per CPU block the SDs with a multiplicity (sdvnum) and the range of the multiplicities before the
+// rounding; over = 1: a multiplicity exceeds the 64-bit integers.
+void sdm_gpu_mkinit(int nbc, const int* sst, const int* nvalid, const int* ksba, const int* isba, const int* jsba,
+                    int nzb, int nxb, int nyb, const double* cdfb, int use_dens, int use_qmc, const int64_t* vt,
+                    double recipd, int64_t idx0, int64_t advance, int table, int nmesh, int iters,
+                    const double* tx, const double* tcdf, const double* tdist, int alpha0, double n12,
+                    const double* aer, const double* dens_ref,
+                    double dens50, int stochastic, double check, int do_cond, const float* ss, const float* eq_a,
+                    float aslion, float aslmw, float asl_ff_fac, float error, int track, int* sdvnum,
+                    double* nmax, double* nmin, int* over) {
+  const Grid& g = S.g;
+  const int64_t nc = g.size();
+  const int nb = S.nb, ncb = S.ncb;
+  std::vector<int64_t> qstart(size_t(nbc) + 1, 0);
+  for (int b = 0; b < nbc; ++b) qstart[b + 1] = qstart[b] + nvalid[b];
+  const int64_t nq = qstart[nbc];
+  if (nq >= INT32_MAX) {
+    std::fprintf(stderr, "SDM_GPU: %lld initial SDs exceed the 32-bit index\n", (long long)nq);
+    std::abort();
+  }
+  // inputs on the device
+  std::vector<void*> tmp;
+  auto up = [&](const void* h, size_t bytes) -> void* {
+    void* d = nullptr;
+    SDM_CUDA_CHECK(cudaMalloc(&d, std::max<size_t>(bytes, 8)));
+    if (bytes > 0) SDM_CUDA_CHECK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice));
+    tmp.push_back(d);
+    return d;
+  };
+  InitCfg c{};
+  c.g = g;
+  c.nbc = nbc; c.nzb = nzb; c.nxb = nxb; c.nyb = nyb;
+  c.sst = static_cast<const int32_t*>(up(sst, sizeof(int32_t) * nbc));
+  c.nvalid = static_cast<const int32_t*>(up(nvalid, sizeof(int32_t) * nbc));
+  c.qstart = static_cast<const int64_t*>(up(qstart.data(), sizeof(int64_t) * (nbc + 1)));
+  c.ksba = static_cast<const int32_t*>(up(ksba, sizeof(int32_t) * nbc));
+  c.isba = static_cast<const int32_t*>(up(isba, sizeof(int32_t) * nbc));
+  c.jsba = static_cast<const int32_t*>(up(jsba, sizeof(int32_t) * nbc));
+  c.cdfb = use_dens ? static_cast<const double*>(up(cdfb, sizeof(double) * nbc * (nzb + 1))) : nullptr;
+  c.use_dens = use_dens; c.use_qmc = use_qmc; c.stochastic = stochastic; c.do_cond = do_cond;
+  c.vt = static_cast<const int64_t*>(up(vt, sizeof(int64_t) * 4 * kSobolBits));
+  c.recipd = recipd; c.idx0 = idx0; c.advance = advance;
+  c.table = table; c.nmesh = nmesh; c.iters = iters; c.alpha0 = alpha0; c.n12 = n12;
+  if (table) {
+    c.tx = static_cast<const double*>(up(tx, sizeof(double) * nmesh));
+    c.tcdf = static_cast<const double*>(up(tcdf, sizeof(double) * nmesh));
+    c.tdist = static_cast<const double*>(up(tdist, sizeof(double) * nmesh));
+  }
+  c.lmin = aer[0]; c.lrange = aer[1]; c.c43pi = aer[2]; c.rho = aer[3]; c.fac_aero = aer[4];
+  c.lrb1 = aer[5]; c.den1 = aer[6]; c.lrb2 = aer[7]; c.den2 = aer[8];
+  c.n1 = aer[9]; c.s1 = aer[10]; c.n2 = aer[11]; c.s2 = aer[12]; c.c_nc = aer[13]; c.nasl = aer[14]; c.delta2 = aer[15];
+  c.dens_ref = static_cast<const double*>(up(dens_ref, sizeof(double) * g.KA));
+  c.dens50 = dens50; c.check = check;
+  c.ss = do_cond ? static_cast<const float*>(up(ss, sizeof(float) * nc)) : nullptr;
+  c.eqa = do_cond ? static_cast<const float*>(up(eq_a, sizeof(float) * nc)) : nullptr;
+  c.aslion = aslion; c.aslmw = aslmw; c.asl_ff_fac = asl_ff_fac; c.error = error;
+  c.k0 = S.seed; c.rank = S.rank;
+  // the SDs, their keys and radii
+  uint32_t *key = nullptr, *key_alt = nullptr;
+  int32_t *val = nullptr, *val_alt = nullptr, *qcell = nullptr, *d_sdvnum = nullptr, *gstart = nullptr;
+  int* d_over = nullptr;
+  float *sdr = nullptr, *qeqb = nullptr;
+  double *d_nmax = nullptr, *d_nmin = nullptr;
+  const size_t q = size_t(std::max<int64_t>(nq, 1));
+  SDM_CUDA_CHECK(cudaMalloc(&key, sizeof(uint32_t) * q));
+  SDM_CUDA_CHECK(cudaMalloc(&key_alt, sizeof(uint32_t) * q));
+  SDM_CUDA_CHECK(cudaMalloc(&val, sizeof(int32_t) * q));
+  SDM_CUDA_CHECK(cudaMalloc(&val_alt, sizeof(int32_t) * q));
+  SDM_CUDA_CHECK(cudaMalloc(&sdr, sizeof(float) * q));
+  if (do_cond) {
+    SDM_CUDA_CHECK(cudaMalloc(&qcell, sizeof(int32_t) * q));
+    SDM_CUDA_CHECK(cudaMalloc(&qeqb, sizeof(float) * q));
+  }
+  SDM_CUDA_CHECK(cudaMalloc(&d_sdvnum, sizeof(int32_t) * nbc));
+  SDM_CUDA_CHECK(cudaMalloc(&d_nmax, sizeof(double) * nbc));
+  SDM_CUDA_CHECK(cudaMalloc(&d_nmin, sizeof(double) * nbc));
+  SDM_CUDA_CHECK(cudaMalloc(&d_over, sizeof(int)));
+  SDM_CUDA_CHECK(cudaMalloc(&gstart, sizeof(int32_t) * (nb + 1)));
+  SDM_CUDA_CHECK(cudaMemsetAsync(d_over, 0, sizeof(int), S.stream));
+  int bits = 1;
+  while ((uint64_t(1) << bits) <= uint64_t(nb) * uint64_t(ncb)) ++bits;
+  const uint32_t invalid = uint32_t(nb) * uint32_t(ncb);
+  if (nbc > 0)
+    k_init_make<<<nbc, kInitThreads, 0, S.stream>>>(c, S.cblk, S.clocal, ncb, invalid, key, val, sdr, qcell, qeqb,
+                                                    d_sdvnum, d_nmax, d_nmin, d_over);
+  SDM_CUDA_CHECK(cudaGetLastError());
+  // stable sort by device block and cell: the SDs of a cell in the order of the CPU blocks
+  cub::DoubleBuffer<uint32_t> dkey(key, key_alt);
+  cub::DoubleBuffer<int32_t> dval(val, val_alt);
+  size_t bytes = 0;
+  if (nq > 0) {
+    cub::DeviceRadixSort::SortPairs(nullptr, bytes, dkey, dval, int(nq), 0, bits, S.stream);
+    ensure_cub(bytes);
+    cub::DeviceRadixSort::SortPairs(S.cub_tmp, bytes, dkey, dval, int(nq), 0, bits, S.stream);
+  }
+  const int th = 256;
+  k_init_starts<<<blocks_for(int64_t(nb) + 1, th), th, 0, S.stream>>>(nq, nb, ncb, dkey.Current(), gstart);
+  SDM_CUDA_CHECK(cudaGetLastError());
+  std::vector<int32_t> hstart(size_t(nb) + 1);
+  SDM_CUDA_CHECK(cudaMemcpyAsync(hstart.data(), gstart, sizeof(int32_t) * (nb + 1), cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemcpyAsync(sdvnum, d_sdvnum, sizeof(int32_t) * nbc, cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemcpyAsync(nmax, d_nmax, sizeof(double) * nbc, cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemcpyAsync(nmin, d_nmin, sizeof(double) * nbc, cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaMemcpyAsync(over, d_over, sizeof(int), cudaMemcpyDeviceToHost, S.stream));
+  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
+  // the slots of the device blocks, then every SD into its slot
+  int32_t* sorted = dval.Current();
+  int32_t* other = sorted == val ? val_alt : val;
+  for (void* p : {(void*)key, (void*)key_alt, (void*)other, (void*)qcell, (void*)qeqb}) cudaFree(p);
+  const int64_t nsd = hstart[nb];
+  std::vector<int64_t> count(nb);
+  for (int b = 0; b < nb; ++b) count[b] = hstart[b + 1] - hstart[b];
+  S.src_index.clear();
+  S.src_block.clear();
+  S.load_src.clear();
+  prepare_layout(count, nsd, track != 0);
+  const size_t cap = size_t(S.cap);
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.cell, 0, sizeof(int32_t) * cap, S.stream));
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.lcell, 0, cap, S.stream));
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.pos, 0, sizeof(uint64_t) * cap, S.stream));
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.r, 0, sizeof(float) * cap, S.stream));
+  SDM_CUDA_CHECK(cudaMemsetAsync(S.asl, 0, sizeof(float) * cap, S.stream));
+  if (S.tid)
+    for (int32_t* p : {S.tid, S.tir, S.tpr}) SDM_CUDA_CHECK(cudaMemsetAsync(p, 0, sizeof(int32_t) * cap, S.stream));
+  if (nsd > 0)
+    k_init_place<<<blocks_for(nsd, th), th, 0, S.stream>>>(c, nsd, sorted, sdr, gstart, S.bseg, S.cblk, S.clocal,
+                                                           S.cell, S.lcell, S.pos, S.n, S.r, S.asl, S.tid, S.tir,
+                                                           S.tpr);
+  SDM_CUDA_CHECK(cudaGetLastError());
+  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
+  for (void* p : {(void*)sorted, (void*)sdr, (void*)d_sdvnum, (void*)d_nmax, (void*)d_nmin, (void*)d_over,
+                  (void*)gstart})
+    cudaFree(p);
+  for (void* p : tmp) cudaFree(p);
 }
 
 // Copy the SDs from the CPU block layout to the device.

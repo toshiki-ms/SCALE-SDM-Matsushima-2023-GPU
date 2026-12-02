@@ -1005,7 +1005,8 @@ contains
          endif
 #endif
 
-         ! the initial SDs are made on the host
+         ! the initial SDs are made from the fields on the host (on the device in the resident GPU mode, with
+         ! the coefficients of their equilibrium radii from the host)
          !$acc update host(DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1, Qdry1, TEMP1, PRES1, CPtot1, CVtot1) &
          !$acc        if(gpu_resident)
 
@@ -1183,6 +1184,11 @@ contains
              enddo
 
          else
+#ifdef SCALE_CUDA
+          if( SDM_use_cuda .and. .not. SDM_check_cuda ) then
+            call MP_sdm_gpu_mkinit( KA1, KS1, KE1, IA1, IS1, IE1, JA1, JS1, JE1, GRID_FZ )
+          else
+#endif
 
             if( SDM_movement_use_int ) then
                call MP_sdm_mkinit_position_int(KA1,KS1,KE1,IA1,IS1,IE1,JA1,JS1,JE1,DENS1,QTRC1(:,:,:,I_QV),GRID_FZ,GRID_FX,GRID_FY, &
@@ -1298,6 +1304,9 @@ contains
                sdvnum(n) = sdvnum(n) - i
 
             enddo
+#ifdef SCALE_CUDA
+          endif
+#endif
 
          end if
 
@@ -4282,6 +4291,239 @@ contains
 
       return
    end subroutine MP_sdm_gpu_to_blocks
+
+   !> The initial SDs made on the GPU (sdm_gpu_mkinit) as MP_sdm_mkinit_position_rp, MP_sdm_mkinit_id and
+   !> MP_sdm_mkinit_attribute make them on the CPU, straight into the device layout: here the inputs of
+   !> the CPU blocks (their SDs and CDF), the Sobol tables, the aerosol terms and the coefficients of the
+   !> equilibrium radius per cell (as sdm_condevp_mkinit, block by block) are made with the operations of
+   !> those routines; sen2 and sdvnum come back
+   subroutine MP_sdm_gpu_mkinit( KA1, KS1, KE1, IA1, IS1, IE1, JA1, JS1, JE1, GRID_FZ )
+      use scale_prc, only: &
+         PRC_abort, &
+         PRC_myrank
+      use scale_const, only: &
+         EPSvap => CONST_EPSvap
+      use scale_atmos_refstate, only: &
+         ATMOS_REFSTATE1D_DENS
+      use scale_atmos_saturation, only: &
+         ATMOS_SATURATION_psat_liq
+      use m_sdm_common, only: &
+         one_pi, &
+         rho_amsul, &
+         CurveF, &
+         ASL_FF, &
+         num_threads
+      use m_sdm_random_mt, only: &
+         msize => MINSIZE_RANDOM_DP
+      use m_sdm_qrandom, only: &
+         QRANDOM_set_seed, &
+         QRANDOM_table, &
+         QRANDOM_NBITS
+      integer,  intent(in) :: KA1, KS1, KE1
+      integer,  intent(in) :: IA1, IS1, IE1
+      integer,  intent(in) :: JA1, JS1, JE1
+      real(RP), intent(in) :: GRID_FZ(0:KA1)
+
+      real(RP)    :: CDF(KA1), CDFA(KA1)
+      real(RP)    :: CDFB(KS2-1:KE2)
+      real(DP)    :: cdfb_all(KE2-KS2+2,nb)
+      integer     :: nvalid(nb)
+      real(RP_MP) :: sdininum_t
+      integer(8)  :: vt(4,QRANDOM_NBITS), vtc(QRANDOM_NBITS,4)
+      real(DP)    :: recip
+      integer(DP), allocatable :: seeds(:)
+      integer(8)  :: idx0, advance
+      integer     :: lsize
+      ! aerosol
+      real(DP)               :: sd_alpha
+      integer                :: nmesh, iters
+      real(DP), allocatable  :: tx(:), tcdf(:), tdist(:)
+      character(len=H_SHORT) :: rounding_mode
+      real(DP) :: n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, sgm2_amsul, rmax_amsul, rmin_amsul
+      real(DP) :: aer(16), alpha, check
+      real(RP) :: DENS50
+      integer(DP) :: fac, fac_cubed, fac_aero
+      ! equilibrium radius
+      real(RP_MP), allocatable :: ss(:,:,:), eqa(:,:,:)
+      real(RP)    :: QVB(KS2:KE2,IS2:IE2,JS2:JE2), QdryB(KS2:KE2,IS2:IE2,JS2:JE2)
+      real(RP)    :: TEMPB(KS2:KE2,IS2:IE2,JS2:JE2), PRESB(KS2:KE2,IS2:IE2,JS2:JE2)
+      real(RP)    :: Es((KE2-KS2+1)*(IE2-IS2+1)*(JE2-JS2+1)), TEMPL((KE2-KS2+1)*(IE2-IS2+1)*(JE2-JS2+1))
+      real(RP)    :: Qsat
+      real(RP_MP) :: CurveF_fac, ASL_FF_fac, error
+      integer     :: dim, l
+      ! results
+      integer  :: over
+      real(DP) :: nmax(nb), nmin(nb)
+      integer  :: k, i, j, n, KSB, KEB, ISB, IEB, JSB, JEB
+
+      call MP_sdm_aerosol_setup( sd_alpha, nmesh, rounding_mode, &
+                                 n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, sgm2_amsul, &
+                                 rmax_amsul, rmin_amsul )
+      if( IP_ND /= DP ) then
+         LOG_ERROR("MP_sdm_gpu_mkinit",*) 'The GPU version needs 64-bit multiplicities; set SDM_use_cuda = .false.'
+         call PRC_abort
+      endif
+      ! the tables of the proposal distribution (alpha < 1), searched in iters steps as by the CPU version
+      allocate( tx(nmesh), tcdf(nmesh), tdist(nmesh) )
+      tx(:) = 0.0_DP
+      tcdf(:) = 0.0_DP
+      tdist(:) = 0.0_DP
+      if( sd_alpha < 1.0_DP ) then
+         call MP_sdm_aerosol_tables( sd_alpha, nmesh, n1_amsul, n2_amsul, rb1_amsul, rb2_amsul, sgm1_amsul, &
+                                     sgm2_amsul, rmax_amsul, rmin_amsul, tx, tcdf, tdist )
+      endif
+      iters = ceiling(log(real(nmesh))/log(2.0))
+
+      ! the CDF of the positions (MP_sdm_mkinit_position_rp) and of the reference density (MP_sdm_mkinit_attribute)
+      CDFA(1:KS1-1) = 0
+      do k = KS1, KE1
+         if( GRID_FZ(k) <= sdm_zupper ) then
+            CDFA(k) = CDFA(k-1) + ATMOS_REFSTATE1D_DENS(k) * ( GRID_FZ(k) - GRID_FZ(k-1) )
+         else
+            CDFA(k) = CDFA(k-1)
+         endif
+      enddo
+      if( CDFA(KE1) /= 0 ) then
+         CDFA(1:KE1) = CDFA(1:KE1) / CDFA(KE1)
+      endif
+      CDFA(KE1+1:KA1) = 1
+      if( SDM_INIT_Use_dens ) then
+         CDF(:) = CDFA(:)
+      else
+         CDF(1:KS1-1) = 0
+         do k = KS1, KE1
+            if( GRID_FZ(k) <= sdm_zupper ) then
+               CDF(k) = CDF(k-1) + ( GRID_FZ(k) - GRID_FZ(k-1) )
+            else
+               CDF(k) = CDF(k-1)
+            endif
+         enddo
+         if( CDF(KE1) /= 0 ) then
+            CDF(1:KE1) = CDF(1:KE1) / CDF(KE1)
+         endif
+         CDF(KE1+1:KA1) = 1
+      endif
+
+      ! the SDs and the CDF of every CPU block
+      do n = 1, nb
+         KSB = KSBA(n)
+         KEB = KEBA(n)
+         CDFB(:) = CDF(KSB-1:KEB)
+         if( ( CDFB(KE2) - CDFB(KS2-1) ) /= 0 ) then
+            CDFB = ( CDFB - CDFB(KS2-1) ) / ( CDFB(KE2) - CDFB(KS2-1) )
+         endif
+         cdfb_all(:,n) = CDFB(:)
+         sdininum_t = sdininum_s2c*( CDF(KEB) - CDF(KSB-1) ) / (nbx*nby)
+         nvalid(n) = nint(sdininum_t)
+      enddo
+
+      ! the Sobol points: block n starts at idx0 + (n-1) * advance (QRANDOM_uniform with one thread)
+      vtc(:,:) = 0
+      recip = 0.0_DP
+      idx0 = 0
+      advance = 0
+      if( SDM_Use_qmc ) then
+         call QRANDOM_table( 4_8, vt, recip )
+         vtc(:,:) = transpose( vt )
+         allocate( seeds(num_threads) )
+         call QRANDOM_set_seed( 4_8, 2_8**32, seeds )
+         idx0 = seeds(1)
+         if( mod(idx0,128_8) > 0 ) idx0 = idx0 + 128 - mod(idx0,128_8)
+         lsize = max( msize, ceiling(maxval(sen-sst+1)/2.0)*2 )
+         advance = 2048_8 * ( ( lsize + 2047 ) / 2048 )
+      endif
+
+      ! the aerosol terms in the operations of MP_sdm_mkinit_attribute
+      do k = KS1-1, KE1-1
+         if( CDFA(k) <= 0.5_RP .and. CDFA(k+1) > 0.5_RP ) then
+            exit
+         endif
+      enddo
+      if( k <= KE1-1 ) then
+         alpha = ( 0.5_RP - CDFA(k) ) / (CDFA(k+1)-CDFA(k))
+         DENS50 = (1.0_DP-alpha)*ATMOS_REFSTATE1D_DENS(k) + alpha*ATMOS_REFSTATE1D_DENS(k+1)
+      endif
+      check = 2.0_RP_MP**63.0_RP_MP
+      fac_aero = 10_8**12
+      aer(1)  = log(rmin_amsul)
+      aer(2)  = log(rmax_amsul) - log(rmin_amsul)
+      aer(3)  = 4.0_RP / 3.0_RP * ONE_PI
+      aer(4)  = rho_amsul
+      aer(5)  = fac_aero
+      aer(6)  = log(rb1_amsul)
+      aer(7)  = 2.0_DP*log(sgm1_amsul)*log(sgm1_amsul)
+      aer(8)  = log(rb2_amsul)
+      aer(9)  = 2.0_DP*log(sgm2_amsul)*log(sgm2_amsul)
+      aer(10) = n1_amsul
+      aer(11) = sqrt(2.0_DP*ONE_PI)*log(sgm1_amsul)
+      aer(12) = n2_amsul
+      aer(13) = sqrt(2.0_DP*ONE_PI)*log(sgm2_amsul)
+      aer(14) = real(sdm_inisdnc,kind=DP) / real(sdm_sdnmlvol,kind=DP)
+      aer(15) = real(sdnumasl_s2c,kind=DP)
+      aer(16) = 1.0_DP/(log(rmax_amsul)-log(rmin_amsul))
+
+      ! the coefficients of the equilibrium radius per cell, block by block as sdm_condevp_mkinit
+      fac = 10**6
+      fac_cubed = fac**3
+      CurveF_fac = CurveF * fac
+      ASL_FF_fac = ASL_FF * fac_cubed / fac_aero
+      error = 1.0E-6_RP_MP
+      allocate( ss(KA1,IA1,JA1), eqa(KA1,IA1,JA1) )
+      ss(:,:,:) = 0.0_RP_MP
+      eqa(:,:,:) = 1.0_RP_MP
+      if( MP_do_condensation ) then
+         dim = (KE2-KS2+1)*(IE2-IS2+1)*(JE2-JS2+1)
+         do n = 1, nb
+            KSB = KSBA(n)
+            KEB = KEBA(n)
+            ISB = ISBA(n)
+            IEB = IEBA(n)
+            JSB = JSBA(n)
+            JEB = JEBA(n)
+            QVB  (:,:,:) = QTRC1(KSB:KEB,ISB:IEB,JSB:JEB,I_QV)
+            TEMPB(:,:,:) = TEMP1(KSB:KEB,ISB:IEB,JSB:JEB)
+            PRESB(:,:,:) = PRES1(KSB:KEB,ISB:IEB,JSB:JEB)
+            QdryB(:,:,:) = Qdry1(KSB:KEB,ISB:IEB,JSB:JEB)
+            TEMPL(:) = reshape( TEMPB, (/ dim /) )
+            call ATMOS_SATURATION_psat_liq( dim, 1, dim, TEMPL(:), Es(:) )
+            l = 0
+            do j = JS2, JE2
+            do i = IS2, IE2
+            do k = KS2, KE2
+               l = l + 1
+               Qsat = EPSvap * QdryB(k,i,j) * Es(l) / ( PRESB(k,i,j) - Es(l) )
+               ss(KSB+k-KS2,ISB+i-IS2,JSB+j-JS2) = QVB(k,i,j) / Qsat - 1.0_RP
+               eqa(KSB+k-KS2,ISB+i-IS2,JSB+j-JS2) = CurveF_fac / TEMPB(k,i,j)
+            enddo
+            enddo
+            enddo
+         enddo
+      endif
+
+      call sdm_gpu_mkinit( nb, sst, nvalid, KSBA, ISBA, JSBA, KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, cdfb_all,  &
+                           merge(1, 0, SDM_INIT_Use_dens), merge(1, 0, SDM_Use_qmc), vtc, recip, idx0, advance, &
+                           merge(1, 0, sd_alpha < 1.0_DP), nmesh, iters, tx, tcdf, tdist,                        &
+                           merge(1, 0, sd_alpha == 0.0_DP), n1_amsul+n2_amsul,                                    &
+                           aer, ATMOS_REFSTATE1D_DENS, DENS50, merge(1, 0, rounding_mode == "stochastic"),       &
+                           check, merge(1, 0, MP_do_condensation), ss, eqa, aslion(1), aslmw(1), ASL_FF_fac,     &
+                           error, merge(1, 0, SDM_FLAG_tracking), sdvnum, nmax, nmin, over )
+
+      do n = 1, nb
+         sen2(n) = sst(n) + nvalid(n) - 1
+      enddo
+      LOG_INFO("MP_sdm_mkinit",*) "maximum / minimum number of droplets (multiplicity) :", maxval(nmax), minval(nmin)
+      if( over /= 0 ) then
+         LOG_ERROR("MP_sdm_mkinit",*) "number of droplets exceeds upper range of",IP_ND,"byte integer"
+         call PRC_abort
+      end if
+
+      allocate( gpu_sst0(nb), gpu_sen0(nb) )
+      gpu_sst0(:) = sst(:)
+      gpu_sen0(:) = sen(:)
+      gpu_loaded = .true.
+
+      return
+   end subroutine MP_sdm_gpu_mkinit
 
    !> SD history in the resident GPU mode: the SDs to write are selected on the device and copied into
    !> pinned host memory (sdm_gpu_history_stage) in the order of the CPU block layout, so that

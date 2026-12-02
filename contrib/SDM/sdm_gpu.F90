@@ -32,6 +32,7 @@ module m_sdm_gpu
   public :: sdm_gpu_load_tracking
   public :: sdm_gpu_store_tracking
   public :: sdm_gpu_history_stage, sdm_gpu_history_wait, sdm_gpu_history_buffers, sdm_gpu_history_release
+  public :: sdm_gpu_mkinit
 
   interface
 
@@ -203,6 +204,43 @@ module m_sdm_gpu
        integer(c_int64_t), intent(inout) :: sdn(*)
        integer(c_int),     intent(out)   :: sen2(*), sdvnum(*)
      end subroutine sdm_gpu_store_blocks
+
+     !> The initial SDs made on the device straight into its layout (MP_sdm_gpu_mkinit): CPU block b has its first
+     !> slot sst(b), nvalid(b) SDs and its first cell (ksba, isba, jsba); cdfb: the CDF of every block; vt: the
+     !> Sobol direction numbers of dimensions 1..4, block b starts at point idx0 + (b-1) * advance; table = 1: the
+     !> aerosol radius from the proposal distribution of tx, tcdf, tdist (nmesh points, searched in iters steps;
+     !> alpha0 = 1: that of the aerosol, whose density is n0 / n12); aer: the aerosol terms; ss, eq_a: the
+     !> coefficients of the equilibrium radius per cell. Returns the SDs with a
+     !> multiplicity of every block (sdvnum), the range of the multiplicities and over = 1 when one overflows.
+     subroutine sdm_gpu_mkinit( nb, sst, nvalid, ksba, isba, jsba, nzb, nxb, nyb, cdfb, use_dens, use_qmc, vt, &
+          recipd, idx0, advance, table, nmesh, iters, tx, tcdf, tdist, alpha0, n12, aer, dens_ref, dens50,      &
+          stochastic, check, do_cond, ss, eq_a, aslion, aslmw, asl_ff_fac, error, track, sdvnum, nmax, nmin,    &
+          over ) bind(C, name='sdm_gpu_mkinit')
+       import :: c_int, c_float, c_double, c_int64_t
+       integer(c_int),     value       :: nb
+       integer(c_int),     intent(in)  :: sst(*), nvalid(*), ksba(*), isba(*), jsba(*)
+       integer(c_int),     value       :: nzb, nxb, nyb
+       real(c_double),     intent(in)  :: cdfb(*)
+       integer(c_int),     value       :: use_dens, use_qmc
+       integer(c_int64_t), intent(in)  :: vt(*)
+       real(c_double),     value       :: recipd
+       integer(c_int64_t), value       :: idx0, advance
+       integer(c_int),     value       :: table, nmesh, iters
+       real(c_double),     intent(in)  :: tx(*), tcdf(*), tdist(*)
+       integer(c_int),     value       :: alpha0
+       real(c_double),     value       :: n12
+       real(c_double),     intent(in)  :: aer(*), dens_ref(*)
+       real(c_double),     value       :: dens50
+       integer(c_int),     value       :: stochastic
+       real(c_double),     value       :: check
+       integer(c_int),     value       :: do_cond
+       real(c_float),      intent(in)  :: ss(*), eq_a(*)
+       real(c_float),      value       :: aslion, aslmw, asl_ff_fac, error
+       integer(c_int),     value       :: track
+       integer(c_int),     intent(out) :: sdvnum(*)
+       real(c_double),     intent(out) :: nmax(*), nmin(*)
+       integer(c_int),     intent(out) :: over
+     end subroutine sdm_gpu_mkinit
 
      !> The SDs of the SD history (all = 0: the activated ones, all = 1: every live SD) in pinned host
      !> memory for the output worker, in the order of the CPU block layout; with track = 1 the tracking
