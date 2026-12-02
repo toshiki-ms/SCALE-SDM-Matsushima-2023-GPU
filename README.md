@@ -343,6 +343,49 @@ PRC_NUM_X, PRC_NUM_Y, and PRC_NUM_Z are divisios for 3D domain decomposition.
 PRC_NUM_XL and PRC_NUM_YL are used for 2D domain decomposition. Set so that PRC_NUM_Z = PRC_NUM_XL*PRC_NUM_YL.
 For grid conversion, IMAX, JMAX should be a multiple of PRC_NUM_XL and PRC_NUM_YL, respectively.
 
+### Restart
+
+A run writes the files to continue from with these settings in run.conf (at the end of the run, or every `TIME_DT_ATMOS_RESTART` in `PARAM_TIME`):
+```
+&PARAM_RESTART
+ RESTART_OUTPUT = .true.,
+ RESTART_OUT_BASENAME = "LOCALTMP/restart",       ! grid: restart_<time>
+/
+&PARAM_ATMOS_REFSTATE
+ ATMOS_REFSTATE_TYPE = "INIT",
+ ATMOS_REFSTATE_OUT_BASENAME = "LOCALTMP/refstate",  ! reference state of this run
+/
+&PARAM_RANDOM_MT
+ RANDOM_OUT_BASENAME = "LOCALTMP/restart_rn",     ! random numbers of the SDM: restart_rn_<time>
+/
+&PARAM_ATMOS_PHY_MP_SDM
+ SDM_RESTART_OUT_BASENAME = "LOCALTMP/restart_sd", ! SDs: restart_sd_<time>
+/
+```
+`<time>` is the time of the files, e.g. `00000101-001000.000` at 600 s from 0000-01-01 00:00:00.
+The run that continues starts at that time and reads them:
+```
+&PARAM_TIME
+ TIME_STARTDATE = 0000, 1, 1, 0, 10, 0,
+/
+&PARAM_RESTART
+ RESTART_IN_BASENAME = "LOCALTMP/restart_00000101-001000.000",
+/
+&PARAM_ATMOS_REFSTATE
+ ATMOS_REFSTATE_TYPE = "INIT",
+ ATMOS_REFSTATE_IN_BASENAME = "LOCALTMP/refstate",
+/
+&PARAM_RANDOM_MT
+ RANDOM_IN_BASENAME = "LOCALTMP/restart_rn_00000101-001000.000",
+/
+&PARAM_ATMOS_PHY_MP_SDM
+ SDM_RESTART_IN_BASENAME = "LOCALTMP/restart_sd_00000101-001000.000",
+/
+```
+* Without `ATMOS_REFSTATE_IN_BASENAME`, the run that continues computes the reference state from the restart state, so it differs from the first run.
+* The files are Zarr stores or NetCDF files of each process (`FILE_CARTESC_FORMAT`, [Zarr output](#zarr-output)); a run that continues from stores may use other processes than the run that wrote them.
+* The random numbers of the GPU version continue from the start time (`SDM_cuda_seed`); those of the CPU version continue from `restart_rn` with the same processes and OpenMP threads.
+
 ### Note
 
 For simplicity, we nullified terrain-following coordinates and explicit numerical diffusion. As a result, there is currently no guarantee that this model will run for other cases. Additionally, due to modifications made for 3D domain decomposition, the history item for certain variables might not be computed. Variables such as RHOT and QV are output as perturbations from the reference state.
