@@ -298,20 +298,15 @@ If you want to change aerosol number concentrations, following lines should be i
  n2 = 165.D6,            ! aerosol number concentrations for second mode
 /
 ```
-If you want to change initialization parameter, you should copy cdf.dat and dist.dat (cdf_b.dat and dist_b.dat for big endian) from supplement-matsu2023/Initialization to job directory.
-Also following lines should be included in run.conf:
+If you want to change initialization parameter, set alpha of the proposal distribution of the aerosol radius (Sect. 3.2 of Matsushima et al., 2023) in run.conf:
 ```
 &PARAM_ATMOS_PHY_MP_SDM_aerosol
- read_from_datafile = .true.,  ! use new initialization method
- filename_cdf  = "cdf.dat",   ! data file for proposal distributions
- filename_dist = "dist.dat",  ! data file for proposal distributions
- nmesh = 1001,
- nal = 11,
- index = 8,                    ! index=1--11. 1 for alpha=0, 11 for alpha=1
+ alpha = 0.7D0,                ! 0: the aerosol distribution (equal multiplicities), 1: uniform in log(r) (default)
 ! use stochastic rounding to cast multiplicity from real to integer type.
  rounding_mode = "stochastic",
 /
 ```
+The proposal distribution is computed from the aerosol distribution at the start of the run (`nmesh` points in log(r), 1001 by default).
 
 If you want to save SD information, add following line in run.conf.
 ```

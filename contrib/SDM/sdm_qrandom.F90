@@ -23,6 +23,7 @@ module m_sdm_qrandom
    public :: QRANDOM_set_seed
    public :: QRANDOM_finalize
    public :: QRANDOM_uniform
+   public :: QRANDOM_table
 
    interface QRANDOM_uniform
       module procedure QRANDOM_uniform_DP_threadsafe
@@ -30,6 +31,7 @@ module m_sdm_qrandom
 
    integer(8), parameter :: dim_max = 1111
    integer(8), parameter :: log_max = 62
+   integer(8), parameter, public :: QRANDOM_NBITS = log_max  ! bits of the points (QRANDOM_table)
 
    type :: qrand
       integer(8), allocatable :: lastq(:)
@@ -62,6 +64,20 @@ contains
       call initialize_sobol_sequence_table(dim_num)
 
    end subroutine QRANDOM_setup
+
+   !> The direction numbers of dimensions 1:dim_num (vt(dim, l): bit l-1 of the Gray code of the index)
+   !> and the scale of the integers (recip); after QRANDOM_setup. Point m (0-based) of dimension d is
+   !> recip times the XOR of vt(d, l) over the set bits l-1 of ieor(m, m/2), as QRANDOM_uniform makes them.
+   subroutine QRANDOM_table(dim_num, vt, recip)
+      implicit none
+      integer(8), intent(in)  :: dim_num
+      integer(8), intent(out) :: vt(dim_num,log_max)
+      real(8),    intent(out) :: recip
+
+      vt(:,:) = v(1:dim_num,:)
+      recip = recipd
+
+   end subroutine QRANDOM_table
 
    subroutine QRANDOM_finalize
       implicit none
