@@ -25,13 +25,24 @@
  * little-endian float64), so that xarray masks the missing values as for the NetCDF files.
  * Chunk files are written under a temporary name and renamed; with the option "zarr:async=1" the
  * compression and the writes are made by the output worker of scale_file_netcdf.c.
+ *
+ * Reading (zarr_open, by file_open_zarr_c): each process opens the store on its own and reads
+ * any region of an array (global start and count), from the chunks that the region overlaps; all of
+ * them must be in the store (the data of restart and initial files: a missing one is an error).
+ * Stores as written here are read: arrays sharded with sharding_indexed (chunks: bytes and blosc;
+ * index: bytes and crc32c) or not sharded (bytes and blosc), without time dimensions.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ftw.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #include "scale_file_zarr.h"
 #ifdef SCALE_ZARR
@@ -87,7 +98,13 @@ typedef struct {
   double fill;
   zattr_t *attrs;
   int dirty;               /* metadata changed since process 0 wrote it */
-  size_t meta_shape[RANK_MAX]; /* shape in the metadata last written */
+  size_t meta_shape[RANK_MAX]; /* shape in the metadata last written; of the store when reading */
+  /* reading (zarr_open) */
+  struct jv *meta;         /* the metadata document */
+  int rd_sharded;          /* sharding_indexed; otherwise one chunk per file */
+  int rd_blosc;            /* chunks compressed with blosc */
+  int rd_crc;              /* shard index followed by its crc32c */
+  int rd_index_start;      /* shard index at the start of the shard */
 } zarray_t;
 
 typedef struct zpend {    /* compressed chunks of one shard */
@@ -125,6 +142,8 @@ struct zfile {
   int time_bounds;         /* time coordinates with <time>_bnds (option "time_bounds", default 1) */
   int nflush;
   zstage_t *stage, *stage_tail;
+  int readonly;            /* opened by zarr_open */
+  struct jv *gmeta;        /* metadata document of the group (reading) */
 };
 
 /* chunk and shard lengths along named dimensions (file_zarr_set_chunk_c, file_zarr_set_shard_c);
@@ -395,6 +414,16 @@ static int find_array( const zfile_t *z, const char *name )
 {
   int i;
   for (i=0; i<z->narrays; i++) if ( strcmp(z->arrays[i]->name, name) == 0 ) return i;
+  return -1;
+}
+
+/* an array by the name in datainfo_t (File_HSHORT characters, without a terminator if that long) */
+static int find_array_dinfo( const zfile_t *z, const char *name )
+{
+  const size_t n = strnlen(name, File_HSHORT);
+  int i;
+  for (i=0; i<z->narrays; i++)
+    if ( strlen(z->arrays[i]->name) == n && strncmp(z->arrays[i]->name, name, n) == 0 ) return i;
   return -1;
 }
 
@@ -699,6 +728,61 @@ typedef struct {
 
 /* compress a chunk and put it into its shard (written when complete), or write the shards not
    complete; run by the writer thread (the output worker with "zarr:async=1"); frees the job */
+#ifdef SCALE_ZARR
+static int compress_chunk( const zfile_t *z, const zarray_t *a, const void *buf, const size_t nbytes, unsigned char **out )
+{
+  size_t cap = nbytes + BLOSC_MAX_OVERHEAD;
+  int csize = -1;
+  *out = (unsigned char*) malloc(cap);
+  if ( *out != NULL && nbytes <= BLOSC_MAX_BUFFERSIZE )
+    csize = blosc_compress_ctx(z->clevel, BLOSC_SHUFFLE, esize(a->dtype), nbytes, buf, *out, cap, "zstd", 0, 1);
+  if ( csize <= 0 ) {
+    fprintf(stderr, "Error: zarr: blosc compression of %s failed (%d, %zu bytes)\n", a->name, csize, nbytes);
+    free(*out);
+    *out = NULL;
+  }
+  return csize;
+}
+#endif
+
+/* put the compressed chunk k (takes out) into its shard, which is written when complete */
+static int insert_chunk( zfile_t *z, zarray_t *a, const size_t *k, unsigned char *out, const int csize )
+{
+  size_t ks[RANK_MAX], idx = 0;
+  int d, ret = SUCCESS_CODE;
+  zpend_t *p;
+  for (d=0; d<a->ndims; d++) {
+    size_t g = a->shard[d] / a->chunk[d];
+    ks[d] = k[d] / g;
+    idx = idx * g + k[d] % g;
+  }
+  for (p=a->pend; p; p=p->next) {
+    for (d=0; d<a->ndims; d++) if ( p->ks[d] != ks[d] ) break;
+    if ( d == a->ndims ) break;
+  }
+  if ( p == NULL ) {  /* a new shard, or one written before */
+    p = (zpend_t*) calloc(1, sizeof(zpend_t));
+    for (d=0; d<a->ndims; d++) p->ks[d] = ks[d];
+    p->n = shard_nchunks(a);
+    p->data = (unsigned char**) calloc(p->n, sizeof(unsigned char*));
+    p->len = (size_t*) calloc(p->n, sizeof(size_t));
+    if ( p->n > 1 && shard_read(z, a, p) != SUCCESS_CODE ) ret = ERROR_CODE;
+    p->next = a->pend;
+    a->pend = p;
+  }
+  if ( p->data[idx] ) free(p->data[idx]); else p->nfill++;
+  p->data[idx] = out;
+  p->len[idx] = csize;
+  if ( p->nfill == p->n ) {  /* complete */
+    zpend_t **q;
+    if ( shard_write(z, a, p) != SUCCESS_CODE ) ret = ERROR_CODE;
+    for (q=&a->pend; *q != p; q=&(*q)->next);
+    *q = p->next;
+    pend_free(p);
+  }
+  return ret;
+}
+
 static int zjob_run( void *arg )
 {
   zjob_t *j = (zjob_t*) arg;
@@ -707,49 +791,9 @@ static int zjob_run( void *arg )
   if ( j->kind == ZJ_FLUSH ) {
     if ( shard_flush(j->z) != SUCCESS_CODE ) ret = ZARR_JOB_ERROR;
   } else {
-    zfile_t *z = j->z;
-    zarray_t *a = j->a;
-    size_t cap = j->nbytes + BLOSC_MAX_OVERHEAD, ks[RANK_MAX], idx = 0;
-    unsigned char *out = (unsigned char*) malloc(cap);
-    int csize = -1, d;
-    zpend_t *p;
-    if ( out != NULL && j->nbytes <= BLOSC_MAX_BUFFERSIZE )
-      csize = blosc_compress_ctx(z->clevel, BLOSC_SHUFFLE, esize(a->dtype), j->nbytes, j->buf, out, cap, "zstd", 0, 1);
-    if ( csize <= 0 ) {
-      fprintf(stderr, "Error: zarr: blosc compression of %s failed (%d, %zu bytes)\n", a->name, csize, j->nbytes);
-      free(out);
-      ret = ZARR_JOB_ERROR;
-    } else {
-      for (d=0; d<a->ndims; d++) {
-        size_t g = a->shard[d] / a->chunk[d];
-        ks[d] = j->k[d] / g;
-        idx = idx * g + j->k[d] % g;
-      }
-      for (p=a->pend; p; p=p->next) {
-        for (d=0; d<a->ndims; d++) if ( p->ks[d] != ks[d] ) break;
-        if ( d == a->ndims ) break;
-      }
-      if ( p == NULL ) {  /* a new shard, or one written before */
-        p = (zpend_t*) calloc(1, sizeof(zpend_t));
-        for (d=0; d<a->ndims; d++) p->ks[d] = ks[d];
-        p->n = shard_nchunks(a);
-        p->data = (unsigned char**) calloc(p->n, sizeof(unsigned char*));
-        p->len = (size_t*) calloc(p->n, sizeof(size_t));
-        if ( p->n > 1 && shard_read(z, a, p) != SUCCESS_CODE ) ret = ZARR_JOB_ERROR;
-        p->next = a->pend;
-        a->pend = p;
-      }
-      if ( p->data[idx] ) free(p->data[idx]); else p->nfill++;
-      p->data[idx] = out;
-      p->len[idx] = csize;
-      if ( p->nfill == p->n ) {  /* complete */
-        zpend_t **q;
-        if ( shard_write(z, a, p) != SUCCESS_CODE ) ret = ZARR_JOB_ERROR;
-        for (q=&a->pend; *q != p; q=&(*q)->next);
-        *q = p->next;
-        pend_free(p);
-      }
-    }
+    unsigned char *out;
+    const int csize = compress_chunk(j->z, j->a, j->buf, j->nbytes, &out);
+    if ( csize <= 0 || insert_chunk(j->z, j->a, j->k, out, csize) != SUCCESS_CODE ) ret = ZARR_JOB_ERROR;
   }
 #else
   ret = ZARR_JOB_ERROR;
@@ -924,6 +968,163 @@ static int stage( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, 
   return SUCCESS_CODE;
 }
 
+/* threads for a region of n chunks: SCALE_ZARR_THREADS, or the processors this process may run on (at most 64) */
+static int thread_count( const size_t n )
+{
+  const char *env = getenv("SCALE_ZARR_THREADS");
+#ifdef __linux__
+  cpu_set_t set;
+#endif
+  int t = 1;
+  if ( env != NULL ) t = atoi(env);
+#ifdef __linux__
+  else if ( sched_getaffinity(0, sizeof(set), &set) == 0 ) t = CPU_COUNT(&set);
+#else
+  else if ( sysconf(_SC_NPROCESSORS_ONLN) > 0 ) t = (int) sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  if ( t < 1 ) t = 1;  /* also a value of SCALE_ZARR_THREADS below 1 */
+  if ( t > 64 ) t = 64;
+  if ( (size_t)t > n ) t = n > 0 ? (int) n : 1;
+  return t;
+}
+
+/* the chunks k0..k0+nk-1 of a region, the i-th in C order */
+static void chunk_of( const int nd, const size_t *k0, const size_t *nk, size_t i, size_t *k )
+{
+  int d;
+  for (d=nd-1; d>=0; d--) {
+    k[d] = k0[d] + i % nk[d];
+    i /= nk[d];
+  }
+}
+
+typedef struct {
+  const zfile_t *z;
+  const zarray_t *a;
+  const size_t *rs, *rc;
+  const void *data;
+  int sprec;
+  size_t k0[RANK_MAX], nk[RANK_MAX], n, csz;
+  unsigned char **out;    /* the compressed chunks first..last-1 of the batch */
+  int *len;
+  size_t first, last, next;
+  int failed;
+  pthread_mutex_t mutex;
+} zcomp_t;
+
+/* bytes of chunks in flight when chunks are compressed by threads (a scratch chunk of each thread and the
+   compressed chunks of a batch until they are put into their shards) or decompressed by threads (a
+   compressed and a decompressed chunk of each thread) */
+#ifndef ZCOMP_BYTES
+#define ZCOMP_BYTES ( (size_t)1 << 30 )
+#endif
+#ifndef BLOSC_MAX_OVERHEAD
+#define BLOSC_MAX_OVERHEAD 16  /* as c-blosc 1.x (builds without it) */
+#endif
+
+#ifdef SCALE_ZARR
+static void *compress_worker( void *arg )
+{
+  zcomp_t *c = (zcomp_t*) arg;
+  const zarray_t *a = c->a;
+  const int nd = a->ndims;
+  void *buf = malloc(c->csz);
+  for (;;) {
+    size_t i, k[RANK_MAX], o[RANK_MAX], lo[RANK_MAX], hi[RANK_MAX];
+    int part = 0, d;
+    pthread_mutex_lock(&c->mutex);
+    i = c->failed || buf == NULL ? c->last : c->next++;
+    pthread_mutex_unlock(&c->mutex);
+    if ( i >= c->last ) break;
+    chunk_of(nd, c->k0, c->nk, i, k);
+    for (d=0; d<nd; d++) {
+      o[d]  = k[d] * a->chunk[d];
+      lo[d] = o[d] > c->rs[d] ? o[d] : c->rs[d];
+      hi[d] = o[d] + a->chunk[d] < c->rs[d] + c->rc[d] ? o[d] + a->chunk[d] : c->rs[d] + c->rc[d];
+      if ( lo[d] > o[d] || hi[d] < o[d] + a->chunk[d] ) part = 1;
+    }
+    if ( part ) fill_elems(buf, a->dtype, a->fill, c->csz/esize(a->dtype));
+    copy_box(buf, o, a->chunk, c->data, c->rs, c->rc, c->sprec, lo, hi, nd, a->dtype);
+    c->len[i-c->first] = compress_chunk(c->z, a, buf, c->csz, &c->out[i-c->first]);
+    if ( c->len[i-c->first] <= 0 ) {
+      pthread_mutex_lock(&c->mutex);
+      c->failed = 1;
+      pthread_mutex_unlock(&c->mutex);
+    }
+  }
+  if ( buf == NULL ) {
+    pthread_mutex_lock(&c->mutex);
+    c->failed = 1;
+    pthread_mutex_unlock(&c->mutex);
+  }
+  free(buf);
+  return NULL;
+}
+#endif
+
+/* the chunks of an aligned region written synchronously, compressed by nt threads and put into
+   their shards in the order of the sequential writes (the same bytes), in batches within ZCOMP_BYTES */
+static int write_chunks_threads( zfile_t *z, zarray_t *a, const size_t *rs, const size_t *rc, const void *data,
+                                 const int sprec, const size_t *k0, const size_t *k1, const size_t csz, const int nt )
+{
+#ifdef SCALE_ZARR
+  zcomp_t c;
+  pthread_t th[64];
+  size_t i, nb;
+  int d, t, nth, ret = SUCCESS_CODE;
+  memset(&c, 0, sizeof(c));
+  c.z = z;
+  c.a = a;
+  c.rs = rs;
+  c.rc = rc;
+  c.data = data;
+  c.sprec = sprec;
+  c.n = 1;
+  for (d=0; d<a->ndims; d++) {
+    c.k0[d] = k0[d];
+    c.nk[d] = k1[d] - k0[d] + 1;
+    c.n *= c.nk[d];
+  }
+  c.csz = csz;
+  nb = ZCOMP_BYTES / ( csz + BLOSC_MAX_OVERHEAD ) - (size_t)nt;  /* at least nt (write_region_) */
+  if ( nb > c.n ) nb = c.n;
+  c.out = (unsigned char**) calloc(nb, sizeof(unsigned char*));
+  c.len = (int*) calloc(nb, sizeof(int));
+  if ( c.out == NULL || c.len == NULL ) {
+    free(c.out);
+    free(c.len);
+    return ERROR_CODE;
+  }
+  pthread_mutex_init(&c.mutex, NULL);
+  for (c.first=0; c.first<c.n && ! c.failed; c.first=c.last) {
+    c.next = c.first;
+    c.last = c.first + nb < c.n ? c.first + nb : c.n;
+    nth = 1;
+    for (t=1; t<nt; t++) if ( pthread_create(&th[nth], NULL, compress_worker, &c) == 0 ) nth++;
+    compress_worker(&c);
+    for (t=1; t<nth; t++) pthread_join(th[t], NULL);
+    for (i=c.first; i<c.last; i++) {
+      size_t k[RANK_MAX];
+      if ( c.failed ) {
+        free(c.out[i-c.first]);
+      } else {
+        chunk_of(a->ndims, c.k0, c.nk, i, k);
+        if ( insert_chunk(z, a, k, c.out[i-c.first], c.len[i-c.first]) != SUCCESS_CODE ) ret = ERROR_CODE;
+      }
+      c.out[i-c.first] = NULL;
+      c.len[i-c.first] = 0;
+    }
+  }
+  pthread_mutex_destroy(&c.mutex);
+  if ( c.failed ) ret = ERROR_CODE;
+  free(c.out);
+  free(c.len);
+  return ret;
+#else
+  return ERROR_CODE;
+#endif
+}
+
 /* write the region rs..rs+rc (C order, global) of array ia from data (C order, sprec as in put_elems);
    a write that covers parts of chunks is staged if allowed (stage_ok), otherwise it is an error */
 static int write_region_( zfile_t *z, const int ia, const size_t *rs, const size_t *rc, const void *data, const int sprec,
@@ -932,7 +1133,7 @@ static int write_region_( zfile_t *z, const int ia, const size_t *rs, const size
   const zarray_t *a = z->arrays[ia];
   const int nd = a->ndims;
   const size_t es = esize(a->dtype);
-  size_t len[RANK_MAX], k0[RANK_MAX], k1[RANK_MAX], k[RANK_MAX], csz = es;
+  size_t len[RANK_MAX], k0[RANK_MAX], k1[RANK_MAX], k[RANK_MAX], csz = es, nck = 1;
   int aligned = 1, d;
 
   for (d=0; d<nd; d++) {
@@ -963,6 +1164,13 @@ static int write_region_( zfile_t *z, const int ia, const size_t *rs, const size
     k1[d] = ( rs[d] + rc[d] - 1 ) / a->chunk[d];
     k[d] = k0[d];
     csz *= a->chunk[d];
+    nck *= k1[d] - k0[d] + 1;
+  }
+  if ( ! z->async && nck >= 8 ) {  /* many chunks written now (restart files): compressed by threads */
+    const size_t inflight = ZCOMP_BYTES / ( 2 * ( csz + BLOSC_MAX_OVERHEAD ) );  /* scratch + compressed */
+    int nt = thread_count(nck);
+    if ( (size_t)nt > inflight ) nt = (int) inflight;
+    if ( nt > 1 ) return write_chunks_threads(z, z->arrays[ia], rs, rc, data, sprec, k0, k1, csz, nt);
   }
   for (;;) {
     size_t o[RANK_MAX], lo[RANK_MAX], hi[RANK_MAX];
@@ -1163,6 +1371,39 @@ static int prepare_store( const char *path )
   return SUCCESS_CODE;
 }
 
+/* every process sees the store that process 0 prepared (not node-local directories of the same name):
+   process 0 writes a token there, the others read it back */
+static int check_shared( const zfile_t *z )
+{
+  char path[ZPATH], token[64], got[64];
+  int ok = 1, all = 0;
+  FILE *fp;
+  snprintf(path, ZPATH, "%s/.scale_create_token", z->path);
+  memset(token, 0, sizeof(token));
+  if ( z->rank == 0 ) {
+    snprintf(token, sizeof(token), "%ld %ld", (long)getpid(), (long)time(NULL));
+    fp = fopen(path, "w");
+    if ( fp == NULL || fputs(token, fp) < 0 ) ok = 0;
+    if ( fp ) fclose(fp);
+  }
+  MPI_Bcast(token, sizeof(token), MPI_CHAR, 0, z->comm);
+  MPI_Barrier(z->comm);
+  if ( ok && z->rank != 0 ) {
+    memset(got, 0, sizeof(got));
+    fp = fopen(path, "r");
+    if ( fp == NULL || fgets(got, sizeof(got), fp) == NULL || strcmp(got, token) != 0 ) ok = 0;
+    if ( fp ) fclose(fp);
+  }
+  MPI_Allreduce(&ok, &all, 1, MPI_INT, MPI_LAND, z->comm);
+  if ( z->rank == 0 ) remove(path);
+  if ( ! all ) {
+    if ( ! ok ) fprintf(stderr, "Error: zarr: %s is not the store of process 0 (a directory on node-local storage?); "
+                                "a store needs a directory shared by all processes\n", z->path);
+    return ERROR_CODE;
+  }
+  return SUCCESS_CODE;
+}
+
 int zarr_create( zfile_t **zp, const char *fname, MPI_Comm comm )
 {
   zfile_t *z;
@@ -1187,6 +1428,7 @@ int zarr_create( zfile_t **zp, const char *fname, MPI_Comm comm )
   z->gdirty = 1;
   if ( z->rank == 0 ) err = prepare_store(z->path);
   MPI_Bcast(&err, 1, MPI_INT, 0, z->comm);
+  if ( err == SUCCESS_CODE ) err = check_shared(z);
   if ( err != SUCCESS_CODE ) {
     MPI_Comm_free(&z->comm);
     free(z);
@@ -1544,6 +1786,7 @@ int zarr_write_data( zfile_t *z, const int vid, const void *var, const double t_
 
 int zarr_flush( zfile_t *z )
 {
+  if ( z->readonly ) return SUCCESS_CODE;
   if ( z->nflush++ == 0 ) {  /* the axes and coordinates are written before the first flush */
     if ( gather_stage(z) != SUCCESS_CODE ) return ERROR_CODE;
   }
@@ -1551,9 +1794,20 @@ int zarr_flush( zfile_t *z )
   return put_flush(z);
 }
 
+static void jv_free( struct jv *j );
+
 int zarr_close( zfile_t *z, const int abort )
 {
   int ret = SUCCESS_CODE, i;
+  if ( z->readonly ) {
+    for (i=0; i<z->narrays; i++) {
+      jv_free(z->arrays[i]->meta);
+      free(z->arrays[i]);
+    }
+    jv_free(z->gmeta);
+    free(z);
+    return SUCCESS_CODE;
+  }
   z->async = 0;  /* the output worker has finished (file_close_c); the rest is written here */
   if ( ! abort ) {
     if ( gather_stage(z) != SUCCESS_CODE ) ret = ERROR_CODE;
@@ -1713,4 +1967,1027 @@ int zarr_write_typed( zfile_t *z, const int vid, const void *data, const int spr
   free(buf);
   free(conv);
   return ret;
+}
+
+/* ------------------------------------------------------------------ reading: JSON documents */
+
+typedef struct jv {
+  char t;                  /* 'o' object, 'a' array, 's' string, 'n' number, 'b' boolean, 'z' null */
+  char *s;                 /* string; the text of a number */
+  int b;                   /* boolean */
+  int n;                   /* members of an object or an array */
+  char **keys;             /* object */
+  struct jv **v;
+} jv_t;
+
+static void jv_free( jv_t *j )
+{
+  int i;
+  if ( j == NULL ) return;
+  for (i=0; i<j->n; i++) {
+    if ( j->keys ) free(j->keys[i]);
+    jv_free(j->v[i]);
+  }
+  free(j->keys);
+  free(j->v);
+  free(j->s);
+  free(j);
+}
+
+static void jskip( const char **p )
+{
+  while ( **p == ' ' || **p == '\n' || **p == '\r' || **p == '\t' ) (*p)++;
+}
+
+static int hexval( const int c )
+{
+  if ( c >= '0' && c <= '9' ) return c - '0';
+  if ( c >= 'a' && c <= 'f' ) return c - 'a' + 10;
+  if ( c >= 'A' && c <= 'F' ) return c - 'A' + 10;
+  return -1;
+}
+
+/* a string at the opening quote; \uXXXX of the basic plane as UTF-8 */
+static char *jstring( const char **p )
+{
+  const char *q = *p + 1;
+  size_t cap = 32, n = 0;
+  char *s = (char*) malloc(cap);
+  while ( *q && *q != '"' ) {
+    unsigned int c = (unsigned char) *q++;
+    if ( n + 4 >= cap ) {
+      cap *= 2;
+      s = (char*) realloc(s, cap);
+    }
+    if ( c == '\\' ) {
+      c = (unsigned char) *q++;
+      switch ( c ) {
+      case 'b': s[n++] = '\b'; break;
+      case 'f': s[n++] = '\f'; break;
+      case 'n': s[n++] = '\n'; break;
+      case 'r': s[n++] = '\r'; break;
+      case 't': s[n++] = '\t'; break;
+      case 'u': {
+        unsigned int u = 0;
+        int k;
+        for (k=0; k<4; k++) {
+          int h = hexval(q[k]);
+          if ( h < 0 ) {
+            free(s);
+            return NULL;
+          }
+          u = u * 16 + h;
+        }
+        q += 4;
+        if ( u < 0x80 ) {
+          s[n++] = (char) u;
+        } else if ( u < 0x800 ) {
+          s[n++] = (char) ( 0xC0 | ( u >> 6 ) );
+          s[n++] = (char) ( 0x80 | ( u & 0x3F ) );
+        } else {
+          s[n++] = (char) ( 0xE0 | ( u >> 12 ) );
+          s[n++] = (char) ( 0x80 | ( ( u >> 6 ) & 0x3F ) );
+          s[n++] = (char) ( 0x80 | ( u & 0x3F ) );
+        }
+        break;
+      }
+      case '\0':
+        free(s);
+        return NULL;
+      default:  /* '"', '\\', '/' */
+        s[n++] = (char) c;
+      }
+    } else {
+      s[n++] = (char) c;
+    }
+  }
+  if ( *q != '"' ) {
+    free(s);
+    return NULL;
+  }
+  s[n] = '\0';
+  *p = q + 1;
+  return s;
+}
+
+static jv_t *jvalue( const char **p, const int depth )
+{
+  jv_t *j;
+  if ( depth > 64 ) return NULL;
+  jskip(p);
+  j = (jv_t*) calloc(1, sizeof(jv_t));
+  if ( **p == '{' || **p == '[' ) {
+    const int obj = ( **p == '{' );
+    const char close = obj ? '}' : ']';
+    j->t = obj ? 'o' : 'a';
+    (*p)++;
+    jskip(p);
+    if ( **p == close ) {
+      (*p)++;
+      return j;
+    }
+    for (;;) {
+      char *key = NULL;
+      jv_t *v;
+      jskip(p);
+      if ( obj ) {
+        if ( **p != '"' || ( key = jstring(p) ) == NULL ) break;
+        jskip(p);
+        if ( **p != ':' ) {
+          free(key);
+          break;
+        }
+        (*p)++;
+      }
+      v = jvalue(p, depth+1);
+      if ( v == NULL ) {
+        free(key);
+        break;
+      }
+      j->v = (jv_t**) realloc(j->v, sizeof(jv_t*)*(j->n+1));
+      if ( obj ) {
+        j->keys = (char**) realloc(j->keys, sizeof(char*)*(j->n+1));
+        j->keys[j->n] = key;
+      }
+      j->v[j->n++] = v;
+      jskip(p);
+      if ( **p == ',' ) {
+        (*p)++;
+        continue;
+      }
+      if ( **p == close ) {
+        (*p)++;
+        return j;
+      }
+      break;
+    }
+  } else if ( **p == '"' ) {
+    j->t = 's';
+    if ( ( j->s = jstring(p) ) != NULL ) return j;
+  } else if ( strncmp(*p, "true", 4) == 0 ) {
+    j->t = 'b';
+    j->b = 1;
+    *p += 4;
+    return j;
+  } else if ( strncmp(*p, "false", 5) == 0 ) {
+    j->t = 'b';
+    *p += 5;
+    return j;
+  } else if ( strncmp(*p, "null", 4) == 0 ) {
+    j->t = 'z';
+    *p += 4;
+    return j;
+  } else {
+    const char *q = *p;
+    while ( *q && strchr("+-0123456789.eE", *q) ) q++;
+    if ( q > *p ) {
+      j->t = 'n';
+      j->s = strndup(*p, q - *p);
+      *p = q;
+      return j;
+    }
+  }
+  jv_free(j);
+  return NULL;
+}
+
+/* the document of a file; NULL if there is none (*missing set) or it cannot be parsed */
+static jv_t *jv_read( const char *path, int *missing )
+{
+  FILE *fp = fopen(path, "rb");
+  long size;
+  char *buf;
+  const char *p;
+  jv_t *j;
+  *missing = ( fp == NULL );
+  if ( fp == NULL ) return NULL;
+  fseek(fp, 0, SEEK_END);
+  size = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  buf = (char*) malloc(size+1);
+  if ( fread(buf, 1, size, fp) != (size_t)size ) {
+    fclose(fp);
+    free(buf);
+    fprintf(stderr, "Error: zarr: cannot read %s\n", path);
+    return NULL;
+  }
+  fclose(fp);
+  buf[size] = '\0';
+  p = buf;
+  j = jvalue(&p, 0);
+  if ( j ) jskip(&p);
+  if ( j == NULL || *p != '\0' ) {
+    jv_free(j);
+    j = NULL;
+    fprintf(stderr, "Error: zarr: cannot parse %s\n", path);
+  }
+  free(buf);
+  return j;
+}
+
+static const jv_t *jv_get( const jv_t *o, const char *key )
+{
+  int i;
+  if ( o == NULL || o->t != 'o' ) return NULL;
+  for (i=0; i<o->n; i++) if ( strcmp(o->keys[i], key) == 0 ) return o->v[i];
+  return NULL;
+}
+
+static const char *jv_str( const jv_t *j )
+{
+  return j && j->t == 's' ? j->s : NULL;
+}
+
+/* lengths of a JSON array of non-negative integers; the number of members, or -1 */
+static int jv_sizes( const jv_t *j, size_t *v, const int max )
+{
+  int i;
+  if ( j == NULL || j->t != 'a' || j->n > max ) return -1;
+  for (i=0; i<j->n; i++) {
+    if ( j->v[i]->t != 'n' || j->v[i]->s[0] == '-' ) return -1;
+    v[i] = (size_t) strtoull(j->v[i]->s, NULL, 10);
+  }
+  return j->n;
+}
+
+/* ------------------------------------------------------------------ reading: arrays */
+
+static int dtype_of( const char *s )
+{
+  if ( s == NULL ) return -1;
+  if ( strcmp(s, "float32") == 0 ) return File_REAL4;
+  if ( strcmp(s, "float64") == 0 ) return File_REAL8;
+  if ( strcmp(s, "int16")   == 0 ) return File_INTEGER2;
+  if ( strcmp(s, "int32")   == 0 ) return File_INTEGER4;
+  if ( strcmp(s, "int64")   == 0 ) return File_INTEGER8;
+  if ( strcmp(s, "int8")    == 0 ) return File_INTEGER1;
+  return -1;
+}
+
+static int fill_of( const jv_t *j, const int dtype, double *fill )
+{
+  const char *s;
+  *fill = 0.0;
+  if ( j == NULL || j->t == 'z' ) return SUCCESS_CODE;
+  if ( j->t == 'n' ) {
+    *fill = strtod(j->s, NULL);
+    return SUCCESS_CODE;
+  }
+  s = jv_str(j);
+  if ( s == NULL ) return ERROR_CODE;
+  if ( strcmp(s, "NaN") == 0 )       *fill = NAN;
+  else if ( strcmp(s, "Infinity") == 0 )  *fill = INFINITY;
+  else if ( strcmp(s, "-Infinity") == 0 ) *fill = -INFINITY;
+  else if ( strncmp(s, "0x", 2) == 0 ) {  /* the bits of the value */
+    uint64_t u = strtoull(s+2, NULL, 16);
+    if ( dtype == File_REAL4 ) {
+      uint32_t w = (uint32_t) u;
+      float f;
+      memcpy(&f, &w, 4);
+      *fill = f;
+    } else if ( dtype == File_REAL8 ) {
+      memcpy(fill, &u, 8);
+    } else return ERROR_CODE;
+  } else return ERROR_CODE;
+  return SUCCESS_CODE;
+}
+
+/* the inner codecs: bytes (little endian), and blosc or none */
+static int read_codecs( const jv_t *c, zarray_t *a, const char *path )
+{
+  int i;
+  if ( c == NULL || c->t != 'a' || c->n < 1 ) goto bad;
+  for (i=0; i<c->n; i++) {
+    const char *name = jv_str(jv_get(c->v[i], "name"));
+    if ( name == NULL ) goto bad;
+    if ( i == 0 ) {
+      const char *endian = jv_str(jv_get(jv_get(c->v[i], "configuration"), "endian"));
+      if ( strcmp(name, "bytes") != 0 || ( endian && strcmp(endian, "little") != 0 ) ) goto bad;
+    } else if ( i == 1 && strcmp(name, "blosc") == 0 ) {
+      a->rd_blosc = 1;
+    } else goto bad;
+  }
+  return SUCCESS_CODE;
+ bad:
+  fprintf(stderr, "Error: zarr: %s: codecs other than bytes (little endian) and blosc are not supported\n", path);
+  return ERROR_CODE;
+}
+
+/* the metadata of the array in the directory name of the store; ERROR_CODE, or SUCCESS_CODE also
+   when the directory is no array (*found = 0) */
+static int load_array( zfile_t *z, const char *name, int *found )
+{
+  char path[ZPATH];
+  jv_t *m;
+  const jv_t *x;
+  zarray_t *a;
+  int nd, d, missing;
+  *found = 0;
+  if ( strlen(name) > File_HSHORT ) return SUCCESS_CODE;
+  snprintf(path, ZPATH, "%s/%s/zarr.json", z->path, name);
+  m = jv_read(path, &missing);
+  if ( m == NULL ) return missing ? SUCCESS_CODE : ERROR_CODE;
+  if ( jv_str(jv_get(m, "node_type")) == NULL || strcmp(jv_str(jv_get(m, "node_type")), "array") != 0 ) {
+    jv_free(m);
+    return SUCCESS_CODE;
+  }
+  if ( z->narrays >= ZMAX_ARRAYS ) {
+    jv_free(m);
+    fprintf(stderr, "Error: zarr: too many arrays in %s\n", z->path);
+    return ERROR_CODE;
+  }
+  a = (zarray_t*) calloc(1, sizeof(zarray_t));
+  strcpy(a->name, name);
+  a->meta = m;
+  a->tdim = -1;
+  a->dtype = dtype_of(jv_str(jv_get(m, "data_type")));
+  nd = jv_sizes(jv_get(m, "shape"), a->meta_shape, RANK_MAX);
+  if ( a->dtype < 0 || nd < 0 ) {
+    fprintf(stderr, "Error: zarr: %s: unsupported data type or shape\n", path);
+    goto fail;
+  }
+  a->ndims = nd;
+  if ( jv_sizes(jv_get(jv_get(jv_get(m, "chunk_grid"), "configuration"), "chunk_shape"), a->shard, RANK_MAX) != nd ) {
+    fprintf(stderr, "Error: zarr: %s: no regular chunk grid\n", path);
+    goto fail;
+  }
+  for (d=0; d<nd; d++) {
+    if ( a->shard[d] == 0 ) {
+      fprintf(stderr, "Error: zarr: %s: chunk length 0\n", path);
+      goto fail;
+    }
+  }
+  x = jv_get(m, "chunk_key_encoding");
+  if ( x && ( jv_str(jv_get(x, "name")) == NULL || strcmp(jv_str(jv_get(x, "name")), "default") != 0
+              || ( jv_get(jv_get(x, "configuration"), "separator")
+                   && ( jv_str(jv_get(jv_get(x, "configuration"), "separator")) == NULL
+                        || strcmp(jv_str(jv_get(jv_get(x, "configuration"), "separator")), "/") != 0 ) ) ) ) {
+    fprintf(stderr, "Error: zarr: %s: only the default chunk key encoding with separator / is supported\n", path);
+    goto fail;
+  }
+  if ( fill_of(jv_get(m, "fill_value"), a->dtype, &a->fill) != SUCCESS_CODE ) {
+    fprintf(stderr, "Error: zarr: %s: unsupported fill value\n", path);
+    goto fail;
+  }
+  x = jv_get(m, "codecs");
+  if ( x && x->t == 'a' && x->n == 1 && jv_str(jv_get(x->v[0], "name"))
+       && strcmp(jv_str(jv_get(x->v[0], "name")), "sharding_indexed") == 0 ) {
+    const jv_t *c = jv_get(x->v[0], "configuration"), *ic = jv_get(c, "index_codecs");
+    const char *loc = jv_str(jv_get(c, "index_location"));
+    a->rd_sharded = 1;
+    if ( jv_sizes(jv_get(c, "chunk_shape"), a->chunk, RANK_MAX) != nd ) {
+      fprintf(stderr, "Error: zarr: %s: no chunk shape in the sharding codec\n", path);
+      goto fail;
+    }
+    for (d=0; d<nd; d++) {
+      if ( a->chunk[d] == 0 || a->shard[d] % a->chunk[d] != 0 ) {
+        fprintf(stderr, "Error: zarr: %s: shard is not a multiple of the chunk\n", path);
+        goto fail;
+      }
+    }
+    if ( read_codecs(jv_get(c, "codecs"), a, path) != SUCCESS_CODE ) goto fail;
+    if ( ic == NULL || ic->t != 'a' || ic->n < 1 || ic->n > 2
+         || strcmp(jv_str(jv_get(ic->v[0], "name")) ? jv_str(jv_get(ic->v[0], "name")) : "", "bytes") != 0
+         || ( ic->n == 2 && strcmp(jv_str(jv_get(ic->v[1], "name")) ? jv_str(jv_get(ic->v[1], "name")) : "", "crc32c") != 0 ) ) {
+      fprintf(stderr, "Error: zarr: %s: shard index codecs other than bytes and crc32c are not supported\n", path);
+      goto fail;
+    }
+    a->rd_crc = ( ic->n == 2 );
+    a->rd_index_start = ( loc && strcmp(loc, "start") == 0 );
+  } else {
+    for (d=0; d<nd; d++) a->chunk[d] = a->shard[d];
+    if ( read_codecs(x, a, path) != SUCCESS_CODE ) goto fail;
+  }
+  {  /* a chunk must fit in memory */
+    size_t bytes = esize(a->dtype);
+    for (d=0; d<nd; d++) {
+      if ( a->chunk[d] == 0 || a->chunk[d] > ( (size_t)1 << 40 ) / bytes ) {
+        fprintf(stderr, "Error: zarr: %s: chunk too large or empty\n", path);
+        goto fail;
+      }
+      bytes *= a->chunk[d];
+    }
+  }
+  x = jv_get(m, "dimension_names");
+  for (d=0; d<nd; d++) {
+    char dn[File_HSHORT+1];
+    int id;
+    const char *s = ( x && x->t == 'a' && x->n == nd ) ? jv_str(x->v[d]) : NULL;
+    if ( s == NULL || strlen(s) > File_HSHORT ) {
+      fprintf(stderr, "Error: zarr: %s: no dimension names\n", path);
+      goto fail;
+    }
+    strcpy(dn, s);
+    id = find_dim(z, dn);
+    if ( id < 0 ) {
+      id = new_dim(z, dn, a->meta_shape[d], -1);
+      if ( id < 0 ) goto fail;
+    } else if ( z->dims[id].len != a->meta_shape[d] ) {
+      fprintf(stderr, "Error: zarr: dimension %s has the lengths %zu and %zu in %s\n",
+              dn, z->dims[id].len, a->meta_shape[d], z->path);
+      goto fail;
+    }
+    a->dim[d] = id;
+  }
+  z->arrays[z->narrays++] = a;
+  *found = 1;
+  return SUCCESS_CODE;
+ fail:
+  jv_free(m);
+  free(a);
+  return ERROR_CODE;
+}
+
+static int cmp_names( const void *x, const void *y )
+{
+  return strcmp(*(char* const*)x, *(char* const*)y);
+}
+
+/* open a store for reading by this process: the group and the metadata of all its arrays */
+int zarr_open( zfile_t **zp, const char *fname )
+{
+  zfile_t *z;
+  DIR *dir;
+  struct dirent *e;
+  char path[ZPATH], **names = NULL;
+  size_t len = strlen(fname);
+  int n = 0, i, missing, found, ret = SUCCESS_CODE;
+  const char *nt;
+#ifndef SCALE_ZARR
+  fprintf(stderr, "Error: reading the Zarr store %s.zarr, but SCALE was built without Zarr support (SCALE_BLOSC)\n", fname);
+  return ERROR_CODE;
+#endif
+  if ( len + 6 > File_HLONG ) return ERROR_CODE;
+  z = (zfile_t*) calloc(1, sizeof(zfile_t));
+  strcpy(z->path, fname);
+  if ( len < 5 || strcmp(fname+len-5, ".zarr") != 0 ) strcat(z->path, ".zarr");
+  z->readonly = 1;
+  z->comm = MPI_COMM_NULL;
+  z->size = 1;
+  crc32c_init();
+  snprintf(path, ZPATH, "%s/zarr.json", z->path);
+  z->gmeta = jv_read(path, &missing);
+  nt = jv_str(jv_get(z->gmeta, "node_type"));
+  if ( z->gmeta == NULL || nt == NULL || strcmp(nt, "group") != 0 ) {
+    if ( z->gmeta ) fprintf(stderr, "Error: zarr: %s is not a group\n", path);
+    else if ( missing ) fprintf(stderr, "Error: zarr: no store %s\n", z->path);
+    jv_free(z->gmeta);
+    free(z);
+    return ERROR_CODE;
+  }
+  dir = opendir(z->path);
+  if ( dir == NULL ) {
+    fprintf(stderr, "Error: zarr: cannot list %s: %s\n", z->path, strerror(errno));
+    jv_free(z->gmeta);
+    free(z);
+    return ERROR_CODE;
+  }
+  while ( ( e = readdir(dir) ) != NULL ) {
+    if ( e->d_name[0] == '.' || strcmp(e->d_name, "zarr.json") == 0 ) continue;
+    names = (char**) realloc(names, sizeof(char*)*(n+1));
+    names[n++] = strdup(e->d_name);
+  }
+  closedir(dir);
+  qsort(names, n, sizeof(char*), cmp_names);
+  for (i=0; i<n; i++) {
+    if ( ret == SUCCESS_CODE && load_array(z, names[i], &found) != SUCCESS_CODE ) ret = ERROR_CODE;
+    free(names[i]);
+  }
+  free(names);
+  if ( ret != SUCCESS_CODE ) {
+    zarr_close(z, 1);
+    return ERROR_CODE;
+  }
+  *zp = z;
+  return SUCCESS_CODE;
+}
+
+/* n elements of the stored type dtype to the output (oprec 8: double, 4: float, 0: the stored type) */
+static void get_elems( void *dst, const int oprec, const void *src, const int dtype, const size_t n )
+{
+  size_t i;
+  if ( oprec == 0 || ( oprec == 8 && dtype == File_REAL8 ) || ( oprec == 4 && dtype == File_REAL4 ) ) {
+    memcpy(dst, src, n*esize(dtype));
+    return;
+  }
+#define GET_ELEMS_(T) {                                                           \
+    const T *s_ = (const T*) src;                                                 \
+    if ( oprec == 8 ) { double *d_ = (double*) dst; for (i=0; i<n; i++) d_[i] = (double) s_[i]; } \
+    else              { float  *d_ = (float*)  dst; for (i=0; i<n; i++) d_[i] = (float)  s_[i]; } \
+  }
+  switch ( dtype ) {
+  case File_REAL4:    GET_ELEMS_(float)   break;
+  case File_REAL8:    GET_ELEMS_(double)  break;
+  case File_INTEGER2: GET_ELEMS_(int16_t) break;
+  case File_INTEGER4: GET_ELEMS_(int32_t) break;
+  case File_INTEGER8: GET_ELEMS_(int64_t) break;
+  case File_INTEGER1: GET_ELEMS_(int8_t)  break;
+  }
+#undef GET_ELEMS_
+}
+
+/* copy the box lo..hi (global indices) of a chunk (origin so, shape ss) into the region dst
+   (origin dor, shape ds, output oprec as in get_elems) */
+static void read_box( void *dst, const size_t *dor, const size_t *ds, const int oprec,
+                      const void *src, const size_t *so, const size_t *ss, const zarray_t *a,
+                      const size_t *lo, const size_t *hi )
+{
+  const int nd = a->ndims;
+  const size_t es = esize(a->dtype), oes = oprec ? (size_t)oprec : es;
+  size_t idx[RANK_MAX], run = 1;
+  int d;
+  for (d=0; d<nd; d++) {
+    if ( hi[d] <= lo[d] ) return;
+    idx[d] = lo[d];
+  }
+  if ( nd > 0 ) run = hi[nd-1] - lo[nd-1];
+  for (;;) {
+    size_t doff = 0, soff = 0;
+    for (d=0; d<nd; d++) {
+      doff = doff * ds[d] + ( idx[d] - dor[d] );
+      soff = soff * ss[d] + ( idx[d] - so[d] );
+    }
+    get_elems((char*)dst + doff*oes, oprec, (const char*)src + soff*es, a->dtype, run);
+    for (d=nd-2; d>=0; d--) {
+      if ( ++idx[d] < hi[d] ) break;
+      idx[d] = lo[d];
+    }
+    if ( d < 0 ) break;
+  }
+}
+
+static int pread_all( const int fd, void *buf, const size_t n, const off_t off )
+{
+  size_t done = 0;
+  while ( done < n ) {
+    ssize_t r = pread(fd, (char*)buf + done, n - done, off + done);
+    if ( r <= 0 ) return ERROR_CODE;
+    done += r;
+  }
+  return SUCCESS_CODE;
+}
+
+typedef struct {
+  const zarray_t *a;
+  const size_t *ks, *rs, *rc;
+  void *out;
+  int oprec;
+  size_t cbytes;
+  int fd;                  /* the shard file, or -1 (the fill value) */
+  const uint64_t *idx;     /* its index (sharded) */
+  uint64_t fsize;
+  const char *path;
+  size_t kc0[RANK_MAX], nk[RANK_MAX], gs[RANK_MAX], n;  /* chunks of the region in the shard; chunks per shard */
+  size_t next;
+  int failed;
+  pthread_mutex_t mutex;
+} zread_t;
+
+/* the i-th chunk of the region in the shard: read, decompressed and copied into the region */
+static int read_chunk( const zread_t *r, const size_t i, unsigned char **zbuf, size_t *zcap, unsigned char *cbuf )
+{
+  const zarray_t *a = r->a;
+  const int nd = a->ndims;
+  size_t kc[RANK_MAX], co[RANK_MAX], lo[RANK_MAX], hi[RANK_MAX], ci = 0;
+  int d;
+  chunk_of(nd, r->kc0, r->nk, i, kc);
+  for (d=0; d<nd; d++) {
+    ci = ci * r->gs[d] + kc[d];
+    co[d] = r->ks[d] * a->shard[d] + kc[d] * a->chunk[d];
+    lo[d] = r->rs[d] > co[d] ? r->rs[d] : co[d];
+    hi[d] = r->rs[d] + r->rc[d] < co[d] + a->chunk[d] ? r->rs[d] + r->rc[d] : co[d] + a->chunk[d];
+  }
+  /* the data of a restart or initial file: a missing shard or chunk is an incomplete store */
+  if ( r->fd < 0 ) {
+    fprintf(stderr, "Error: zarr: no shard %s (an incomplete store?)\n", r->path);
+    return ERROR_CODE;
+  }
+  {
+    uint64_t off = 0, len = r->fsize;
+    if ( a->rd_sharded ) {
+      off = r->idx[2*ci];
+      len = r->idx[2*ci+1];
+    }
+    if ( off == UINT64_MAX ) {
+      fprintf(stderr, "Error: zarr: chunk %zu of %s is missing (an incomplete store?)\n", ci, r->path);
+      return ERROR_CODE;
+    }
+    if ( off > r->fsize || len > r->fsize - off ) {
+      fprintf(stderr, "Error: zarr: chunk %zu of %s lies beyond the file\n", ci, r->path);
+      return ERROR_CODE;
+    }
+    if ( len > *zcap ) {
+      *zcap = len;
+      *zbuf = (unsigned char*) realloc(*zbuf, *zcap);
+    }
+    if ( *zbuf == NULL || pread_all(r->fd, *zbuf, len, off) != SUCCESS_CODE ) {
+      fprintf(stderr, "Error: zarr: cannot read chunk %zu of %s\n", ci, r->path);
+      return ERROR_CODE;
+    }
+    if ( a->rd_blosc ) {
+#ifdef SCALE_ZARR
+      size_t nbytes, cb, bs;
+      if ( len < BLOSC_MIN_HEADER_LENGTH ) {
+        fprintf(stderr, "Error: zarr: chunk %zu of %s is too short\n", ci, r->path);
+        return ERROR_CODE;
+      }
+      blosc_cbuffer_sizes(*zbuf, &nbytes, &cb, &bs);
+      if ( nbytes != r->cbytes || cb != len || blosc_decompress_ctx(*zbuf, cbuf, r->cbytes, 1) != (int)r->cbytes ) {
+        fprintf(stderr, "Error: zarr: cannot decompress chunk %zu of %s\n", ci, r->path);
+        return ERROR_CODE;
+      }
+#endif
+    } else {
+      if ( len != r->cbytes ) {
+        fprintf(stderr, "Error: zarr: chunk %zu of %s has %zu bytes, not %zu\n", ci, r->path, (size_t)len, r->cbytes);
+        return ERROR_CODE;
+      }
+      memcpy(cbuf, *zbuf, r->cbytes);
+    }
+  }
+  read_box(r->out, r->rs, r->rc, r->oprec, cbuf, co, a->chunk, a, lo, hi);
+  return SUCCESS_CODE;
+}
+
+static void *read_worker( void *arg )
+{
+  zread_t *r = (zread_t*) arg;
+  unsigned char *zbuf = NULL, *cbuf = (unsigned char*) malloc(r->cbytes > 0 ? r->cbytes : 1);
+  size_t zcap = 0;
+  for (;;) {
+    size_t i;
+    pthread_mutex_lock(&r->mutex);
+    i = r->failed || cbuf == NULL ? r->n : r->next++;
+    pthread_mutex_unlock(&r->mutex);
+    if ( i >= r->n ) break;
+    if ( read_chunk(r, i, &zbuf, &zcap, cbuf) != SUCCESS_CODE ) {
+      pthread_mutex_lock(&r->mutex);
+      r->failed = 1;
+      pthread_mutex_unlock(&r->mutex);
+    }
+  }
+  if ( cbuf == NULL ) {
+    pthread_mutex_lock(&r->mutex);
+    r->failed = 1;
+    pthread_mutex_unlock(&r->mutex);
+  }
+  free(zbuf);
+  free(cbuf);
+  return NULL;
+}
+
+/* the part of the region rs, rc (C order) in the shard ks; many chunks are read by threads */
+static int read_shard( const zfile_t *z, const zarray_t *a, const size_t *ks, const size_t *rs, const size_t *rc,
+                       void *out, const int oprec, const size_t cbytes )
+{
+  char path[ZPATH];
+  const int nd = a->ndims;
+  size_t nper = 1;
+  struct stat st;
+  zread_t r;
+  pthread_t th[64];
+  int d, t, nt, nth = 1;
+  memset(&r, 0, sizeof(r));
+  r.a = a;
+  r.ks = ks;
+  r.rs = rs;
+  r.rc = rc;
+  r.out = out;
+  r.oprec = oprec;
+  r.cbytes = cbytes;
+  r.path = path;
+  r.n = 1;
+  for (d=0; d<nd; d++) {
+    const size_t s0 = ks[d] * a->shard[d];
+    const size_t r0 = rs[d] > s0 ? rs[d] : s0;
+    const size_t r1 = rs[d] + rc[d] < s0 + a->shard[d] ? rs[d] + rc[d] : s0 + a->shard[d];
+    r.gs[d] = a->shard[d] / a->chunk[d];
+    if ( r.gs[d] > ( (size_t)1 << 40 ) / nper ) {  /* the index (16 bytes per chunk) must fit in memory */
+      fprintf(stderr, "Error: zarr: too many chunks in a shard of %s\n", a->name);
+      return ERROR_CODE;
+    }
+    nper *= r.gs[d];
+    r.kc0[d] = ( r0 - s0 ) / a->chunk[d];
+    r.nk[d] = ( r1 - 1 - s0 ) / a->chunk[d] - r.kc0[d] + 1;
+    r.n *= r.nk[d];
+  }
+  shard_path(z, a, ks, path);
+  r.fd = open(path, O_RDONLY);
+  if ( r.fd < 0 && errno != ENOENT ) {
+    fprintf(stderr, "Error: zarr: cannot open %s: %s\n", path, strerror(errno));
+    return ERROR_CODE;
+  }
+  if ( r.fd >= 0 ) {
+    if ( fstat(r.fd, &st) != 0 ) {
+      close(r.fd);
+      fprintf(stderr, "Error: zarr: cannot stat %s\n", path);
+      return ERROR_CODE;
+    }
+    r.fsize = st.st_size;
+    if ( a->rd_sharded ) {  /* the index: offset, length per chunk */
+      const size_t ilen = nper*16 + ( a->rd_crc ? 4 : 0 );
+      unsigned char *ib;
+      if ( (size_t)st.st_size < ilen ) {
+        close(r.fd);
+        fprintf(stderr, "Error: zarr: broken shard %s\n", path);
+        return ERROR_CODE;
+      }
+      ib = (unsigned char*) malloc(ilen);
+      if ( pread_all(r.fd, ib, ilen, a->rd_index_start ? 0 : st.st_size - ilen) != SUCCESS_CODE ) {
+        free(ib);
+        close(r.fd);
+        fprintf(stderr, "Error: zarr: cannot read the index of %s\n", path);
+        return ERROR_CODE;
+      }
+      if ( a->rd_crc ) {
+        uint32_t crc;
+        memcpy(&crc, ib + nper*16, 4);
+        if ( crc != crc32c(ib, nper*16) ) {
+          free(ib);
+          close(r.fd);
+          fprintf(stderr, "Error: zarr: shard index of %s does not match its crc32c\n", path);
+          return ERROR_CODE;
+        }
+      }
+      r.idx = (const uint64_t*) ib;
+    }
+  }
+  nt = r.n >= 8 ? thread_count(r.n) : 1;
+  if ( (size_t)nt > ZCOMP_BYTES / ( 2 * ( cbytes + BLOSC_MAX_OVERHEAD ) ) )  /* compressed + decompressed */
+    nt = (int) ( ZCOMP_BYTES / ( 2 * ( cbytes + BLOSC_MAX_OVERHEAD ) ) );
+  if ( nt < 1 ) nt = 1;
+  pthread_mutex_init(&r.mutex, NULL);
+  for (t=1; t<nt; t++) if ( pthread_create(&th[nth], NULL, read_worker, &r) == 0 ) nth++;
+  read_worker(&r);
+  for (t=1; t<nth; t++) pthread_join(th[t], NULL);
+  pthread_mutex_destroy(&r.mutex);
+  free((void*)r.idx);
+  if ( r.fd >= 0 ) close(r.fd);
+  return r.failed ? ERROR_CODE : SUCCESS_CODE;
+}
+
+/* the region rs, rc (C order) of an array into out (oprec as in get_elems) */
+static int read_region( const zfile_t *z, const zarray_t *a, const size_t *rs, const size_t *rc,
+                        void *out, const int oprec )
+{
+  const int nd = a->ndims;
+  size_t ks0[RANK_MAX], ks1[RANK_MAX], ks[RANK_MAX], cbytes = esize(a->dtype);
+  int d, ret = SUCCESS_CODE;
+  for (d=0; d<nd; d++) {
+    if ( rc[d] == 0 ) return SUCCESS_CODE;
+    if ( rs[d] + rc[d] > a->meta_shape[d] ) {
+      fprintf(stderr, "Error: zarr: region %zu+%zu of %s exceeds the length %zu of dimension %d\n",
+              rs[d], rc[d], a->name, a->meta_shape[d], d);
+      return ERROR_CODE;
+    }
+    ks0[d] = rs[d] / a->shard[d];
+    ks1[d] = ( rs[d] + rc[d] - 1 ) / a->shard[d];
+    ks[d] = ks0[d];
+    cbytes *= a->chunk[d];
+  }
+  for (;;) {
+    if ( read_shard(z, a, ks, rs, rc, out, oprec, cbytes) != SUCCESS_CODE ) {
+      ret = ERROR_CODE;
+      break;
+    }
+    for (d=nd-1; d>=0; d--) {
+      if ( ++ks[d] <= ks1[d] ) break;
+      ks[d] = ks0[d];
+    }
+    if ( d < 0 ) break;
+  }
+  return ret;
+}
+
+/* ------------------------------------------------------------------ reading: the file layer */
+
+static const jv_t *attrs_of( const zfile_t *z, const char *vname )
+{
+  int ia;
+  if ( strcmp(vname, "global") == 0 ) return jv_get(z->gmeta, "attributes");
+  ia = find_array(z, vname);
+  return ia < 0 ? NULL : jv_get(z->arrays[ia]->meta, "attributes");
+}
+
+/* the File_* type of an attribute value (JSON numbers: integers or REAL8) and its length */
+static int attr_type( const jv_t *v, int *len )
+{
+  const jv_t *e = v;
+  int i;
+  *len = 1;
+  if ( v->t == 's' ) {
+    *len = strlen(v->s);
+    return File_TEXT;
+  }
+  if ( v->t == 'a' ) {
+    *len = v->n;
+    for (i=0; i<v->n; i++) if ( v->v[i]->t != 'n' ) return -1;
+    for (i=0; i<v->n; i++) if ( strpbrk(v->v[i]->s, ".eE") ) return File_REAL8;
+    return File_INTEGER4;
+  }
+  if ( e->t == 'n' ) return strpbrk(e->s, ".eE") ? File_REAL8 : File_INTEGER4;
+  if ( e->t == 'b' ) return File_TEXT;
+  return -1;
+}
+
+int zarr_get_dim_length( zfile_t *z, const char *dimname, int *len )
+{
+  int d = find_dim(z, dimname);
+  if ( d < 0 ) return ERROR_CODE;
+  *len = (int) z->dims[d].len;
+  return SUCCESS_CODE;
+}
+
+int zarr_get_nvars( zfile_t *z, int *nvars )
+{
+  *nvars = z->narrays;
+  return SUCCESS_CODE;
+}
+
+int zarr_get_varname( zfile_t *z, const int vid, char *name, const int len )
+{
+  if ( vid < 1 || vid > z->narrays || (int)strlen(z->arrays[vid-1]->name) > len-1 ) return ERROR_CODE;
+  strcpy(name, z->arrays[vid-1]->name);
+  return SUCCESS_CODE;
+}
+
+static void copy_text( char *dst, const char *src, const int size )
+{
+  int i = 0;
+  if ( src ) for (; i<size-1 && src[i]; i++) dst[i] = src[i];
+  dst[i] = '\0';
+}
+
+int zarr_get_datainfo( zfile_t *z, datainfo_t *dinfo, const char *varname, const int step,
+                       const int suppress, const int fid )
+{
+  const zarray_t *a;
+  const jv_t *at;
+  int ia, i;
+  ia = find_array(z, varname);
+  if ( ia < 0 ) {
+    if ( ! suppress ) fprintf(stderr, "Error: zarr: no array %s in %s\n", varname, z->path);
+    return ERROR_CODE;
+  }
+  a = z->arrays[ia];
+  if ( step > 1 ) {
+    fprintf(stderr, "Error: zarr: %s has no time dimension (step %d)\n", varname, step);
+    return ERROR_CODE;
+  }
+  dinfo->fid = fid;
+  memset(dinfo->varname, 0, File_HSHORT);  /* a name of File_HSHORT characters has no terminator here */
+  memcpy(dinfo->varname, varname, strlen(varname) < File_HSHORT ? strlen(varname) : File_HSHORT);
+  at = jv_get(a->meta, "attributes");
+  copy_text(dinfo->description, jv_str(jv_get(at, "long_name")) ? jv_str(jv_get(at, "long_name"))
+                                                                 : jv_str(jv_get(at, "description")), File_HMID);
+  copy_text(dinfo->units, jv_str(jv_get(at, "units")), File_HSHORT);
+  copy_text(dinfo->standard_name, jv_str(jv_get(at, "standard_name")), File_HMID);
+  dinfo->datatype = a->dtype;
+  dinfo->rank = a->ndims;
+  for (i=0; i<a->ndims; i++) {  /* Fortran order */
+    strncpy(dinfo->dim_name+i*File_HSHORT, z->dims[a->dim[a->ndims-i-1]].name, File_HSHORT);
+    dinfo->dim_size[i] = (int32_t) a->meta_shape[a->ndims-i-1];
+  }
+  dinfo->step = step;
+  dinfo->time_start = 0.0;
+  dinfo->time_end = 0.0;
+  dinfo->time_units[0] = '\0';
+  dinfo->calendar[0] = '\0';
+  dinfo->natts = 0;
+  for (i=0; at && at->t == 'o' && i<at->n && dinfo->natts < ATT_MAX; i++) {
+    int type, len;
+    if ( strcmp(at->keys[i], "long_name") == 0 || strcmp(at->keys[i], "description") == 0
+         || strcmp(at->keys[i], "units") == 0 || strcmp(at->keys[i], "standard_name") == 0
+         || strlen(at->keys[i]) > File_HSHORT-1 ) continue;
+    type = attr_type(at->v[i], &len);
+    if ( type < 0 ) continue;
+    strcpy(dinfo->att_name+File_HSHORT*dinfo->natts, at->keys[i]);
+    dinfo->att_type[dinfo->natts] = type;
+    dinfo->att_len[dinfo->natts] = len;
+    dinfo->natts++;
+  }
+  return SUCCESS_CODE;
+}
+
+int zarr_get_step_size( zfile_t *z, const char *varname, int *len )
+{
+  if ( find_array(z, varname) < 0 ) return ERROR_CODE;
+  *len = 0;
+  return SUCCESS_CODE;
+}
+
+/* an attribute as text (File_TEXT), or as numbers converted to type (File_INTEGER4, REAL4, REAL8)
+   with at most len values */
+int zarr_get_attribute( zfile_t *z, const char *vname, const char *key, const int type, void *value,
+                        const int len, const int suppress )
+{
+  const jv_t *v = jv_get(attrs_of(z, vname), key);
+  int i, n;
+  if ( v == NULL ) {
+    if ( ! suppress ) fprintf(stderr, "Error: zarr: no attribute %s of %s in %s\n", key, vname, z->path);
+    return ERROR_CODE;
+  }
+  if ( type == File_TEXT ) {
+    const char *s = v->t == 's' ? v->s : v->t == 'b' ? ( v->b ? "true" : "false" ) : NULL;
+    if ( s == NULL || (int)strlen(s) > len-1 ) return ERROR_CODE;
+    strcpy((char*)value, s);
+    return SUCCESS_CODE;
+  }
+  n = v->t == 'a' ? v->n : 1;
+  if ( n > len ) return ERROR_CODE;
+  for (i=0; i<n; i++) {
+    const jv_t *e = v->t == 'a' ? v->v[i] : v;
+    double d;
+    if ( e->t == 'n' ) d = strtod(e->s, NULL);
+    else if ( e->t == 's' && strcmp(e->s, "NaN") == 0 ) d = NAN;
+    else return ERROR_CODE;
+    switch ( type ) {
+    case File_INTEGER4: ((int*)value)[i]    = (int) d;   break;
+    case File_REAL4:    ((float*)value)[i]  = (float) d; break;
+    case File_REAL8:    ((double*)value)[i] = d;         break;
+    default: return ERROR_CODE;
+    }
+  }
+  return SUCCESS_CODE;
+}
+
+/* a region (Fortran order, 1-based; start NULL or start[0] <= 0: the whole array) as precision
+   (4 or 8); missing values become RMISS and scale_factor and add_offset are applied, as for NetCDF */
+int zarr_read_data( zfile_t *z, void *var, const datainfo_t *dinfo, const int precision,
+                    const int *start, const int *count )
+{
+  const zarray_t *a;
+  size_t rs[RANK_MAX], rc[RANK_MAX], n = 1, i;
+  double misval, factor, offset;
+  int ia, d, has_mis, has_f, has_o;
+  ia = find_array_dinfo(z, dinfo->varname);
+  if ( ia < 0 || ( precision != 4 && precision != 8 ) ) return ERROR_CODE;
+  a = z->arrays[ia];
+  for (d=0; d<a->ndims; d++) {
+    if ( start == NULL || start[0] <= 0 || count == NULL || count[0] <= 0 ) {
+      rs[d] = 0;
+      rc[d] = a->meta_shape[d];
+    } else {
+      rs[a->ndims-d-1] = start[d] - 1;
+      rc[a->ndims-d-1] = count[d];
+    }
+  }
+  for (d=0; d<a->ndims; d++) n *= rc[d];
+  if ( read_region(z, a, rs, rc, var, precision) != SUCCESS_CODE ) return ERROR_CODE;
+  has_mis = zarr_get_attribute(z, a->name, "missing_value", File_REAL8, &misval, 1, 1) == SUCCESS_CODE;
+  has_f = zarr_get_attribute(z, a->name, "scale_factor", File_REAL8, &factor, 1, 1) == SUCCESS_CODE;
+  has_o = zarr_get_attribute(z, a->name, "add_offset", File_REAL8, &offset, 1, 1) == SUCCESS_CODE;
+  if ( ! has_f ) factor = 1.0;
+  if ( ! has_o ) offset = 0.0;
+  if ( precision == 8 ) {
+    double *v = (double*) var;
+    if ( has_mis && (float)misval != (float)RMISS )
+      for (i=0; i<n; i++) if ( v[i] == misval ) v[i] = RMISS;
+    if ( has_f || has_o ) for (i=0; i<n; i++) v[i] = v[i] * factor + offset;
+  } else {
+    float *v = (float*) var;
+    if ( has_mis && (float)misval != (float)RMISS )
+      for (i=0; i<n; i++) if ( v[i] == (float)misval ) v[i] = RMISS;
+    if ( has_f || has_o ) for (i=0; i<n; i++) v[i] = v[i] * (float)factor + (float)offset;
+  }
+  return SUCCESS_CODE;
+}
+
+/* a region (Fortran order, 1-based) of the array name in its stored type (oprec 0) or as float or
+   double (oprec 4, 8), without the conversions of zarr_read_data */
+int zarr_read_typed( zfile_t *z, const char *name, void *data, const int oprec, const int ndims,
+                     const int *start, const int *count )
+{
+  const zarray_t *a;
+  size_t rs[RANK_MAX], rc[RANK_MAX];
+  int ia, d;
+  ia = find_array(z, name);
+  if ( ia < 0 ) {
+    fprintf(stderr, "Error: zarr: no array %s in %s\n", name, z->path);
+    return ERROR_CODE;
+  }
+  a = z->arrays[ia];
+  if ( ndims != a->ndims ) {
+    fprintf(stderr, "Error: zarr: %s has %d dimensions, read with %d\n", name, a->ndims, ndims);
+    return ERROR_CODE;
+  }
+  for (d=0; d<ndims; d++) {
+    rs[ndims-d-1] = start[d] - 1;
+    rc[ndims-d-1] = count[d];
+  }
+  return read_region(z, a, rs, rc, data, oprec);
+}
+
+/* the File_* type, the number of dimensions and the shape (Fortran order) of an array */
+int zarr_inq_var( zfile_t *z, const char *name, int *dtype, int *ndims, int *shape )
+{
+  const zarray_t *a;
+  int ia, d;
+  ia = find_array(z, name);
+  if ( ia < 0 ) return ERROR_CODE;
+  a = z->arrays[ia];
+  *dtype = a->dtype;
+  *ndims = a->ndims;
+  for (d=0; d<a->ndims; d++) shape[d] = (int) a->meta_shape[a->ndims-d-1];
+  return SUCCESS_CODE;
 }

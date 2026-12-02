@@ -119,6 +119,9 @@ contains
        setup_TimeIntegration )
     use scale_file, only: &
        FILE_Get_Attribute
+    use scale_file_cartesC, only: &
+       FILE_CARTESC_open, &
+       FILE_CARTESC_close
     use scale_prc, only: &
        PRC_myrank,  &
        PRC_abort, &
@@ -176,7 +179,8 @@ contains
        TIME_OFFSET_YEAR,           &
        TIME_STARTDAYSEC
     use mod_atmos_vars, only: &
-       RESTART_IN_BASENAME => ATMOS_RESTART_IN_BASENAME
+       RESTART_IN_BASENAME  => ATMOS_RESTART_IN_BASENAME, &
+       RESTART_IN_AGGREGATE => ATMOS_RESTART_IN_AGGREGATE
     implicit none
 
     logical, intent(in) :: setup_TimeIntegration
@@ -288,6 +292,7 @@ contains
     integer              :: dateday
     real(DP)             :: datesec
     real(DP)             :: cftime(1)
+    integer  :: fid
     character(len=H_MID) :: cfunits
 
     real(DP)          :: TIME_DURATIONSEC
@@ -558,19 +563,11 @@ contains
     !--- calculate time
     if ( TIME_STARTDATE(1) == -999 ) then
        if ( RESTART_IN_BASENAME /= '' ) then ! read start time from the restart data
-          call FILE_Get_Attribute( RESTART_IN_BASENAME, & ! [IN]
-                                   "global",            & ! [IN]
-                                   'time_start',        & ! [IN]
-                                   cftime(:),           & ! [OUT]
-                                   rankid = PRC_myrank, & ! [IN]
-                                   single = .false.     ) ! [IN]
-
-          call FILE_Get_Attribute( RESTART_IN_BASENAME, & ! [IN]
-                                   "global",            & ! [IN]
-                                   'time_units',        & ! [IN]
-                                   cfunits,             & ! [OUT]
-                                   rankid = PRC_myrank, & ! [IN]
-                                   single = .false.     ) ! [IN]
+          ! the file the restart is read from (a Zarr store or the NetCDF file of this process)
+          call FILE_CARTESC_open( RESTART_IN_BASENAME, fid, aggregate=RESTART_IN_AGGREGATE )
+          call FILE_Get_Attribute( fid, "global", 'time_start', cftime(:) ) ! [IN]
+          call FILE_Get_Attribute( fid, "global", 'time_units', cfunits   ) ! [IN]
+          call FILE_CARTESC_close( fid )
 
           dateday = 0
           datesec = CALENDAR_CFunits2sec( cftime(1), cfunits, 0 )

@@ -264,6 +264,15 @@ module m_sdm_file
       module procedure particle_put_r8
    end interface particle_put
 
+   ! the whole array of a process to the Zarr store of the SD restart (invalid SDs: the missing value)
+   interface restart_put_zarr
+      module procedure restart_put_zarr_r4
+      module procedure restart_put_zarr_r8
+      module procedure restart_put_zarr_i2
+      module procedure restart_put_zarr_i4
+      module procedure restart_put_zarr_i8
+   end interface restart_put_zarr
+
    NAMELIST / PARAM_FILE_PARTICLE / &
       FILE_PARTICLE_DEFLATE_LEVEL, &
       FILE_PARTICLE_PARALLEL_CHUNKS
@@ -297,10 +306,11 @@ contains
 
    end subroutine FILE_PARTICLE_finalize
 
-   subroutine FILE_PARTICLE_create(fid,FILE_PARTICLE_BASENAME,BLOCKSIZE,CHUNKSIZE,REAL_DATATYPE,zarr)
+   subroutine FILE_PARTICLE_create(fid,FILE_PARTICLE_BASENAME,BLOCKSIZE,CHUNKSIZE,REAL_DATATYPE,zarr,whole)
       use scale_prc, only: &
          PRC_myrank, &
-         PRC_nprocs
+         PRC_nprocs, &
+         PRC_abort
       use scale_file, only: &
          FILE_create,         &
          FILE_set_option,     &
@@ -312,10 +322,13 @@ contains
       integer, intent(in) :: CHUNKSIZE
       character(len=H_SHORT), intent(in) :: REAL_DATATYPE
       logical, intent(in), optional :: zarr  ! one Zarr store for all processes (the SD history)
+      logical, intent(in), optional :: whole ! Zarr: every write covers all slots of a process (restart)
       logical :: existed
       character(len=H_LONG) :: basename
       character(len=H_LONG) :: OUT_FILE_NAME
       character(len=H_LONG) :: fname
+      integer :: nsplit, zchunk, zshard
+      logical :: whole_
 
       fid_ = fid_ + 1
       fid = fid_
@@ -335,8 +348,31 @@ contains
          call FILE_create( trim(basename), FILE_HISTORY_PARTICLE_H_TITLE, H_SOURCE, H_INSTITUTE, &
                            files(fid)%zfid, existed, aggregate=.true., time_units='seconds', zarr=.true. )
          call FILE_set_option( files(fid)%zfid, 'zarr', 'time_bounds', '0' )
-         ! a shard: the chunks of one step of one process (all of index; numatype in particle_def_dim_zarr)
-         call FILE_set_zarr_chunk( 'index',    chunksize, shard=blocksize )
+         ! a shard: the chunks of one step of one process (all of index; numatype in particle_def_dim_zarr);
+         ! a chunk: chunksize, at most 1 GiB of 8-byte values (Blosc compresses at most 2 GiB); the history writes
+         ! chunksize elements at a time, so there a smaller chunk divides chunksize, while the writes of a restart
+         ! cover all slots and leave a partial last chunk
+         zchunk = int( min( int(chunksize,8), 2_8**27 ) )
+         zshard = ( (blocksize+chunksize-1) / chunksize ) * chunksize
+         if ( zchunk < chunksize ) then
+            whole_ = .false.
+            if ( present(whole) ) whole_ = whole
+            if ( .not. whole_ ) then
+               nsplit = ( chunksize + zchunk - 1 ) / zchunk
+               do while ( mod(chunksize, nsplit) /= 0 .and. nsplit <= 64 * ( ( chunksize + zchunk - 1 ) / zchunk ) )
+                  nsplit = nsplit + 1
+               end do
+               if ( mod(chunksize, nsplit) /= 0 ) then
+                  LOG_ERROR("FILE_PARTICLE_create",*) 'the SD history of ', chunksize, ' slots per block needs a Zarr chunk ', &
+                                                      'of at most 2**27 that divides it; use more blocks (nbx, nby, nbz)'
+                  call PRC_abort
+               end if
+               zchunk = chunksize / nsplit
+            else
+               zshard = ( (blocksize+zchunk-1) / zchunk ) * zchunk
+            end if
+         end if
+         call FILE_set_zarr_chunk( 'index',    zchunk, shard=zshard )
          call FILE_set_zarr_chunk( 'process',  1 )
          call FILE_zarr_def_dim( files(fid)%zfid, 'process', PRC_nprocs )
          OUT_FILE_NAME = trim(basename) // ".zarr"
@@ -2205,10 +2241,13 @@ contains
 
    subroutine sdm_restart_create(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
-      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen)
+      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen, nbx, nby, nbz)
+      use scale_file_cartesC, only: &
+         FILE_CARTESC_zarr
       use m_sdm_common, only: &
          RP_MP, &
          IP_ND, &
+         QGRID, &
          INVALID, &
          tracking_id
       character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
@@ -2229,6 +2268,9 @@ contains
       real(RP), intent(in) :: offset_y(nb)
       integer, intent(in) :: sst(nb)
       integer, intent(in) :: sen(nb)
+      integer, intent(in) :: nbx, nby, nbz  ! blocks along x, y, z (Zarr store)
+      logical, allocatable :: valid(:)
+      integer :: varid_bst
       integer :: fid
 
       character(len=H_SHORT) :: name
@@ -2289,7 +2331,8 @@ contains
          nd_datatype = "INT64"
       endif
 
-      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype)
+      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype,zarr=FILE_CARTESC_zarr(), &
+                                whole=.true.)
       call FILE_PARTICLE_write_header(fid)
       call FILE_PARTICLE_reg_axis(fid, 'index', sdnum, index_dimid)
       call FILE_PARTICLE_reg_axis(fid, 'numatype', sdnumasl, numasl_dimid)
@@ -2474,6 +2517,13 @@ contains
 
       endif
 
+      if( files(fid)%zarr ) then
+         call restart_layout_zarr( fid, nb_dimid, nbx, nby, nbz, varid_bst, sdnum )
+         call FILE_PARTICLE_reg_attribute(fid,varid_z,"QGRID",QGRID)
+         call FILE_PARTICLE_reg_attribute(fid,varid_x,"QGRID",QGRID)
+         call FILE_PARTICLE_reg_attribute(fid,varid_y,"QGRID",QGRID)
+      endif
+
       call FILE_PARTICLE_endreg(fid)
 
       call FILE_PARTICLE_write_axis(fid,varid_aslmw,  sdnumasl, aslmw)
@@ -2493,8 +2543,30 @@ contains
       enddo
 
       call FILE_PARTICLE_write_npb(fid,varid_nsdb,nb,npb)
+      if( files(fid)%zarr ) call FILE_PARTICLE_write_npb(fid,varid_bst,nb,sst)
 
       call particle_sync( fid )
+
+      if( files(fid)%zarr ) then  ! the whole arrays of this process, one shard each
+         allocate( valid(sdnum) )
+         !$omp parallel do
+         do n = 1, sdnum
+            valid(n) = sd_rk(n) /= INVALID
+         enddo
+         call restart_put_zarr( fid, varid_z,     valid, sd_rk )
+         call restart_put_zarr( fid, varid_x,     valid, sd_ri )
+         call restart_put_zarr( fid, varid_y,     valid, sd_rj )
+         call restart_put_zarr( fid, varid_nd,    valid, sd_n )
+         call restart_put_zarr( fid, varid_rad,   valid, sd_r )
+         call restart_put_zarr( fid, varid_maero, valid, sd_asl(1:sdnum) )
+         if( SDM_FLAG_tracking ) then
+            call restart_put_zarr( fid, varid_id,    valid, sdtrackid%id )
+            call restart_put_zarr( fid, varid_irank, valid, sdtrackid%irank )
+            call restart_put_zarr( fid, varid_prank, valid, sdtrackid%prank )
+         endif
+         call FILE_PARTICLE_close(fid)
+         return
+      endif
 
 #ifdef SDM_H5CHUNK
       if( FILE_PARTICLE_PARALLEL_CHUNKS .and. FILE_PARTICLE_DEFLATE_LEVEL > 0 ) then
@@ -2630,7 +2702,9 @@ contains
 
    subroutine sdm_restart_create_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
-      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen)
+      aslmw, aslion, aslrho, nb, dz, dx, dy, offset_z, offset_x, offset_y, sst, sen, nbx, nby, nbz)
+      use scale_file_cartesC, only: &
+         FILE_CARTESC_zarr
       use m_sdm_common, only: &
          RP_MP, &
          IP_ND, &
@@ -2656,6 +2730,9 @@ contains
       real(RP), intent(in) :: offset_y(nb)
       integer, intent(in) :: sst(nb)
       integer, intent(in) :: sen(nb)
+      integer, intent(in) :: nbx, nby, nbz  ! blocks along x, y, z (Zarr store)
+      logical, allocatable :: valid(:)
+      integer :: varid_bst
       integer :: fid
 
       character(len=H_SHORT) :: name
@@ -2720,7 +2797,8 @@ contains
          nd_datatype = "INT64"
       endif
 
-      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype)
+      call FILE_PARTICLE_create(fid,RESTART_PARTICLE_BASENAME,blocksize,chunksize,real_datatype,zarr=FILE_CARTESC_zarr(), &
+                                whole=.true.)
       call FILE_PARTICLE_write_header(fid)
       call FILE_PARTICLE_reg_axis(fid, 'index', sdnum, index_dimid)
       call FILE_PARTICLE_reg_axis(fid, 'numatype', sdnumasl, numasl_dimid)
@@ -2860,11 +2938,18 @@ contains
       long_name = "Mass of aerosol disolved in a super droplet"
       units = "pg"
       standard_name = ""
-      ndims = 2
       datatype = real_datatype
-      call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
-         ndims,(/index_dimid,numasl_dimid/),datatype, &
-         varid_maero, chunk=chunk2)
+      if( files(fid)%zarr ) then  ! (index, process) as in the real-position store, written and read whole
+         ndims = 1
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid/),datatype, &
+            varid_maero, chunk=chunk)
+      else
+         ndims = 2
+         call FILE_PARTICLE_reg(fid,name,long_name,units,standard_name, &
+            ndims,(/index_dimid,numasl_dimid/),datatype, &
+            varid_maero, chunk=chunk2)
+      endif
 
       if( SDM_FLAG_tracking ) then
 
@@ -2900,6 +2985,10 @@ contains
 
       endif
 
+      if( files(fid)%zarr ) then
+         call restart_layout_zarr( fid, nb_dimid, nbx, nby, nbz, varid_bst, sdnum )
+      endif
+
       call FILE_PARTICLE_endreg(fid)
 
       call FILE_PARTICLE_write_axis(fid,varid_aslmw,  sdnumasl, aslmw)
@@ -2919,8 +3008,30 @@ contains
       enddo
 
       call FILE_PARTICLE_write_npb(fid,varid_nsdb,nb,npb)
+      if( files(fid)%zarr ) call FILE_PARTICLE_write_npb(fid,varid_bst,nb,sst)
 
       call particle_sync( fid )
+
+      if( files(fid)%zarr ) then  ! the whole arrays of this process, one shard each
+         allocate( valid(sdnum) )
+         !$omp parallel do
+         do n = 1, sdnum
+            valid(n) = sd_qk(n) /= INVALID
+         enddo
+         call restart_put_zarr( fid, varid_z,     valid, sd_qk )
+         call restart_put_zarr( fid, varid_x,     valid, sd_qi )
+         call restart_put_zarr( fid, varid_y,     valid, sd_qj )
+         call restart_put_zarr( fid, varid_nd,    valid, sd_n )
+         call restart_put_zarr( fid, varid_rad,   valid, sd_r )
+         call restart_put_zarr( fid, varid_maero, valid, sd_asl(1:sdnum) )
+         if( SDM_FLAG_tracking ) then
+            call restart_put_zarr( fid, varid_id,    valid, sdtrackid%id )
+            call restart_put_zarr( fid, varid_irank, valid, sdtrackid%irank )
+            call restart_put_zarr( fid, varid_prank, valid, sdtrackid%prank )
+         endif
+         call FILE_PARTICLE_close(fid)
+         return
+      endif
 
       do m=1, sdnum, chunksize
 
@@ -2956,7 +3067,15 @@ contains
 
    subroutine sdm_restart_read(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
-      aslmw, aslion, aslrho)
+      aslmw, aslion, aslrho, &
+      nb, nbx, nby, nbz, dz, dx, dy, sst, sen)
+      use iso_c_binding, only: &
+         c_loc
+      use scale_prc, only: &
+         PRC_myrank, &
+         PRC_abort
+      use scale_file_cartesC, only: &
+         FILE_CARTESC_input_zarr
       use m_sdm_common, only: &
          RP_MP, &
          IP_ND, &
@@ -2964,15 +3083,24 @@ contains
          tracking_id
       character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
       integer, intent(in) :: sdnum, sdnumasl
-      real(RP_MP), intent(out)    :: sd_rk(sdnum)
-      real(RP_MP), intent(out)    :: sd_ri(sdnum)
-      real(RP_MP), intent(out)    :: sd_rj(sdnum)
+      real(RP_MP), intent(out), target :: sd_rk(sdnum)
+      real(RP_MP), intent(out), target :: sd_ri(sdnum)
+      real(RP_MP), intent(out), target :: sd_rj(sdnum)
       integer(IP_ND), intent(out) :: sd_n(sdnum)
       real(RP_MP), intent(out)    :: sd_r(sdnum)
       real(RP_MP), intent(out)    :: sd_asl(sdnum*sdnumasl)
       logical, intent(in) :: SDM_FLAG_tracking
       type(tracking_id), intent(inout) :: sdtrackid
       real(RP_MP), intent(out)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      integer,  intent(in) :: nb, nbx, nby, nbz         ! the block layout of this run (Zarr store)
+      real(RP), intent(in) :: dz, dx, dy
+      integer,  intent(in) :: sst(nb), sen(nb)
+      character(len=H_LONG) :: ncfile
+      logical,     allocatable :: valid(:)
+      real(DP),    allocatable :: pk(:), pi(:), pj(:)
+      real(DP) :: pos_undef
+      integer  :: ninexact
+      integer(8) :: nsd_store, nvalid
 
       real(RP_MP) :: UNDEF
       integer :: fid
@@ -2980,6 +3108,61 @@ contains
       integer :: blocksize
       character(len=H_SHORT) :: real_datatype
       integer :: n
+
+      call IO_get_fname( ncfile, trim(RESTART_PARTICLE_BASENAME), rank=PRC_myrank )
+      if( FILE_CARTESC_input_zarr( RESTART_PARTICLE_BASENAME, trim(ncfile)//'.nc' ) ) then
+         if( RP_MP == 4 ) then
+            pos_undef = real( CONST_UNDEF4, DP )
+         else
+            pos_undef = real( CONST_UNDEF8, DP )
+         endif
+         call restart_read_zarr( RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, valid, pk, pi, pj,         &
+                                 c_loc(sd_rk), c_loc(sd_ri), c_loc(sd_rj), RP_MP, nsd_store, sd_n, sd_r, sd_asl, &
+                                 SDM_FLAG_tracking, sdtrackid, aslmw, aslion, aslrho,                         &
+                                 nb, nbx, nby, nbz, dz, dx, dy, sst, sen, pos_undef, .false. )
+         if( .not. allocated( pk ) ) then  ! the same layout: the positions as stored
+            nvalid = 0
+            !$omp parallel do reduction(+:nvalid)
+            do n = 1, sdnum
+               if( real( sd_rk(n), DP ) == pos_undef ) then
+                  sd_rk(n) = INVALID
+                  sd_ri(n) = INVALID
+                  sd_rj(n) = INVALID
+               else
+                  nvalid = nvalid + 1
+               endif
+            enddo
+            call check_nsd( nvalid, nsd_store )
+            return
+         endif
+         ! a position that RP_MP cannot hold exactly (wider blocks than in the store) could fall into another cell
+         ninexact = 0
+         !$omp parallel do reduction(+:ninexact)
+         do n = 1, sdnum
+            if( valid(n) ) then
+               if( real( real( pk(n), RP_MP ), DP ) /= pk(n) .or. real( real( pi(n), RP_MP ), DP ) /= pi(n) &
+                   .or. real( real( pj(n), RP_MP ), DP ) /= pj(n) ) ninexact = ninexact + 1
+            endif
+         enddo
+         if( ninexact > 0 ) then
+            LOG_ERROR("sdm_restart_read",*) ninexact, ' SD positions are not exact in the blocks of this run ', &
+                                            '(blocks of up to 16 cells keep them exact); use narrower blocks (nbx, nby, nbz)'
+            call PRC_abort
+         endif
+         !$omp parallel do
+         do n = 1, sdnum
+            if( valid(n) ) then
+               sd_rk(n) = real( pk(n), RP_MP )
+               sd_ri(n) = real( pi(n), RP_MP )
+               sd_rj(n) = real( pj(n), RP_MP )
+            else
+               sd_rk(n) = INVALID
+               sd_ri(n) = INVALID
+               sd_rj(n) = INVALID
+            endif
+         enddo
+         return
+      endif
 
       blocksize = sdnum
 
@@ -3123,7 +3306,15 @@ contains
 
    subroutine sdm_restart_read_ipos(RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, sd_qk, sd_qi, sd_qj, sd_n, sd_r, sd_asl, &
       SDM_FLAG_tracking, sdtrackid, &
-      aslmw, aslion, aslrho)
+      aslmw, aslion, aslrho, &
+      nb, nbx, nby, nbz, dz, dx, dy, sst, sen)
+      use iso_c_binding, only: &
+         c_loc
+      use scale_prc, only: &
+         PRC_myrank, &
+         PRC_abort
+      use scale_file_cartesC, only: &
+         FILE_CARTESC_input_zarr
       use m_sdm_common, only: &
          RP_MP, &
          IP_ND, &
@@ -3132,15 +3323,24 @@ contains
          tracking_id
       character(len=H_LONG), intent(in) :: RESTART_PARTICLE_BASENAME
       integer, intent(in) :: sdnum, sdnumasl
-      integer(IP_POS), intent(out)    :: sd_qk(sdnum)
-      integer(IP_POS), intent(out)    :: sd_qi(sdnum)
-      integer(IP_POS), intent(out)    :: sd_qj(sdnum)
+      integer(IP_POS), intent(out), target :: sd_qk(sdnum)
+      integer(IP_POS), intent(out), target :: sd_qi(sdnum)
+      integer(IP_POS), intent(out), target :: sd_qj(sdnum)
       integer(IP_ND), intent(out) :: sd_n(sdnum)
       real(RP_MP), intent(out)    :: sd_r(sdnum)
       real(RP_MP), intent(out)    :: sd_asl(sdnum*sdnumasl)
       logical, intent(in) :: SDM_FLAG_tracking
       type(tracking_id), intent(inout) :: sdtrackid
       real(RP_MP), intent(out)    :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      integer,  intent(in) :: nb, nbx, nby, nbz         ! the block layout of this run (Zarr store)
+      real(RP), intent(in) :: dz, dx, dy
+      integer,  intent(in) :: sst(nb), sen(nb)
+      character(len=H_LONG) :: ncfile
+      logical,     allocatable :: valid(:)
+      real(DP),    allocatable :: pk(:), pi(:), pj(:)
+      real(DP) :: pos_undef
+      integer  :: ninexact
+      integer(8) :: nsd_store, nvalid
 
       integer(IP_POS) :: UNDEF
       integer :: fid
@@ -3148,6 +3348,64 @@ contains
       integer :: blocksize
       character(len=H_SHORT) :: real_datatype
       integer :: n
+
+      call IO_get_fname( ncfile, trim(RESTART_PARTICLE_BASENAME), rank=PRC_myrank )
+      if( FILE_CARTESC_input_zarr( RESTART_PARTICLE_BASENAME, trim(ncfile)//'.nc' ) ) then
+         if( IP_POS == 2 ) then
+            pos_undef = real( UNDEF_SHORT, DP )
+         else
+            pos_undef = real( UNDEF_INT, DP )
+         endif
+         call restart_read_zarr( RESTART_PARTICLE_BASENAME, sdnum, sdnumasl, valid, pk, pi, pj,         &
+                                 c_loc(sd_qk), c_loc(sd_qi), c_loc(sd_qj), 0, nsd_store, sd_n, sd_r, sd_asl,     &
+                                 SDM_FLAG_tracking, sdtrackid, aslmw, aslion, aslrho,                         &
+                                 nb, nbx, nby, nbz, dz, dx, dy, sst, sen, pos_undef, .true. )
+         if( .not. allocated( pk ) ) then  ! the same layout: the positions as stored
+            nvalid = 0
+            !$omp parallel do reduction(+:nvalid)
+            do n = 1, sdnum
+               if( real( sd_qk(n), DP ) == pos_undef ) then
+                  sd_qk(n) = INVALID
+                  sd_qi(n) = INVALID
+                  sd_qj(n) = INVALID
+               else
+                  nvalid = nvalid + 1
+               endif
+            enddo
+            call check_nsd( nvalid, nsd_store )
+            return
+         endif
+         ! a position equal to INVALID would mark the SD as missing
+         ninexact = 0
+         !$omp parallel do reduction(+:ninexact)
+         do n = 1, sdnum
+            if( valid(n) ) then
+               if( max( abs(pk(n)), abs(pi(n)), abs(pj(n)) ) > real( huge(0_IP_POS), DP ) ) then
+                  ninexact = ninexact + 1  ! beyond the integer positions
+               elseif( nint( pk(n), IP_POS ) == INVALID ) then  ! Z marks a missing SD
+                  ninexact = ninexact + 1
+               endif
+            endif
+         enddo
+         if( ninexact > 0 ) then
+            LOG_ERROR("sdm_restart_read_ipos",*) ninexact, ' SD positions out of range or equal to the missing position in ', &
+                                                 'the blocks of this run; use other blocks (nbx, nby, nbz)'
+            call PRC_abort
+         endif
+         !$omp parallel do
+         do n = 1, sdnum
+            if( valid(n) ) then
+               sd_qk(n) = nint( pk(n), IP_POS )
+               sd_qi(n) = nint( pi(n), IP_POS )
+               sd_qj(n) = nint( pj(n), IP_POS )
+            else
+               sd_qk(n) = INVALID
+               sd_qi(n) = INVALID
+               sd_qj(n) = INVALID
+            endif
+         enddo
+         return
+      endif
 
       blocksize = sdnum
 
@@ -3845,6 +4103,456 @@ contains
       call FILE_PARTICLE_close(fid)
 
    end subroutine sdm_history_close
+
+   !-----------------------------------------------------------------------------
+   ! Zarr store of the SD restart (FILE_CARTESC_FORMAT = 'ZARR'): the arrays of each process as in its
+   ! NetCDF file, with the process as the last dimension, written whole (one shard), and the block
+   ! layout of each process: Block_start (first slot of each block), Offset_*, NSDB, and the global
+   ! attributes sdm_nbx, sdm_nby, sdm_nbz.
+
+   subroutine restart_put_zarr_r4( fid, id, valid, a )
+      integer,  intent(in) :: fid, id
+      logical,  intent(in) :: valid(:)
+      real(SP), intent(in) :: a(:)
+      real(SP), allocatable :: w(:)
+      integer :: n
+      allocate( w(size(valid)) )
+      !$omp parallel do
+      do n = 1, size(valid)
+         w(n) = merge( a(n), CONST_UNDEF4, valid(n) )
+      enddo
+      call particle_put( fid, files(fid)%vars_info(id)%varid, w, (/1/), (/size(w)/) )
+   end subroutine restart_put_zarr_r4
+
+   subroutine restart_put_zarr_r8( fid, id, valid, a )
+      integer,  intent(in) :: fid, id
+      logical,  intent(in) :: valid(:)
+      real(DP), intent(in) :: a(:)
+      real(DP), allocatable :: w(:)
+      integer :: n
+      allocate( w(size(valid)) )
+      !$omp parallel do
+      do n = 1, size(valid)
+         w(n) = merge( a(n), CONST_UNDEF8, valid(n) )
+      enddo
+      call particle_put( fid, files(fid)%vars_info(id)%varid, w, (/1/), (/size(w)/) )
+   end subroutine restart_put_zarr_r8
+
+   subroutine restart_put_zarr_i2( fid, id, valid, a )
+      integer,    intent(in) :: fid, id
+      logical,    intent(in) :: valid(:)
+      integer(2), intent(in) :: a(:)
+      integer(2), allocatable :: w(:)
+      integer :: n
+      allocate( w(size(valid)) )
+      !$omp parallel do
+      do n = 1, size(valid)
+         w(n) = merge( a(n), UNDEF_SHORT, valid(n) )
+      enddo
+      call particle_put( fid, files(fid)%vars_info(id)%varid, w, (/1/), (/size(w)/) )
+   end subroutine restart_put_zarr_i2
+
+   subroutine restart_put_zarr_i4( fid, id, valid, a )
+      integer,     intent(in) :: fid, id
+      logical,     intent(in) :: valid(:)
+      integer(SP), intent(in) :: a(:)
+      integer(SP), allocatable :: w(:)
+      integer :: n
+      allocate( w(size(valid)) )
+      !$omp parallel do
+      do n = 1, size(valid)
+         w(n) = merge( a(n), UNDEF_INT, valid(n) )
+      enddo
+      call particle_put( fid, files(fid)%vars_info(id)%varid, w, (/1/), (/size(w)/) )
+   end subroutine restart_put_zarr_i4
+
+   subroutine restart_put_zarr_i8( fid, id, valid, a )
+      integer,     intent(in) :: fid, id
+      logical,     intent(in) :: valid(:)
+      integer(DP), intent(in) :: a(:)
+      integer(DP), allocatable :: w(:)
+      integer :: n
+      allocate( w(size(valid)) )
+      !$omp parallel do
+      do n = 1, size(valid)
+         w(n) = merge( a(n), UNDEF_INT64, valid(n) )
+      enddo
+      call particle_put( fid, files(fid)%vars_info(id)%varid, w, (/1/), (/size(w)/) )
+   end subroutine restart_put_zarr_i8
+
+   !> the layout of this run in the store (before FILE_PARTICLE_endreg); returns the id of Block_start
+   subroutine restart_layout_zarr( fid, nb_dimid, nbx, nby, nbz, varid_bst, sdnum )
+      use mpi
+      use scale_prc, only: &
+         PRC_abort, &
+         PRC_LOCAL_COMM_WORLD
+      use scale_file, only: &
+         FILE_set_attribute
+      integer, intent(in)  :: fid, nb_dimid, nbx, nby, nbz
+      integer, intent(out) :: varid_bst
+      integer, intent(in)  :: sdnum
+      integer :: smin, smax, ierr
+      ! the arrays of all processes have the length of process 0 in the store
+      call MPI_Allreduce( sdnum, smin, 1, MPI_INTEGER, MPI_MIN, PRC_LOCAL_COMM_WORLD, ierr )
+      call MPI_Allreduce( sdnum, smax, 1, MPI_INTEGER, MPI_MAX, PRC_LOCAL_COMM_WORLD, ierr )
+      if( smin /= smax ) then
+         LOG_ERROR("restart_layout_zarr",*) 'the SD restart in a Zarr store needs the same SD slots on all processes: ', &
+                                            smin, smax, ' (subdomains of the same size)'
+         call PRC_abort
+      endif
+      call FILE_set_attribute( files(fid)%zfid, "global", "sdm_nbx", (/nbx/) )
+      call FILE_set_attribute( files(fid)%zfid, "global", "sdm_nby", (/nby/) )
+      call FILE_set_attribute( files(fid)%zfid, "global", "sdm_nbz", (/nbz/) )
+      call FILE_PARTICLE_reg( fid, "Block_start", "Index of the first slot of the SDs of the block", "1", "", &
+                              1, (/nb_dimid/), "INT", varid_bst, fillvalue=.false. )
+   end subroutine restart_layout_zarr
+
+   !-----------------------------------------------------------------------------
+   !> read the SD restart from a Zarr store. With the same processes and block layout as the store,
+   !> this process reads its own arrays (as from its NetCDF file). Otherwise each process reads the
+   !> arrays of the processes of the store whose subdomains overlap its own, takes the SDs inside its
+   !> subdomain and puts them, in the order of the store, into the slots of its blocks; the positions
+   !> (from the block centre, in 1/QGRID of a cell) are shifted by the whole cells between the block
+   !> centres of the store and of this run (from the block numbers, in cells), so that they stay exact.
+   !> The SDs are counted against NSDB of the store, so that none is lost.
+   !> Positions are returned as integers (pk, pi, pj) with valid; pos_undef: the missing position.
+   subroutine restart_read_zarr( basename, sdnum, sdnumasl, valid, pk, pi, pj, qk, qi, qj, qprec, nsd_store, &
+                                 sd_n, sd_r, sd_asl,                                                     &
+                                 tracking, sdtrackid, aslmw, aslion, aslrho,                             &
+                                 nb, nbx, nby, nbz, dz, dx, dy, sst, sen, pos_undef, int_pos             )
+      use iso_c_binding, only: &
+         c_loc, &
+         c_ptr
+      use mpi
+      use scale_prc, only: &
+         PRC_abort,  &
+         PRC_myrank, &
+         PRC_nprocs, &
+         PRC_LOCAL_COMM_WORLD
+      use scale_prc_cartesC, only: &
+         PRC_NUM_X, &
+         PRC_NUM_Y, &
+         PRC_2Drank
+      use scale_atmos_grid_cartesC_index, only: &
+         KMAX,  &
+         IMAX,  &
+         JMAX,  &
+         IMAXG, &
+         JMAXG
+      use scale_file_h, only: &
+         FILE_REAL4,    &
+         FILE_REAL8,    &
+         FILE_INTEGER2, &
+         FILE_INTEGER4, &
+         FILE_INTEGER8
+      use scale_file, only: &
+         FILE_open,         &
+         FILE_close,        &
+         FILE_zarr_read,    &
+         FILE_zarr_inq_var, &
+         FILE_get_attribute
+      use m_sdm_common, only: &
+         RP_MP, &
+         IP_ND, &
+         IP_POS, &
+         QGRID, &
+         tracking_id
+      character(len=*),  intent(in)  :: basename
+      integer,           intent(in)  :: sdnum, sdnumasl
+      ! another layout: valid(sdnum) and the positions pk, pi, pj(sdnum) as stored (from the block centre), allocated
+      ! here; the same layout: they stay unallocated, the positions as stored are read into qk, qi, qj (oprec qprec of
+      ! FILE_zarr_read), and nsd_store is the number of SDs of this process in the store
+      logical,  allocatable, intent(inout) :: valid(:)
+      real(DP), allocatable, intent(inout) :: pk(:), pi(:), pj(:)
+      type(c_ptr),       intent(in)  :: qk, qi, qj
+      integer,           intent(in)  :: qprec
+      integer(8),        intent(out) :: nsd_store
+      integer(IP_ND),    intent(out), target :: sd_n(sdnum)
+      real(RP_MP),       intent(out), target :: sd_r(sdnum), sd_asl(sdnum*sdnumasl)
+      logical,           intent(in)  :: tracking
+      type(tracking_id), intent(inout), target :: sdtrackid
+      real(RP_MP),       intent(out), target :: aslmw(sdnumasl), aslion(sdnumasl), aslrho(sdnumasl)
+      integer,           intent(in)  :: nb, nbx, nby, nbz
+      real(RP),          intent(in)  :: dz, dx, dy
+      integer,           intent(in)  :: sst(nb), sen(nb)
+      real(DP),          intent(in)  :: pos_undef
+      logical,           intent(in)  :: int_pos    ! integer positions (SDM_movement_use_int)
+
+      integer :: zfid, dtype, nd, shp(2), ibuf(1), ierr
+      real(DP) :: rbuf(1)
+      logical :: found, same, same_all
+      integer :: np_o, nb_o, sdnum_o, npx_o, npy_o, nbx_o, nby_o, nbz_o, imax_o, jmax_o
+      integer :: ivx_o, ivy_o, ivz_o
+      integer, allocatable, target :: bst_o(:), nsdb_o(:)
+      real(DP), allocatable, target :: rq(:), zq(:), xq(:), yq(:)
+      integer(IP_ND), allocatable, target :: nq(:)
+      real(RP_MP), allocatable, target :: radq(:), aslq(:)
+      integer(SP), allocatable, target :: idq(:), irq(:), prq(:)
+      integer(8) :: cnx(nb), cny(nb), cnz(nb), cox, coy, coz, gi, gj, gk, w
+      real(DP) :: gx, gy, gz, qd
+      integer(8) :: nstore, nmine, nsum
+      integer :: cnt(nb), nover, nout
+      integer :: ix0, jy0, ivx, ivy, ivz, q, qx, qy, b, s, s0, s1, n, m, bx, by, bz
+      character(len=8) :: names(3) = (/ 'Z', 'X', 'Y' /)
+      character(len=8) :: tnames(3) = (/ 'ID   ', 'IRank', 'PRank' /)
+      !---------------------------------------------------------------------------
+
+      call FILE_open( basename, zfid, zarr=.true. )
+      LOG_INFO("restart_read_zarr",*) 'SD restart from the Zarr store ', trim(basename), '.zarr'
+
+      ! the store and its layout
+      call FILE_zarr_inq_var( zfid, 'Z', dtype, nd, shp, found )
+      if( .not. found .or. nd /= 2 ) call fail( 'no array Z (index, process)' )
+      if( int_pos .neqv. ( dtype /= FILE_REAL4 .and. dtype /= FILE_REAL8 ) ) &
+         call fail( 'positions of another type (SDM_movement_use_int)' )
+      sdnum_o = shp(1)
+      np_o    = shp(2)
+      call FILE_zarr_inq_var( zfid, 'Block_start', dtype, nd, shp, found )
+      if( .not. found .or. nd /= 2 .or. dtype /= FILE_INTEGER4 ) call fail( 'no array Block_start (nb, process)' )
+      nb_o = shp(1)
+      call FILE_get_attribute( zfid, 'global', 'scale_cartesC_prc_num_x', ibuf ); npx_o = ibuf(1)
+      call FILE_get_attribute( zfid, 'global', 'scale_cartesC_prc_num_y', ibuf ); npy_o = ibuf(1)
+      call FILE_get_attribute( zfid, 'global', 'sdm_nbx', ibuf ); nbx_o = ibuf(1)
+      call FILE_get_attribute( zfid, 'global', 'sdm_nby', ibuf ); nby_o = ibuf(1)
+      call FILE_get_attribute( zfid, 'global', 'sdm_nbz', ibuf ); nbz_o = ibuf(1)
+      call FILE_get_attribute( zfid, 'global', 'scale_cartesC_index_imaxg', ibuf )
+      if( ibuf(1) /= IMAXG ) call fail( 'another IMAXG' )
+      call FILE_get_attribute( zfid, 'global', 'scale_cartesC_index_jmaxg', ibuf )
+      if( ibuf(1) /= JMAXG ) call fail( 'another JMAXG' )
+      call FILE_get_attribute( zfid, 'global', 'scale_cartesC_index_kmaxg', ibuf )
+      if( ibuf(1) /= KMAX ) call fail( 'another KMAX' )
+      ! another grid spacing (the positions are in cells; the spacing of process 0 in the store and of this
+      ! process differ by the rounding of the face coordinates, much more than 1e-6 in single precision)
+      call FILE_get_attribute( zfid, 'X', 'scale_factor', rbuf )
+      if( abs( rbuf(1) - dx ) > 1.E-3_DP * dx ) call fail( 'another DX' )
+      call FILE_get_attribute( zfid, 'Y', 'scale_factor', rbuf )
+      if( abs( rbuf(1) - dy ) > 1.E-3_DP * dy ) call fail( 'another DY' )
+      call FILE_get_attribute( zfid, 'Z', 'scale_factor', rbuf )
+      if( abs( rbuf(1) - dz ) > 1.E-3_DP * dz ) call fail( 'another DZ' )
+      call FILE_get_attribute( zfid, 'X', 'QGRID', ibuf )
+      if( ibuf(1) /= QGRID ) call fail( 'another QGRID' )
+      if( np_o /= npx_o * npy_o ) call fail( 'process dimension and scale_cartesC_prc_num_x/y differ' )
+      call FILE_zarr_inq_var( zfid, 'ND', dtype, nd, shp, found )
+      if( .not. found .or. dtype /= merge( FILE_INTEGER8, FILE_INTEGER4, IP_ND == DP ) ) call fail( 'ND of another type' )
+      call FILE_zarr_inq_var( zfid, 'NSDB', dtype, nd, shp, found )
+      if( .not. found .or. dtype /= FILE_INTEGER4 ) call fail( 'NSDB of another type' )
+      if( tracking ) then
+         do n = 1, 3
+            call FILE_zarr_inq_var( zfid, trim(tnames(n)), dtype, nd, shp, found )
+            if( .not. found .or. dtype /= FILE_INTEGER4 ) call fail( trim(tnames(n))//' missing or of another type' )
+         enddo
+      endif
+      call FILE_zarr_read( zfid, 'AslMw',  c_loc(aslmw),  RP_MP, (/1/), (/sdnumasl/) )
+      call FILE_zarr_read( zfid, 'AslIon', c_loc(aslion), RP_MP, (/1/), (/sdnumasl/) )
+      call FILE_zarr_read( zfid, 'AslRho', c_loc(aslrho), RP_MP, (/1/), (/sdnumasl/) )
+
+      ! the same processes and blocks: the block starts of this process in the store
+      allocate( bst_o(nb_o), nsdb_o(nb_o) )
+      same = np_o == PRC_nprocs .and. npx_o == PRC_NUM_X .and. npy_o == PRC_NUM_Y .and. sdnum_o == sdnum &
+             .and. nb_o == nb .and. nbx_o == nbx .and. nby_o == nby .and. nbz_o == nbz
+      ! the positions are read as stored into qk, qi, qj: only of the type of this run
+      do n = 1, 3
+         call FILE_zarr_inq_var( zfid, names(n), dtype, nd, shp, found )
+         if( qprec == 0 ) then
+            same = same .and. found .and. dtype == merge( FILE_INTEGER2, FILE_INTEGER4, IP_POS == 2 )
+         else
+            same = same .and. found .and. dtype == merge( FILE_REAL4, FILE_REAL8, qprec == 4 )
+         endif
+      enddo
+      if( same ) then
+         call FILE_zarr_read( zfid, 'Block_start', c_loc(bst_o), 0, (/1,PRC_myrank+1/), (/nb_o,1/) )
+         same = all( bst_o(:) == sst(:) )
+      endif
+      call MPI_Allreduce( same, same_all, 1, MPI_LOGICAL, MPI_LAND, PRC_LOCAL_COMM_WORLD, ierr )
+
+      nsd_store = 0
+      if( same_all ) then
+         LOG_INFO("restart_read_zarr",*) 'the same processes and blocks: the arrays of this process'
+         q = PRC_myrank + 1
+         call FILE_zarr_read( zfid, names(1), qk, qprec, (/1,q/), (/sdnum,1/) )
+         call FILE_zarr_read( zfid, names(2), qi, qprec, (/1,q/), (/sdnum,1/) )
+         call FILE_zarr_read( zfid, names(3), qj, qprec, (/1,q/), (/sdnum,1/) )
+         call FILE_zarr_read( zfid, 'ND',    c_loc(sd_n),   0,     (/1,q/), (/sdnum,1/) )
+         call FILE_zarr_read( zfid, 'Rad',   c_loc(sd_r),   RP_MP, (/1,q/), (/sdnum,1/) )
+         call FILE_zarr_read( zfid, 'MAero', c_loc(sd_asl), RP_MP, (/1,q/), (/sdnum,1/) )
+         if( tracking ) then
+            call FILE_zarr_read( zfid, 'ID',    c_loc(sdtrackid%id),    0, (/1,q/), (/sdnum,1/) )
+            call FILE_zarr_read( zfid, 'IRank', c_loc(sdtrackid%irank), 0, (/1,q/), (/sdnum,1/) )
+            call FILE_zarr_read( zfid, 'PRank', c_loc(sdtrackid%prank), 0, (/1,q/), (/sdnum,1/) )
+         endif
+         ! the SDs of the blocks of this process in the store
+         call FILE_zarr_read( zfid, 'NSDB', c_loc(nsdb_o), 0, (/1,q/), (/nb_o,1/) )
+         call FILE_close( zfid )
+         nsd_store = sum( int( nsdb_o, 8 ) )
+         return
+      endif
+      allocate( valid(sdnum), pk(sdnum), pi(sdnum), pj(sdnum) )
+      allocate( rq(sdnum_o) )
+
+      LOG_INFO("restart_read_zarr",'(1x,A,I0,A,I0,A,3(I0,1x),A,I0)') 'another layout: processes ', &
+         npx_o, ' x ', npy_o, ', blocks ', nbx_o, nby_o, nbz_o, '(x y z), slots ', sdnum_o
+      LOG_INFO_CONT('(1x,A,I0,A,I0,A,3(I0,1x),A,I0)') 'this run: processes ', PRC_NUM_X, ' x ', PRC_NUM_Y, &
+         ', blocks ', nbx, nby, nbz, '(x y z), slots ', sdnum
+
+      ! the blocks of this run: their centres in cells of the whole domain, as OFFSET_* of the model
+      ! (the first cell of the block and half of its width)
+      ix0 = PRC_2Drank(PRC_myrank,1) * IMAX
+      jy0 = PRC_2Drank(PRC_myrank,2) * JMAX
+      ivx = IMAX / nbx
+      ivy = JMAX / nby
+      ivz = KMAX / nbz
+      if( ivx * nbx /= IMAX .or. ivy * nby /= JMAX .or. ivz * nbz /= KMAX ) &
+         call fail( 'the blocks of this run (nbx, nby, nbz) do not divide IMAX, JMAX, KMAX' )
+      do b = 1, nb
+         cnx(b) = ix0 + mod( b-1, nbx ) * ivx + ivx / 2
+         cny(b) = jy0 + mod( (b-1) / nbx, nby ) * ivy + ivy / 2
+         cnz(b) = ( (b-1) / (nbx*nby) ) * ivz + ivz / 2
+      enddo
+      imax_o = IMAXG / npx_o
+      jmax_o = JMAXG / npy_o
+      ivx_o = imax_o / nbx_o
+      ivy_o = jmax_o / nby_o
+      ivz_o = KMAX / nbz_o
+      if( imax_o * npx_o /= IMAXG .or. jmax_o * npy_o /= JMAXG .or. ivx_o * nbx_o /= imax_o .or. ivy_o * nby_o /= jmax_o &
+          .or. ivz_o * nbz_o /= KMAX ) call fail( 'its blocks do not divide the subdomains' )
+      qd = real( QGRID, DP )
+
+      valid(:) = .false.
+      pk(:) = 0.0_DP
+      pi(:) = 0.0_DP
+      pj(:) = 0.0_DP
+      sd_n(:) = merge( UNDEF_INT64, int(UNDEF_INT,8), IP_ND == DP )
+      sd_r(:) = real( CONST_UNDEF4, RP_MP )
+      sd_asl(:) = real( CONST_UNDEF4, RP_MP )
+      if( tracking ) then
+         sdtrackid%id(:) = UNDEF_INT
+         sdtrackid%irank(:) = UNDEF_INT
+         sdtrackid%prank(:) = UNDEF_INT
+      endif
+      allocate( zq(sdnum_o), xq(sdnum_o), yq(sdnum_o), nq(sdnum_o), radq(sdnum_o), aslq(sdnum_o) )
+      if( tracking ) allocate( idq(sdnum_o), irq(sdnum_o), prq(sdnum_o) )
+      cnt(:) = 0
+      nover = 0
+      nout = 0
+
+      do q = 0, np_o - 1
+         qx = mod( q, npx_o )
+         qy = q / npx_o
+         if( qx * imax_o >= ix0 + IMAX .or. (qx+1) * imax_o <= ix0 ) cycle
+         if( qy * jmax_o >= jy0 + JMAX .or. (qy+1) * jmax_o <= jy0 ) cycle
+         call FILE_zarr_read( zfid, 'Block_start', c_loc(bst_o), 0, (/1,q+1/), (/nb_o,1/) )
+         ! the slots of the blocks: increasing (equal for empty blocks) within the arrays
+         if( bst_o(1) < 1 .or. bst_o(nb_o) > sdnum_o + 1 ) call fail( 'Block_start out of the arrays' )
+         if( any( bst_o(2:nb_o) < bst_o(1:nb_o-1) ) ) call fail( 'Block_start not increasing' )
+         call FILE_zarr_read( zfid, 'Z',     c_loc(zq),   8,     (/1,q+1/), (/sdnum_o,1/) )
+         call FILE_zarr_read( zfid, 'X',     c_loc(xq),   8,     (/1,q+1/), (/sdnum_o,1/) )
+         call FILE_zarr_read( zfid, 'Y',     c_loc(yq),   8,     (/1,q+1/), (/sdnum_o,1/) )
+         call FILE_zarr_read( zfid, 'ND',    c_loc(nq),   0,     (/1,q+1/), (/sdnum_o,1/) )
+         call FILE_zarr_read( zfid, 'Rad',   c_loc(radq), RP_MP, (/1,q+1/), (/sdnum_o,1/) )
+         call FILE_zarr_read( zfid, 'MAero', c_loc(aslq), RP_MP, (/1,q+1/), (/sdnum_o,1/) )
+         if( tracking ) then
+            call FILE_zarr_read( zfid, 'ID',    c_loc(idq), 0, (/1,q+1/), (/sdnum_o,1/) )
+            call FILE_zarr_read( zfid, 'IRank', c_loc(irq), 0, (/1,q+1/), (/sdnum_o,1/) )
+            call FILE_zarr_read( zfid, 'PRank', c_loc(prq), 0, (/1,q+1/), (/sdnum_o,1/) )
+         endif
+         do b = 1, nb_o
+            s0 = bst_o(b)
+            s1 = sdnum_o
+            if( b < nb_o ) s1 = bst_o(b+1) - 1
+            ! the centre of the block in cells of the whole domain
+            cox = qx * imax_o + mod( b-1, nbx_o ) * ivx_o + ivx_o / 2
+            coy = qy * jmax_o + mod( (b-1) / nbx_o, nby_o ) * ivy_o + ivy_o / 2
+            coz = ( (b-1) / (nbx_o*nby_o) ) * ivz_o + ivz_o / 2
+            do s = s0, s1
+               if( zq(s) == pos_undef ) cycle
+               ! the position from the lower end of the whole (periodic) domain [1/QGRID cell] (exact in
+               ! double precision: the stored values have at most 32 significant bits) and its cell
+               gx = real( cox, DP ) * qd + xq(s)
+               gy = real( coy, DP ) * qd + yq(s)
+               gz = real( coz, DP ) * qd + zq(s)
+               gi = floor( gx / qd, 8 )
+               gj = floor( gy / qd, 8 )
+               gk = floor( gz / qd, 8 )
+               w = modulo( gi, int(IMAXG,8) )
+               gx = gx + real( w - gi, DP ) * qd
+               gi = w
+               w = modulo( gj, int(JMAXG,8) )
+               gy = gy + real( w - gj, DP ) * qd
+               gj = w
+               if( gi < ix0 .or. gi >= ix0 + IMAX .or. gj < jy0 .or. gj >= jy0 + JMAX ) cycle
+               if( gk < 0 .or. gk >= KMAX ) then
+                  nout = nout + 1
+                  cycle
+               endif
+               bx = min( int( gi - ix0 ) / ivx, nbx - 1 )
+               by = min( int( gj - jy0 ) / ivy, nby - 1 )
+               bz = min( int( gk ) / ivz, nbz - 1 )
+               n = 1 + bx + by * nbx + bz * nbx * nby
+               if( sst(n) + cnt(n) > sen(n) ) then
+                  nover = nover + 1
+                  cycle
+               endif
+               m = sst(n) + cnt(n)
+               cnt(n) = cnt(n) + 1
+               valid(m) = .true.
+               pi(m) = gx - real( cnx(n), DP ) * qd
+               pj(m) = gy - real( cny(n), DP ) * qd
+               pk(m) = gz - real( cnz(n), DP ) * qd
+               sd_n(m)   = nq(s)
+               sd_r(m)   = radq(s)
+               sd_asl(m) = aslq(s)
+               if( tracking ) then
+                  sdtrackid%id(m)    = idq(s)
+                  sdtrackid%irank(m) = irq(s)
+                  sdtrackid%prank(m) = prq(s)
+               endif
+            enddo
+         enddo
+      enddo
+
+      ! the SDs of the store: the processes of the store shared among the processes of this run
+      nstore = 0
+      do q = PRC_myrank, np_o - 1, PRC_nprocs
+         call FILE_zarr_read( zfid, 'NSDB', c_loc(nsdb_o), 0, (/1,q+1/), (/nb_o,1/) )
+         nstore = nstore + sum( int( nsdb_o, 8 ) )
+      enddo
+      call FILE_close( zfid )
+
+      if( nover > 0 .or. nout > 0 ) then
+         LOG_ERROR("restart_read_zarr",*) 'SDs beyond the slots of their blocks: ', nover, ', beyond the vertical domain: ', nout
+         LOG_ERROR_CONT(*) 'the blocks of this run hold fewer SDs (sdm_extbuf, sdm_inisdnc, nbx, nby, nbz)'
+         call PRC_abort
+      endif
+      nmine = sum( int( cnt, 8 ) )
+      call MPI_Allreduce( MPI_IN_PLACE, nstore, 1, MPI_INTEGER8, MPI_SUM, PRC_LOCAL_COMM_WORLD, ierr )
+      call MPI_Allreduce( nmine, nsum, 1, MPI_INTEGER8, MPI_SUM, PRC_LOCAL_COMM_WORLD, ierr )
+      LOG_INFO("restart_read_zarr",'(1x,A,I0,A,I0,A,I0)') 'SDs: this process ', nmine, ', all processes ', nsum, &
+                                                         ', the store ', nstore
+      if( nsum /= nstore ) then
+         LOG_ERROR("restart_read_zarr",*) 'the SDs of all processes differ from those of the store: ', nsum, nstore
+         call PRC_abort
+      endif
+
+   contains
+
+      subroutine fail( msg )
+         character(len=*), intent(in) :: msg
+         LOG_ERROR("restart_read_zarr",*) trim(basename), '.zarr: ', msg
+         call PRC_abort
+      end subroutine fail
+
+   end subroutine restart_read_zarr
+
+   !> the SDs read in the same layout against NSDB of the store
+   subroutine check_nsd( nvalid, nsd_store )
+      use scale_prc, only: &
+         PRC_abort
+      integer(8), intent(in) :: nvalid, nsd_store
+      if( nvalid /= nsd_store ) then
+         LOG_ERROR("restart_read_zarr",*) nvalid, ' SDs of this process in the store, NSDB ', nsd_store
+         call PRC_abort
+      endif
+   end subroutine check_nsd
 
   !-----------------------------------------------------------------------------
    !-----------------------------------------------------------------------------

@@ -298,12 +298,15 @@ contains
     use scale_atmos_phy_mp_suzuki10, only: &
        ATMOS_PHY_MP_suzuki10_setup
     use scale_atmos_phy_mp_sdm, only: &
-       ATMOS_PHY_MP_sdm_setup
+       ATMOS_PHY_MP_sdm_setup, &
+       ATMOS_PHY_MP_sdm_check_slots_zarr
     use scale_file_history, only: &
        FILE_HISTORY_reg
     use scale_monitor, only: &
        MONITOR_reg, &
        MONITOR_put
+    use mod_atmos_vars, only: &
+       ATMOS_RESTART_OUTPUT
     use mod_atmos_admin, only: &
        ATMOS_PHY_MP_TYPE, &
        ATMOS_sw_phy_mp
@@ -454,6 +457,7 @@ contains
        case( 'SDM' )
           call ATMOS_PHY_MP_sdm_setup(KAG,KSG,KEG,IAL,ISL,IEL,JAL,JSL,JEL, &
              GRID_FZG(:), GRID_FX(Offset_i:Offset_i+IAL), GRID_FY(Offset_j:Offset_j+JAL) )
+          if ( ATMOS_RESTART_OUTPUT ) call ATMOS_PHY_MP_sdm_check_slots_zarr ! the SD restart is written
        end select
 
        select case ( ATMOS_PHY_MP_TYPE )

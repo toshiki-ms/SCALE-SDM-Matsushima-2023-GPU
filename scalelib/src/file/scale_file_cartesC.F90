@@ -22,6 +22,8 @@ module scale_file_cartesC
   use scale_urban_grid_cartesC_index
   use scale_file_h, only: &
      FILE_FILE_MAX
+  use scale_file, only: &
+     FILE_get_zarr
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -30,6 +32,8 @@ module scale_file_cartesC
   !++ Public procedure
   !
   public :: FILE_CARTESC_setup
+  public :: FILE_CARTESC_zarr
+  public :: FILE_CARTESC_input_zarr
   public :: FILE_CARTESC_finalize
   public :: FILE_CARTESC_set_coordinates_atmos
   public :: FILE_CARTESC_set_areavol_atmos
@@ -106,6 +110,8 @@ module scale_file_cartesC
   !++ Private procedure
   !
   private :: closeall
+  private :: check_zarr
+  private :: check_zarr_grid
   private :: check_1d
   private :: check_2d
   private :: check_3d
@@ -188,6 +194,11 @@ module scale_file_cartesC
   integer,  private :: ISB2, IEB2, JSB2, JEB2 !> for FILE_AGGREGATE
   integer,  private :: KSB2
 
+  ! Zarr stores (FILE_CARTESC_FORMAT = 'ZARR'): arrays of the whole domain without halos, with the
+  ! subdomain of a process as a chunk; this process writes and reads x from ISZ and y from JSZ
+  character(len=H_SHORT), private :: FILE_CARTESC_FORMAT
+  integer,  private :: ISZ, JSZ
+
   ! MPI element datatype for restart variables
   integer,  private :: etype
 
@@ -221,7 +232,8 @@ contains
     implicit none
 
     namelist / PARAM_FILE_CARTESC / &
-       FILE_CARTESC_datacheck_criteria
+       FILE_CARTESC_datacheck_criteria, &
+       FILE_CARTESC_FORMAT
 
     integer :: IM, JM, KM, KMH
     integer :: ierr
@@ -234,6 +246,11 @@ contains
     LOG_INFO("FILE_CARTESC_setup",*) 'Setup'
 
     FILE_CARTESC_datacheck_criteria = 0.1_RP**(RP)
+#ifdef SCALE_ZARR
+    FILE_CARTESC_FORMAT = 'ZARR'
+#else
+    FILE_CARTESC_FORMAT = 'NETCDF'
+#endif
 
     !--- read namelist
     rewind(IO_FID_CONF)
@@ -246,6 +263,19 @@ contains
     endif
     LOG_NML(PARAM_FILE_CARTESC)
 
+    select case ( FILE_CARTESC_FORMAT )
+    case ( 'NETCDF' )
+    case ( 'ZARR' )
+#ifndef SCALE_ZARR
+       LOG_ERROR("FILE_CARTESC_setup",*) 'FILE_CARTESC_FORMAT = ZARR, but SCALE was built without Zarr: ', &
+                                         'build with SCALE_BLOSC (c-blosc 1.x), or set FILE_CARTESC_FORMAT = NETCDF'
+       call PRC_abort
+#endif
+    case default
+       LOG_ERROR("FILE_CARTESC_setup",*) 'FILE_CARTESC_FORMAT must be NETCDF or ZARR: ', trim(FILE_CARTESC_FORMAT)
+       call PRC_abort
+    end select
+
     LOG_NEWLINE
     LOG_INFO("FILE_CARTESC_setup",*) 'NetCDF header information '
     LOG_INFO_CONT(*) 'Data source : ', trim(H_SOURCE)
@@ -254,6 +284,7 @@ contains
     LOG_NEWLINE
     LOG_INFO("FILE_CARTESC_setup",*) 'Data consistency criteria : ', &
                                    '(file-internal)/internal = ', FILE_CARTESC_datacheck_criteria
+    LOG_INFO("FILE_CARTESC_setup",*) 'Format of the files written (restart, initial, ...) : ', trim(FILE_CARTESC_FORMAT)
 
     ! construct indices independent from PRC_PERIODIC_X/Y
     ISB2 = IS
@@ -265,6 +296,9 @@ contains
     if( PRC_2Drank(PRC_myrank,2) == 0           ) JSB2 = 1
     JEB2 = JE
     if( PRC_2Drank(PRC_myrank,2) == PRC_NUM_Y-1 ) JEB2 = JA
+
+    ISZ = PRC_2Drank(PRC_myrank,1) * IMAX + 1
+    JSZ = PRC_2Drank(PRC_myrank,2) * JMAX + 1
 
     KM  = KMAX
     if( PRC_HAS_D ) then
@@ -776,6 +810,8 @@ contains
     logical,          intent(in), optional :: aggregate
 
     integer :: rankx, ranky, rank
+    logical :: aggregate_, exists
+    character(len=H_LONG) :: ncfile
     !---------------------------------------------------------------------------
 
     !rankx = PRC_2Drank(PRC_myrank,1)
@@ -791,10 +827,29 @@ contains
 
     call PROF_rapstart('FILE_O_NetCDF', 2)
 
-    call FILE_Open( basename,            & ! [IN]
-                    fid,                 & ! [OUT]
-                    aggregate=aggregate, & ! [IN]
-                    rankid=rank    ) ! [IN]
+    aggregate_ = FILE_AGGREGATE
+    if ( present(aggregate) ) aggregate_ = aggregate
+    if ( aggregate_ ) then
+       call IO_get_fname( ncfile, basename )
+    else
+       call IO_get_fname( ncfile, basename, rank=rank )
+    end if
+    ! the name file_open_c opens: the name itself if it exists, otherwise with .nc
+    inquire( file=trim(ncfile), exist=exists )
+    if ( .not. exists .and. index(ncfile, '.nc', back=.true.) /= max(len_trim(ncfile)-2,1) ) ncfile = trim(ncfile)//'.nc'
+    if ( FILE_CARTESC_input_zarr( basename, ncfile ) ) then
+       ! read by each process; not aggregate, so that the caller fills the halos by communication
+       call check_zarr( basename )
+       call FILE_Open( basename,   & ! [IN]
+                       fid,        & ! [OUT]
+                       zarr=.true. ) ! [IN]
+       call check_zarr_grid( fid, basename )
+    else
+       call FILE_Open( basename,            & ! [IN]
+                       fid,                 & ! [OUT]
+                       aggregate=aggregate, & ! [IN]
+                       rankid=rank    ) ! [IN]
+    end if
 
     call PROF_rapend  ('FILE_O_NetCDF', 2)
 
@@ -815,6 +870,7 @@ contains
     use scale_file, only: &
        FILE_AGGREGATE,    &
        FILE_Create,       &
+       FILE_set_zarr_chunk, &
        FILE_get_CFtunits
     use scale_calendar, only: &
        CALENDAR_get_name
@@ -854,6 +910,8 @@ contains
     logical                :: fileexisted
     logical                :: aggregate_
     logical                :: single_
+    logical                :: zarr_
+    integer                :: kchunk
     integer                :: date_(6)
     !---------------------------------------------------------------------------
 
@@ -909,6 +967,27 @@ contains
        aggregate_ = FILE_AGGREGATE
     endif
 
+    zarr_ = ( FILE_CARTESC_FORMAT == 'ZARR' )
+    if ( zarr_ ) then ! one store of all processes, the subdomain of a process as a chunk
+       call check_zarr( basename )
+       if ( single_ ) then
+          LOG_ERROR("FILE_CARTESC_create",*) 'a Zarr store is written by all processes, not by one: ', trim(basename)
+          call PRC_abort
+       end if
+       ! append: variables are added to a store that is still open (FILE_get_fid); a closed store is not reopened
+       aggregate_ = .true.
+       call FILE_set_zarr_chunk( 'x',  IMAX )
+       call FILE_set_zarr_chunk( 'xh', IMAX )
+       call FILE_set_zarr_chunk( 'y',  JMAX )
+       call FILE_set_zarr_chunk( 'yh', JMAX )
+       ! a chunk of double precision within 1 GiB (Blosc compresses at most 2 GiB): split the levels if needed
+       kchunk = int( min( int(KMAX+1,8), max( 1_8, 2_8**30 / ( 8_8 * IMAX * JMAX ) ) ) )
+       if ( kchunk < KMAX ) then
+          call FILE_set_zarr_chunk( 'z',  kchunk )
+          call FILE_set_zarr_chunk( 'zh', kchunk )
+       end if
+    end if
+
     call FILE_Create( basename,                & ! [IN]
                       title,                   & ! [IN]
                       H_SOURCE,                & ! [IN]
@@ -920,7 +999,8 @@ contains
                       aggregate  = aggregate_, & ! [IN]
                       time_units = tunits,     & ! [IN]
                       calendar   = calendar,   & ! [IN]
-                      append     = append_sw   ) ! [IN]
+                      append     = append_sw,  & ! [IN]
+                      zarr       = zarr_       ) ! [IN]
 
 
     if ( fid > 0 .and. (.not. fileexisted) ) then ! do below only once when file is created
@@ -1002,7 +1082,11 @@ contains
     ! If this enddef is called the first time, write axis variables
     if ( .NOT. File_axes_written(fid) ) then
 
-       if ( FILE_get_AGGREGATE(fid) ) then
+       if ( FILE_get_zarr(fid) ) then
+          start(1) = 1
+          start(2) = ISZ
+          start(3) = JSZ
+       elseif ( FILE_get_AGGREGATE(fid) ) then
           start(1) = 1
           start(2) = ISGA
           start(3) = JSGA
@@ -1281,7 +1365,61 @@ contains
 
     LOG_INFO("FILE_CARTESC_read_var_1D",'(1x,2A)') 'Read from file (1D), name : ', trim(varname)
 
-    if ( FILE_get_aggregate(fid) ) then
+    if ( FILE_get_zarr(fid) ) then
+       ! a store of the whole domain without halos (CX and CY with halos)
+       start(1) = 1
+       if    ( dim_type == 'Z' ) then
+          vsize = KA
+          dim1_S = KS
+          dim1_E = KE
+       elseif( dim_type == 'OZ' ) then
+          vsize = OKA
+          dim1_S = OKS
+          dim1_E = OKE
+       elseif( dim_type == 'LZ' ) then
+          vsize = LKA
+          dim1_S = LKS
+          dim1_E = LKE
+       elseif( dim_type == 'UZ' ) then
+          vsize = UKA
+          dim1_S = UKS
+          dim1_E = UKE
+       elseif( dim_type == 'X' ) then
+          vsize = IA
+          dim1_S = IS
+          dim1_E = IE
+          start(1) = ISZ
+       elseif( dim_type == 'CX' ) then
+          vsize = IA
+          dim1_S = 1
+          dim1_E = IA
+          start(1) = IS_inG - IHALO
+       elseif( dim_type == 'Y' ) then
+          vsize = JA
+          dim1_S = JS
+          dim1_E = JE
+          start(1) = JSZ
+       elseif( dim_type == 'CY' ) then
+          vsize = JA
+          dim1_S = 1
+          dim1_E = JA
+          start(1) = JS_inG - JHALO
+       else
+          LOG_ERROR("FILE_CARTESC_read_var_1D",*) 'unsupported dimension type. Check! dim_type:', trim(dim_type), ', item:',trim(varname)
+          call PRC_abort
+       endif
+
+       if ( size(var) .ne. vsize ) then
+          LOG_ERROR("FILE_CARTESC_read_var_1D",*) 'size of var is invalid: ', trim(varname), size(var), vsize
+          call PRC_abort
+       end if
+       count(1) = dim1_E - dim1_S + 1
+       if ( dim_type == 'Z' .or. dim_type == 'OZ' .or. dim_type == 'LZ' .or. dim_type == 'UZ' ) &
+          call check_zarr_levels( fid, varname, count(1) )
+       call FILE_Read( fid, varname, var(dim1_S:dim1_E),                      & ! (in)
+                       step=step, allow_missing=allow_missing, start=start, count=count ) ! (in)
+
+    elseif ( FILE_get_aggregate(fid) ) then
        ! read data and halos into the local buffer
        if    ( dim_type == 'Z' ) then
           vsize = KA
@@ -1408,6 +1546,7 @@ contains
     integer, pointer :: start(:), count(:)
     integer :: dim1_S, dim1_E
     integer :: dim2_S, dim2_E
+    integer :: zstart(2), zcount(2) ! Zarr store
     !---------------------------------------------------------------------------
 
     if ( .not. FILE_opened(fid) ) return
@@ -1416,7 +1555,37 @@ contains
 
     LOG_INFO("FILE_CARTESC_read_var_2D",'(1x,2A)') 'Read from file (2D), name : ', trim(varname)
 
-    if ( FILE_get_AGGREGATE(fid) ) then
+    if ( FILE_get_zarr(fid) ) then
+       ! a store of the whole domain without halos: the interior of this process (the caller fills the halos)
+       if    ( dim_type == 'XY' ) then
+          vsize = IA * JA
+          dim1_S = IS
+          dim1_E = IE
+          dim2_S = JS
+          dim2_E = JE
+          zstart(:) = (/ ISZ, JSZ /)
+       elseif( dim_type == 'ZX' ) then
+          vsize = KA * IA
+          dim1_S = KS
+          dim1_E = KE
+          dim2_S = IS
+          dim2_E = IE
+          zstart(:) = (/ 1, ISZ /)
+       else
+          LOG_ERROR("FILE_CARTESC_read_var_2D",*) 'unsupported dimension type. Check! dim_type:', trim(dim_type), ', item:',trim(varname)
+          call PRC_abort
+       endif
+
+       if ( size(var) .ne. vsize ) then
+          LOG_ERROR("FILE_CARTESC_read_var_2D",*) 'size of var is invalid: ', trim(varname), size(var), vsize
+          call PRC_abort
+       end if
+       zcount(:) = (/ dim1_E - dim1_S + 1, dim2_E - dim2_S + 1 /)
+       if ( dim_type == 'ZX' ) call check_zarr_levels( fid, varname, zcount(1) )
+       call FILE_Read( fid, varname, var(dim1_S:dim1_E,dim2_S:dim2_E),             & ! (in)
+                       step=step, allow_missing=allow_missing, start=zstart, count=zcount ) ! (in)
+
+    elseif ( FILE_get_AGGREGATE(fid) ) then
 
        ! read data and halos into the local buffer
        if    ( dim_type == 'XY' ) then
@@ -1512,6 +1681,7 @@ contains
     integer :: dim1_S, dim1_E
     integer :: dim2_S, dim2_E
     integer :: dim3_S, dim3_E
+    integer :: zstart(3), zcount(3) ! Zarr store
     !---------------------------------------------------------------------------
 
     if ( .not. FILE_opened(fid) ) return
@@ -1520,7 +1690,47 @@ contains
 
     LOG_INFO("FILE_CARTESC_read_var_3D",'(1x,2A)') 'Read from file (3D), name : ', trim(varname)
 
-    if ( FILE_get_AGGREGATE(fid) ) then
+    if ( FILE_get_zarr(fid) ) then
+       ! a store of the whole domain without halos: the interior of this process (the caller fills the halos)
+       if(      dim_type == 'ZXY'  &
+           .or. dim_type == 'ZXHY' &
+           .or. dim_type == 'ZXYH' ) then
+          vsize = KA * IA * JA
+          dim1_S = KS
+          dim1_E = KE
+       elseif( dim_type == 'ZHXY' ) then
+          vsize = KA * IA * JA
+          dim1_S = KSB2
+          dim1_E = KE
+       elseif( dim_type == 'OXY' ) then
+          vsize = OKA * OIA * OJA
+          dim1_S = OKS
+          dim1_E = OKE
+       elseif( dim_type == 'LXY' ) then
+          vsize = LKA * LIA * LJA
+          dim1_S = LKS
+          dim1_E = LKE
+       elseif( dim_type == 'UXY' ) then
+          vsize = UKA * UIA * UJA
+          dim1_S = UKS
+          dim1_E = UKE
+       else
+          LOG_ERROR("FILE_CARTESC_read_var_3D",*) 'unsupported dimension type for a Zarr store. Check! dim_type:', &
+                                                  trim(dim_type), ', item:',trim(varname)
+          call PRC_abort
+       endif
+
+       if ( size(var) .ne. vsize ) then
+          LOG_ERROR("FILE_CARTESC_read_var_3D",*) 'size of var is invalid: ', trim(varname), size(var), vsize
+          call PRC_abort
+       end if
+       zstart(:) = (/ 1, ISZ, JSZ /)
+       zcount(:) = (/ dim1_E - dim1_S + 1, IMAX, JMAX /)
+       call check_zarr_levels( fid, varname, zcount(1) )
+       call FILE_Read( fid, varname, var(dim1_S:dim1_E,IS:IE,JS:JE),               & ! (in)
+                       step=step, allow_missing=allow_missing, start=zstart, count=zcount ) ! (in)
+
+    elseif ( FILE_get_AGGREGATE(fid) ) then
 
        ! read data and halos into the local buffer
        ! Because KHALO is not saved in files, we use mpi derived datatypes to
@@ -1695,6 +1905,11 @@ contains
     !---------------------------------------------------------------------------
 
     if ( .not. FILE_opened(fid) ) return
+
+    if ( FILE_get_zarr(fid) ) then
+       LOG_ERROR("FILE_CARTESC_read_var_4D",*) 'time series are not read from Zarr stores: ', trim(varname)
+       call PRC_abort
+    end if
 
     call PROF_rapstart('FILE_I_NetCDF', 2, disable_barrier = FILE_single(fid) )
 
@@ -2438,7 +2653,12 @@ contains
        set_dim = .true.
     end if
 
-    if ( FILE_get_AGGREGATE(fid) ) then
+    if ( FILE_get_zarr(fid) ) then ! the whole domain without halos; CX etc. of the whole domain with halos
+       iall  = IAG
+       jall  = JAG
+       isize = IMAXG
+       jsize = JMAXG
+    elseif ( FILE_get_AGGREGATE(fid) ) then
        iall  = IAG
        jall  = JAG
        isize = IAG
@@ -2665,7 +2885,40 @@ contains
        end if
     endif
 
-    if ( FILE_get_AGGREGATE(fid) ) then
+    if ( FILE_get_zarr(fid) ) then
+       call FILE_Set_Attribute( fid, "x" , "size_global" , (/ IMAXG /) )
+       call FILE_Set_Attribute( fid, "x" , "start_global", (/ 1     /) )
+       call FILE_Set_Attribute( fid, "x" , "halo_global" , (/ 0, 0 /) )
+       call FILE_Set_Attribute( fid, "x" , "halo_local"  , (/ 0, 0 /) )
+
+       call FILE_Set_Attribute( fid, "xh", "size_global" , (/ IMAXG /) )
+       call FILE_Set_Attribute( fid, "xh", "start_global", (/ 1     /) )
+       call FILE_Set_Attribute( fid, "xh", "halo_global" , (/ 0, 0 /) )
+       call FILE_Set_Attribute( fid, "xh", "halo_local"  , (/ 0, 0 /) )
+
+       call FILE_Set_Attribute( fid, "y" , "size_global" , (/ JMAXG /) )
+       call FILE_Set_Attribute( fid, "y" , "start_global", (/ 1     /) )
+       call FILE_Set_Attribute( fid, "y" , "halo_global" , (/ 0, 0 /) )
+       call FILE_Set_Attribute( fid, "y" , "halo_local"  , (/ 0, 0 /) )
+
+       call FILE_Set_Attribute( fid, "yh", "size_global" , (/ JMAXG /) )
+       call FILE_Set_Attribute( fid, "yh", "start_global", (/ 1     /) )
+       call FILE_Set_Attribute( fid, "yh", "halo_global" , (/ 0, 0 /) )
+       call FILE_Set_Attribute( fid, "yh", "halo_local"  , (/ 0, 0 /) )
+
+
+       if ( hasZ ) then
+          call FILE_Set_Attribute( fid, "z" , "size_global" , FILE_CARTESC_AXIS_info(5)%size_global (:) )
+          call FILE_Set_Attribute( fid, "z" , "start_global", FILE_CARTESC_AXIS_info(5)%start_global(:) )
+          call FILE_Set_Attribute( fid, "z" , "halo_global" , FILE_CARTESC_AXIS_info(5)%halo_global (:) )
+          call FILE_Set_Attribute( fid, "z" , "halo_local"  , FILE_CARTESC_AXIS_info(5)%halo_local  (:) )
+
+          call FILE_Set_Attribute( fid, "zh", "size_global" , FILE_CARTESC_AXIS_info(6)%size_global (:) )
+          call FILE_Set_Attribute( fid, "zh", "start_global", FILE_CARTESC_AXIS_info(6)%start_global(:) )
+          call FILE_Set_Attribute( fid, "zh", "halo_global" , FILE_CARTESC_AXIS_info(6)%halo_global (:) )
+          call FILE_Set_Attribute( fid, "zh", "halo_local"  , FILE_CARTESC_AXIS_info(6)%halo_local  (:) )
+       end if
+    elseif ( FILE_get_AGGREGATE(fid) ) then
        call FILE_Set_Attribute( fid, "x" , "size_global" , (/ IAG /) )
        call FILE_Set_Attribute( fid, "x" , "start_global", (/ 1   /) )
        call FILE_Set_Attribute( fid, "x" , "halo_global" , (/ IHALO, IHALO /) )
@@ -2722,8 +2975,10 @@ contains
     call FILE_Set_Attribute( fid, "xh", "periodic"    , FILE_CARTESC_AXIS_info(2)%periodic        )
     call FILE_Set_Attribute( fid, "y" , "periodic"    , FILE_CARTESC_AXIS_info(3)%periodic        )
     call FILE_Set_Attribute( fid, "yh", "periodic"    , FILE_CARTESC_AXIS_info(4)%periodic        )
-    call FILE_Set_Attribute( fid, "z" , "periodic"    , FILE_CARTESC_AXIS_info(5)%periodic        )
-    call FILE_Set_Attribute( fid, "zh", "periodic"    , FILE_CARTESC_AXIS_info(6)%periodic        )
+    if ( hasZ .or. .not. FILE_get_zarr(fid) ) then ! a store has no z without z coordinates
+       call FILE_Set_Attribute( fid, "z" , "periodic"    , FILE_CARTESC_AXIS_info(5)%periodic        )
+       call FILE_Set_Attribute( fid, "zh", "periodic"    , FILE_CARTESC_AXIS_info(6)%periodic        )
+    end if
 
     ! map projection info
 
@@ -3096,7 +3351,7 @@ contains
        start_(1) = 1
        start_(2) = start(2)
 
-       if ( FILE_get_aggregate(fid) ) then
+       if ( FILE_get_aggregate(fid) .and. .not. FILE_get_zarr(fid) ) then
           call FILE_Write_Axis( fid, 'x' ,  ATMOS_GRID_CARTESC_CX(ISB2:IEB2),  start(2:2) )
           do i = ISB2, IEB2
              x_bnds(1,i) = ATMOS_GRID_CARTESC_FX(i-1)
@@ -3143,7 +3398,7 @@ contains
        start_(1) = 1
        start_(2) = start(3)
 
-       if ( FILE_get_aggregate(fid) ) then
+       if ( FILE_get_aggregate(fid) .and. .not. FILE_get_zarr(fid) ) then
           call FILE_Write_Axis( fid, 'y' ,  ATMOS_GRID_CARTESC_CY(JSB2:JEB2),  start(3:3) )
           do j = JSB2, JEB2
              y_bnds(1,j) = ATMOS_GRID_CARTESC_FY(j-1)
@@ -3176,7 +3431,7 @@ contains
              yh_bnds(1,j) = ATMOS_GRID_CARTESC_CY(j  )
              yh_bnds(2,j) = ATMOS_GRID_CARTESC_CY(j+1)
           end do
-          yh_bnds(1,JEB) = ATMOS_GRID_CARTESC_CY(JEB2)
+          yh_bnds(1,JEB) = ATMOS_GRID_CARTESC_CY(JEB)
           if ( JEB == JA ) then
              yh_bnds(2,JEB) = ATMOS_GRID_CARTESC_FY(JEB)
           else
@@ -3265,27 +3520,29 @@ contains
        call FILE_Write_Axis( fid, 'FBFY', ATMOS_GRID_CARTESC_FBFY(:) )
     endif
 
-    call FILE_Write_Axis( fid, 'CZG',   ATMOS_GRID_CARTESC_CZG  (:) )
-    call FILE_Write_Axis( fid, 'CXG',   ATMOS_GRID_CARTESC_CXG  (:) )
-    call FILE_Write_Axis( fid, 'CYG',   ATMOS_GRID_CARTESC_CYG  (:) )
-    call FILE_Write_Axis( fid, 'FZG',   ATMOS_GRID_CARTESC_FZG  (:) )
-    call FILE_Write_Axis( fid, 'FXG',   ATMOS_GRID_CARTESC_FXG  (:) )
-    call FILE_Write_Axis( fid, 'FYG',   ATMOS_GRID_CARTESC_FYG  (:) )
-    call FILE_Write_Axis( fid, 'CDZG',  ATMOS_GRID_CARTESC_CDZG (:) )
-    call FILE_Write_Axis( fid, 'CDXG',  ATMOS_GRID_CARTESC_CDXG (:) )
-    call FILE_Write_Axis( fid, 'CDYG',  ATMOS_GRID_CARTESC_CDYG (:) )
-    call FILE_Write_Axis( fid, 'FDZG',                     FDZG (:) )
-    call FILE_Write_Axis( fid, 'FDXG',                     FDXG (:) )
-    call FILE_Write_Axis( fid, 'FDYG',                     FDYG (:) )
-    call FILE_Write_Axis( fid, 'CBFZG', ATMOS_GRID_CARTESC_CBFZG(:) )
-    call FILE_Write_Axis( fid, 'CBFXG', ATMOS_GRID_CARTESC_CBFXG(:) )
-    call FILE_Write_Axis( fid, 'CBFYG', ATMOS_GRID_CARTESC_CBFYG(:) )
-    call FILE_Write_Axis( fid, 'FBFZG', ATMOS_GRID_CARTESC_FBFZG(:) )
-    call FILE_Write_Axis( fid, 'FBFXG', ATMOS_GRID_CARTESC_FBFXG(:) )
-    call FILE_Write_Axis( fid, 'FBFYG', ATMOS_GRID_CARTESC_FBFYG(:) )
+    if ( PRC_IsMaster .or. .not. FILE_get_zarr(fid) ) then ! a store: one writer of the shared arrays
+       call FILE_Write_Axis( fid, 'CZG',   ATMOS_GRID_CARTESC_CZG  (:) )
+       call FILE_Write_Axis( fid, 'CXG',   ATMOS_GRID_CARTESC_CXG  (:) )
+       call FILE_Write_Axis( fid, 'CYG',   ATMOS_GRID_CARTESC_CYG  (:) )
+       call FILE_Write_Axis( fid, 'FZG',   ATMOS_GRID_CARTESC_FZG  (:) )
+       call FILE_Write_Axis( fid, 'FXG',   ATMOS_GRID_CARTESC_FXG  (:) )
+       call FILE_Write_Axis( fid, 'FYG',   ATMOS_GRID_CARTESC_FYG  (:) )
+       call FILE_Write_Axis( fid, 'CDZG',  ATMOS_GRID_CARTESC_CDZG (:) )
+       call FILE_Write_Axis( fid, 'CDXG',  ATMOS_GRID_CARTESC_CDXG (:) )
+       call FILE_Write_Axis( fid, 'CDYG',  ATMOS_GRID_CARTESC_CDYG (:) )
+       call FILE_Write_Axis( fid, 'FDZG',                     FDZG (:) )
+       call FILE_Write_Axis( fid, 'FDXG',                     FDXG (:) )
+       call FILE_Write_Axis( fid, 'FDYG',                     FDYG (:) )
+       call FILE_Write_Axis( fid, 'CBFZG', ATMOS_GRID_CARTESC_CBFZG(:) )
+       call FILE_Write_Axis( fid, 'CBFXG', ATMOS_GRID_CARTESC_CBFXG(:) )
+       call FILE_Write_Axis( fid, 'CBFYG', ATMOS_GRID_CARTESC_CBFYG(:) )
+       call FILE_Write_Axis( fid, 'FBFZG', ATMOS_GRID_CARTESC_FBFZG(:) )
+       call FILE_Write_Axis( fid, 'FBFXG', ATMOS_GRID_CARTESC_FBFXG(:) )
+       call FILE_Write_Axis( fid, 'FBFYG', ATMOS_GRID_CARTESC_FBFYG(:) )
+    end if
 
     ! associate coordinates
-    if ( FILE_get_AGGREGATE(fid) ) then
+    if ( FILE_get_AGGREGATE(fid) .and. .not. FILE_get_zarr(fid) ) then
        call FILE_Write_AssociatedCoordinate( fid, 'lon'   , AXIS_LON  (:,:), start(2:3) )
        call FILE_Write_AssociatedCoordinate( fid, 'lon_uy', AXIS_LONUY(:,:), start(2:3) )
        call FILE_Write_AssociatedCoordinate( fid, 'lon_xv', AXIS_LONXV(:,:), start(2:3) )
@@ -3661,6 +3918,18 @@ contains
        call PRC_abort
     endif
 
+    if ( FILE_get_zarr(fid) ) then ! the whole domain without halos
+       if ( dim_type == 'X' ) then
+          dim1_S   = IS
+          dim1_E   = IE
+          start(1) = ISZ
+       elseif ( dim_type == 'Y' ) then
+          dim1_S   = JS
+          dim1_E   = JE
+          start(1) = JSZ
+       end if
+    end if
+
     if( exec ) call FILE_Write( vid, var(dim1_S:dim1_E),          & ! [IN]
                                 NOWDAYSEC, NOWDAYSEC, start=start ) ! [IN]
 
@@ -3762,6 +4031,21 @@ contains
        LOG_ERROR("FILE_CARTESC_write_var_2D",*) 'unsupported dimension type. Check! dim_type:', trim(dim_type), ', item:',trim(varname)
        call PRC_abort
     endif
+
+    if ( FILE_get_zarr(fid) ) then ! the whole domain without halos
+       if ( dim_type == 'ZX' ) then
+          dim2_S   = IS
+          dim2_E   = IE
+          start(2) = ISZ
+       else
+          dim1_S   = IS
+          dim1_E   = IE
+          dim2_S   = JS
+          dim2_E   = JE
+          start(1) = ISZ
+          start(2) = JSZ
+       end if
+    end if
 
     if ( exec ) then
        if ( fill_halo_ ) then ! fill halo cells with RMISS
@@ -3913,6 +4197,15 @@ contains
        dim3_E   = JEB
     endif
 
+    if ( FILE_get_zarr(fid) ) then ! the whole domain without halos
+       dim2_S   = IS
+       dim2_E   = IE
+       dim3_S   = JS
+       dim3_E   = JE
+       start(2) = ISZ
+       start(3) = JSZ
+    end if
+
     if ( fill_halo_ ) then
        !$omp parallel do
        do j = JS, JE
@@ -4023,6 +4316,12 @@ contains
     !---------------------------------------------------------------------------
 
     if ( .not. FILE_opened(fid) ) return
+
+    if ( FILE_get_zarr(fid) ) then
+       LOG_ERROR("FILE_CARTESC_write_var_3D_t",*) 'time series are not written to Zarr stores: ', trim(varname), &
+                                          '; set FILE_CARTESC_FORMAT = NETCDF'
+       call PRC_abort
+    end if
 
     call PROF_rapstart('FILE_O_NetCDF', 2, disable_barrier = FILE_single(fid) )
 
@@ -4207,6 +4506,12 @@ contains
     !---------------------------------------------------------------------------
 
     if ( .not. FILE_opened(fid) ) return
+
+    if ( FILE_get_zarr(fid) ) then
+       LOG_ERROR("FILE_CARTESC_write_var_4D",*) 'time series are not written to Zarr stores: ', trim(varname), &
+                                          '; set FILE_CARTESC_FORMAT = NETCDF'
+       call PRC_abort
+    end if
 
     call PROF_rapstart('FILE_O_NetCDF', 2, disable_barrier = FILE_single(fid) )
 
@@ -4969,5 +5274,142 @@ contains
 
     return
   end subroutine Free_Derived_Datatype
+
+  !-----------------------------------------------------------------------------
+  !> whether the files are written as Zarr stores (FILE_CARTESC_FORMAT = 'ZARR'); the restart files of
+  !> the super-droplets and their random numbers follow it
+  function FILE_CARTESC_zarr() result(zarr)
+    implicit none
+    logical :: zarr
+    !---------------------------------------------------------------------------
+
+    zarr = ( FILE_CARTESC_FORMAT == 'ZARR' )
+
+    return
+  end function FILE_CARTESC_zarr
+
+  !-----------------------------------------------------------------------------
+  !> whether to read the Zarr store <basename>.zarr instead of the NetCDF file ncfile of this process:
+  !> the store if it exists; if the NetCDF files of all processes exist too, the format of
+  !> FILE_CARTESC_FORMAT (collective: called by all processes)
+  function FILE_CARTESC_input_zarr( basename, ncfile ) result(zarr)
+    use mpi
+    use scale_prc, only: &
+       PRC_LOCAL_COMM_WORLD, &
+       PRC_abort
+    use scale_file, only: &
+       FILE_zarr_exists
+    implicit none
+    character(len=*), intent(in) :: basename
+    character(len=*), intent(in) :: ncfile
+    logical :: zarr
+
+    logical :: nc, nc_all, zarr_any, zarr_all
+    integer :: ierr
+    !---------------------------------------------------------------------------
+
+    ! one store for all processes: every process must see it; the NetCDF files count only if every
+    ! process has its own, so that all processes choose the same
+    zarr = FILE_zarr_exists( basename )
+    inquire( file=trim(ncfile), exist=nc )
+    if ( index(ncfile, '.zarr', back=.true.) > 0 .and. index(ncfile, '.zarr', back=.true.) == len_trim(ncfile)-4 ) &
+       nc = .false. ! the store itself
+    call MPI_Allreduce( zarr, zarr_any, 1, MPI_LOGICAL, MPI_LOR,  PRC_LOCAL_COMM_WORLD, ierr )
+    call MPI_Allreduce( zarr, zarr_all, 1, MPI_LOGICAL, MPI_LAND, PRC_LOCAL_COMM_WORLD, ierr )
+    call MPI_Allreduce( nc,   nc_all,   1, MPI_LOGICAL, MPI_LAND, PRC_LOCAL_COMM_WORLD, ierr )
+    if ( zarr_any .and. nc_all ) then ! the NetCDF files of all processes and a store: the format of FILE_CARTESC_FORMAT
+       zarr = ( FILE_CARTESC_FORMAT == 'ZARR' )
+       LOG_INFO("FILE_CARTESC_input_zarr",*) 'both ', trim(basename), '.zarr and ', trim(ncfile), &
+                                             ' exist: reading the ', trim(FILE_CARTESC_FORMAT), ' input (FILE_CARTESC_FORMAT)'
+       if ( .not. zarr ) return
+    end if
+    if ( zarr_any .and. .not. zarr_all ) then
+       LOG_ERROR("FILE_CARTESC_input_zarr",*) 'some processes do not see the store ', trim(basename), '.zarr'
+       call PRC_abort
+    end if
+
+    return
+  end function FILE_CARTESC_input_zarr
+
+  !-----------------------------------------------------------------------------
+  !> the grid of a store opened for reading must be the grid of this run (each process reads its part)
+  subroutine check_zarr_grid( fid, basename )
+    use scale_prc, only: &
+       PRC_abort
+    use scale_file, only: &
+       FILE_get_attribute
+    implicit none
+    integer,          intent(in) :: fid
+    character(len=*), intent(in) :: basename
+
+    integer :: buf(1)
+    logical :: existed
+    !---------------------------------------------------------------------------
+
+    call FILE_get_attribute( fid, "global", "scale_atmos_grid_cartesC_index_imaxg", buf, existed=existed )
+    if ( existed .and. buf(1) /= IMAXG ) call fail( 'IMAXG', buf(1), IMAXG )
+    call FILE_get_attribute( fid, "global", "scale_atmos_grid_cartesC_index_jmaxg", buf, existed=existed )
+    if ( existed .and. buf(1) /= JMAXG ) call fail( 'JMAXG', buf(1), JMAXG )
+    ! the vertical levels: of each variable when it is read (check_zarr_levels), since a store has the axes of
+    ! all components of the run that wrote it
+
+    return
+  contains
+    subroutine fail( name, stored, this )
+      character(len=*), intent(in) :: name
+      integer,          intent(in) :: stored, this
+      LOG_ERROR("FILE_CARTESC_open",*) trim(basename), '.zarr: ', name, ' of the store ', stored, ' differs from this run ', this
+      call PRC_abort
+    end subroutine fail
+  end subroutine check_zarr_grid
+
+  !-----------------------------------------------------------------------------
+  !> the levels (first dimension) of a variable of a store opened for reading must be those of this run
+  subroutine check_zarr_levels( fid, varname, n )
+    use scale_prc, only: &
+       PRC_abort
+    use scale_file, only: &
+       FILE_zarr_inq_var
+    implicit none
+    integer,          intent(in) :: fid
+    character(len=*), intent(in) :: varname
+    integer,          intent(in) :: n
+
+    integer :: dtype, nd, shp(4)
+    logical :: found
+    !---------------------------------------------------------------------------
+
+    call FILE_zarr_inq_var( fid, varname, dtype, nd, shp, found )
+    if ( found .and. shp(1) /= n ) then ! a missing variable is left to FILE_read (allow_missing)
+       LOG_ERROR("FILE_CARTESC_read",*) 'the store has ', shp(1), ' levels of ', trim(varname), ', this run ', n
+       call PRC_abort
+    end if
+
+    return
+  end subroutine check_zarr_levels
+
+  !-----------------------------------------------------------------------------
+  !> a Zarr store holds the domain without halos, which the readers fill by communication: the lateral
+  !> boundaries must be periodic, and the processes not divided vertically
+  subroutine check_zarr( basename )
+    use scale_prc, only: &
+       PRC_abort
+    use scale_prc_cartesC, only: &
+       PRC_NUM_Z,      &
+       PRC_PERIODIC_X, &
+       PRC_PERIODIC_Y
+    implicit none
+
+    character(len=*), intent(in) :: basename
+    !---------------------------------------------------------------------------
+
+    if ( .not. ( PRC_PERIODIC_X .and. PRC_PERIODIC_Y ) .or. PRC_NUM_Z > 1 ) then
+       LOG_ERROR("FILE_CARTESC",*) 'Zarr stores (', trim(basename), '.zarr) need periodic lateral boundaries ', &
+                                   'and PRC_NUM_Z = 1; use NetCDF files (FILE_CARTESC_FORMAT = NETCDF)'
+       call PRC_abort
+    end if
+
+    return
+  end subroutine check_zarr
 
 end module scale_file_cartesC

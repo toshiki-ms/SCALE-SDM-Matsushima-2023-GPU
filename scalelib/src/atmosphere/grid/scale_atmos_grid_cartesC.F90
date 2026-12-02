@@ -349,23 +349,108 @@ contains
   subroutine ATMOS_GRID_CARTESC_read( &
        basename, aggregate )
     use scale_file, only: &
-       FILE_open, &
+       FILE_open_grid,     &
+       FILE_zarr_inq_var,  &
+       FILE_get_attribute, &
        FILE_read
     use scale_prc, only: &
-       PRC_myrank
+       PRC_myrank, &
+       PRC_abort
+    use scale_prc_cartesC, only: &
+       PRC_2Drank
     implicit none
 
     character(len=*), intent(in) :: basename
     logical, intent(in), optional :: aggregate
 
     integer :: fid
+    logical :: zarr
+    integer :: i, j, ii, jj
 
-    real(RP) :: FDXG(0:IAG), FDYG(0:JAG)
+    real(RP) :: FDZG(0:KAG), FDXG(0:IAG), FDYG(0:JAG)
     real(RP) :: FDX(0:IA), FDY(0:JA)
     !---------------------------------------------------------------------------
 
 
-    call FILE_open( basename, fid, rankid=PRC_myrank, aggregate=aggregate )
+    call FILE_open_grid( basename, fid, zarr, rankid=PRC_myrank, aggregate=aggregate )
+
+    if ( zarr ) then ! the grid of the whole domain: this process takes its part as ATMOS_GRID_CARTESC_generate
+       call check_index( 'imaxg', IMAXG )
+       call check_index( 'jmaxg', JMAXG )
+       call check_index( 'kmaxg', KMAX  )
+       call check_index( 'ihalo', IHALO )
+       call check_index( 'jhalo', JHALO )
+       call check_index( 'khalo', KHALO )
+       call check_length( 'CZ',  KA  )
+       call check_length( 'CXG', IAG )
+       call check_length( 'CYG', JAG )
+
+       call FILE_read( fid, 'CZ',   ATMOS_GRID_CARTESC_CZ  (:) )
+       call FILE_read( fid, 'FZ',   ATMOS_GRID_CARTESC_FZ  (:) )
+       call FILE_read( fid, 'CDZ',  ATMOS_GRID_CARTESC_CDZ (:) )
+       call FILE_read( fid, 'FDZ',  ATMOS_GRID_CARTESC_FDZ (:) )
+       call FILE_read( fid, 'CBFZ', ATMOS_GRID_CARTESC_CBFZ(:) )
+       call FILE_read( fid, 'FBFZ', ATMOS_GRID_CARTESC_FBFZ(:) )
+       ATMOS_GRID_CARTESC_RCDZ(:) = 1.0_RP / ATMOS_GRID_CARTESC_CDZ(:)
+       ATMOS_GRID_CARTESC_RFDZ(:) = 1.0_RP / ATMOS_GRID_CARTESC_FDZ(:)
+       call read_zg
+
+       call FILE_read( fid, 'CXG',   ATMOS_GRID_CARTESC_CXG  (:) )
+       call FILE_read( fid, 'CYG',   ATMOS_GRID_CARTESC_CYG  (:) )
+       call FILE_read( fid, 'FXG',   ATMOS_GRID_CARTESC_FXG  (:) )
+       call FILE_read( fid, 'FYG',   ATMOS_GRID_CARTESC_FYG  (:) )
+       call FILE_read( fid, 'CDXG',  ATMOS_GRID_CARTESC_CDXG (:) )
+       call FILE_read( fid, 'CDYG',  ATMOS_GRID_CARTESC_CDYG (:) )
+       call FILE_read( fid, 'FDXG',                    FDXG  (:) )
+       call FILE_read( fid, 'FDYG',                    FDYG  (:) )
+       call FILE_read( fid, 'CBFXG', ATMOS_GRID_CARTESC_CBFXG(:) )
+       call FILE_read( fid, 'CBFYG', ATMOS_GRID_CARTESC_CBFYG(:) )
+       call FILE_read( fid, 'FBFXG', ATMOS_GRID_CARTESC_FBFXG(:) )
+       call FILE_read( fid, 'FBFYG', ATMOS_GRID_CARTESC_FBFYG(:) )
+       ATMOS_GRID_CARTESC_FDXG(:) = FDXG(1:IAG-1)
+       ATMOS_GRID_CARTESC_FDYG(:) = FDYG(1:JAG-1)
+
+       do i = 0, IA
+          ii = i + PRC_2Drank(PRC_myrank,1) * IMAX
+          ATMOS_GRID_CARTESC_FX  (i) = ATMOS_GRID_CARTESC_FXG  (ii)
+          ATMOS_GRID_CARTESC_FBFX(i) = ATMOS_GRID_CARTESC_FBFXG(ii)
+       enddo
+       do i = 1, IA
+          ii = i + PRC_2Drank(PRC_myrank,1) * IMAX
+          ATMOS_GRID_CARTESC_CX  (i) = ATMOS_GRID_CARTESC_CXG  (ii)
+          ATMOS_GRID_CARTESC_CBFX(i) = ATMOS_GRID_CARTESC_CBFXG(ii)
+          ATMOS_GRID_CARTESC_CDX (i) = ATMOS_GRID_CARTESC_CDXG (ii)  ! the stored metrics (also of a REAL4 store)
+          ATMOS_GRID_CARTESC_RCDX(i) = 1.0_RP / ATMOS_GRID_CARTESC_CDX(i)
+       enddo
+       do i = 1, IA-1
+          ii = i + PRC_2Drank(PRC_myrank,1) * IMAX
+          ATMOS_GRID_CARTESC_FDX (i) = FDXG(ii)
+          ATMOS_GRID_CARTESC_RFDX(i) = 1.0_RP / ATMOS_GRID_CARTESC_FDX(i)
+       enddo
+
+       do j = 0, JA
+          jj = j + PRC_2Drank(PRC_myrank,2) * JMAX
+          ATMOS_GRID_CARTESC_FY  (j) = ATMOS_GRID_CARTESC_FYG  (jj)
+          ATMOS_GRID_CARTESC_FBFY(j) = ATMOS_GRID_CARTESC_FBFYG(jj)
+       enddo
+       do j = 1, JA
+          jj = j + PRC_2Drank(PRC_myrank,2) * JMAX
+          ATMOS_GRID_CARTESC_CY  (j) = ATMOS_GRID_CARTESC_CYG  (jj)
+          ATMOS_GRID_CARTESC_CBFY(j) = ATMOS_GRID_CARTESC_CBFYG(jj)
+          ATMOS_GRID_CARTESC_CDY (j) = ATMOS_GRID_CARTESC_CDYG (jj)
+          ATMOS_GRID_CARTESC_RCDY(j) = 1.0_RP / ATMOS_GRID_CARTESC_CDY(j)
+       enddo
+       do j = 1, JA-1
+          jj = j + PRC_2Drank(PRC_myrank,2) * JMAX
+          ATMOS_GRID_CARTESC_FDY (j) = FDYG(jj)
+          ATMOS_GRID_CARTESC_RFDY(j) = 1.0_RP / ATMOS_GRID_CARTESC_FDY(j)
+       enddo
+
+       ATMOS_GRID_CARTESC_DOMAIN_CENTER_X = 0.5_RP * ( ATMOS_GRID_CARTESC_FXG(IHALO) + ATMOS_GRID_CARTESC_FXG(IAG-IHALO) )
+       ATMOS_GRID_CARTESC_DOMAIN_CENTER_Y = 0.5_RP * ( ATMOS_GRID_CARTESC_FYG(JHALO) + ATMOS_GRID_CARTESC_FYG(JAG-JHALO) )
+
+       return
+    end if
 
     call FILE_read( fid, 'CZ', ATMOS_GRID_CARTESC_CZ(:) )
     call FILE_read( fid, 'CX', ATMOS_GRID_CARTESC_CX(:) )
@@ -408,14 +493,57 @@ contains
     call FILE_read( fid, 'CDYG', ATMOS_GRID_CARTESC_CDYG(:) )
     call FILE_read( fid, 'FDXG',                    FDXG(:) )
     call FILE_read( fid, 'FDYG',                    FDYG(:) )
-    ATMOS_GRID_CARTESC_FDXG(:) = FDXG(1:IA-1)
-    ATMOS_GRID_CARTESC_FDYG(:) = FDYG(1:JA-1)
-
+    ATMOS_GRID_CARTESC_FDXG(:) = FDXG(1:IAG-1)
+    ATMOS_GRID_CARTESC_FDYG(:) = FDYG(1:JAG-1)
+    call FILE_read( fid, 'CBFXG', ATMOS_GRID_CARTESC_CBFXG(:) )
+    call FILE_read( fid, 'CBFYG', ATMOS_GRID_CARTESC_CBFYG(:) )
+    call FILE_read( fid, 'FBFXG', ATMOS_GRID_CARTESC_FBFXG(:) )
+    call FILE_read( fid, 'FBFYG', ATMOS_GRID_CARTESC_FBFYG(:) )
+    call read_zg ! the global vertical grid, used by the real grid and the reference state
 
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_X = 0.5_RP * ( ATMOS_GRID_CARTESC_FXG(IHALO) + ATMOS_GRID_CARTESC_FXG(IAG-IHALO) )
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_Y = 0.5_RP * ( ATMOS_GRID_CARTESC_FYG(JHALO) + ATMOS_GRID_CARTESC_FYG(JAG-JHALO) )
 
     return
+
+  contains
+
+    subroutine read_zg
+      call FILE_read( fid, 'CZG',   ATMOS_GRID_CARTESC_CZG  (:) )
+      call FILE_read( fid, 'FZG',   ATMOS_GRID_CARTESC_FZG  (:) )
+      call FILE_read( fid, 'CDZG',  ATMOS_GRID_CARTESC_CDZG (:) )
+      call FILE_read( fid, 'FDZG',                    FDZG  (:) )
+      call FILE_read( fid, 'CBFZG', ATMOS_GRID_CARTESC_CBFZG(:) )
+      call FILE_read( fid, 'FBFZG', ATMOS_GRID_CARTESC_FBFZG(:) )
+      ATMOS_GRID_CARTESC_FDZG(:) = FDZG(1:KAG-1)
+    end subroutine read_zg
+
+    subroutine check_index( name, n )  ! the interior and halo sizes of the grid in the store
+      character(len=*), intent(in) :: name
+      integer,          intent(in) :: n
+      integer :: buf(1)
+      logical :: existed
+      call FILE_get_attribute( fid, 'global', 'scale_atmos_grid_cartesC_index_'//name, buf, existed=existed )
+      if ( .not. existed .or. buf(1) /= n ) then
+         LOG_ERROR("ATMOS_GRID_CARTESC_read",*) 'the grid of the store ', trim(basename), '.zarr is not the grid of this run: ', &
+                                                name, ' ', buf(1), ', this run ', n
+         call PRC_abort
+      end if
+    end subroutine check_index
+
+    subroutine check_length( name, n )
+      character(len=*), intent(in) :: name
+      integer,          intent(in) :: n
+      integer :: dtype, ndims, shape(1)
+      logical :: found
+      call FILE_zarr_inq_var( fid, name, dtype, ndims, shape, found )
+      if ( .not. found .or. ndims /= 1 .or. shape(1) /= n ) then
+         LOG_ERROR("ATMOS_GRID_CARTESC_read",*) 'the grid of the store ', trim(basename), '.zarr is not the grid of this run: ', &
+                                                trim(name), ' has ', shape(1), ' points, this run ', n
+         call PRC_abort
+      end if
+    end subroutine check_length
+
   end subroutine ATMOS_GRID_CARTESC_read
 
   !-----------------------------------------------------------------------------

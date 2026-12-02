@@ -153,19 +153,21 @@ contains
   !> Read land grid
   subroutine LAND_GRID_CARTESC_read
     use scale_file, only: &
-       FILE_open, &
+       FILE_open_grid, &
        FILE_read
     use scale_prc, only: &
        PRC_myrank
     implicit none
 
     integer :: fid
+    logical :: zarr
     !---------------------------------------------------------------------------
 
     LOG_NEWLINE
     LOG_INFO("LAND_GRID_CARTESC_read",*) 'Input land grid file '
 
-    call FILE_open( LAND_GRID_CARTESC_IN_BASENAME, fid, rankid=PRC_myrank, aggregate=LAND_GRID_CARTESC_IN_AGGREGATE )
+    call FILE_open_grid( LAND_GRID_CARTESC_IN_BASENAME, fid, zarr, & ! the store or the NetCDF files
+                         rankid=PRC_myrank, aggregate=LAND_GRID_CARTESC_IN_AGGREGATE )
 
     call FILE_read( fid, 'LCZ',  LAND_GRID_CARTESC_CZ (:) )
     call FILE_read( fid, 'LCDZ', LAND_GRID_CARTESC_CDZ(:) )

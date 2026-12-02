@@ -52,5 +52,20 @@ extern int zarr_write_typed( zfile_t *z, const int vid, const void *data, const 
                              const int *start, const int *count, const int pad );
 extern int zarr_flush( zfile_t *z );
 extern int zarr_close( zfile_t *z, const int abort );
+/* reading (each process on its own) */
+extern int zarr_open( zfile_t **z, const char *fname );
+extern int zarr_get_dim_length( zfile_t *z, const char *dimname, int *len );
+extern int zarr_get_nvars( zfile_t *z, int *nvars );
+extern int zarr_get_varname( zfile_t *z, const int vid, char *name, const int len );
+extern int zarr_get_datainfo( zfile_t *z, datainfo_t *dinfo, const char *varname, const int step,
+                              const int suppress, const int fid );
+extern int zarr_get_step_size( zfile_t *z, const char *varname, int *len );
+extern int zarr_get_attribute( zfile_t *z, const char *vname, const char *key, const int type,
+                               void *value, const int len, const int suppress );
+extern int zarr_read_data( zfile_t *z, void *var, const datainfo_t *dinfo, const int precision,
+                           const int *start, const int *count );
+extern int zarr_read_typed( zfile_t *z, const char *name, void *data, const int oprec, const int ndims,
+                            const int *start, const int *count );
+extern int zarr_inq_var( zfile_t *z, const char *name, int *dtype, int *ndims, int *shape );
 
 #endif

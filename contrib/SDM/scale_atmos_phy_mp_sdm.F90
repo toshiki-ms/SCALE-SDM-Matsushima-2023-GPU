@@ -51,6 +51,7 @@ module scale_atmos_phy_mp_sdm
    public :: ATMOS_PHY_MP_sdm_finalize
    public :: ATMOS_PHY_MP_sdm_tendency
    public :: ATMOS_PHY_MP_sdm_restart_create
+   public :: ATMOS_PHY_MP_sdm_check_slots_zarr
    public :: ATMOS_PHY_MP_sdm_restart_read
 
    public :: ATMOS_PHY_MP_sdm_sd2_2mombulk_of_11category
@@ -757,6 +758,28 @@ contains
 
       return
    end subroutine ATMOS_PHY_MP_sdm_setup
+
+   !-----------------------------------------------------------------------------
+   !> the SD restart store holds the same number of slots for every process: a run that writes the
+   !> SD restart as a store with different numbers (widths rounded differently) stops at the start
+   subroutine ATMOS_PHY_MP_sdm_check_slots_zarr
+      use mpi
+      use scale_prc, only: &
+         PRC_abort, &
+         PRC_LOCAL_COMM_WORLD
+      use scale_file_cartesC, only: &
+         FILE_CARTESC_zarr
+      integer :: smin, smax, ierr
+
+      if( .not. ( flag_restart_out .and. FILE_CARTESC_zarr() ) ) return
+      call MPI_Allreduce( sdnum_s2c, smin, 1, MPI_INTEGER, MPI_MIN, PRC_LOCAL_COMM_WORLD, ierr )
+      call MPI_Allreduce( sdnum_s2c, smax, 1, MPI_INTEGER, MPI_MAX, PRC_LOCAL_COMM_WORLD, ierr )
+      if( smin /= smax ) then
+         LOG_ERROR("ATMOS_PHY_MP_sdm_check_slots_zarr",*) 'SD slots from ', smin, ' to ', smax, ' per process: the Zarr SD ', &
+                                                          'restart needs the same number on every process; set FILE_CARTESC_FORMAT = NETCDF'
+         call PRC_abort
+      endif
+   end subroutine ATMOS_PHY_MP_sdm_check_slots_zarr
 
    subroutine ATMOS_PHY_MP_sdm_finalize
       use m_sdm_boundary, only: &
@@ -4835,15 +4858,20 @@ contains
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_read",*) 'basename: ', trim(SDM_RESTART_IN_BASENAME)
 
       call FILE_aio_wait
+      call PROF_rapstart('MP_SDM_restart_read', 2)
       if( SDM_movement_use_int ) then
          call sdm_restart_read(SDM_RESTART_IN_BASENAME,sdnum_s2c,sdnumasl_s2c,sdqk_s2c,sdqi_s2c,sdqj_s2c,sdn_s2c,sdr_s2c,sdasl_s2c, &
             SDM_FLAG_tracking, sdtrackid_s2c, &
-            aslmw, aslion, aslrho )
+            aslmw, aslion, aslrho, &
+            nb, nbx, nby, nbz, DZ, DX, DY, sst, sen )
       else
          call sdm_restart_read(SDM_RESTART_IN_BASENAME,sdnum_s2c,sdnumasl_s2c,sdrk_s2c,sdri_s2c,sdrj_s2c,sdn_s2c,sdr_s2c,sdasl_s2c, &
             SDM_FLAG_tracking, sdtrackid_s2c, &
-            aslmw, aslion, aslrho )
+            aslmw, aslion, aslrho, &
+            nb, nbx, nby, nbz, DZ, DX, DY, sst, sen )
       endif
+
+      call PROF_rapend  ('MP_SDM_restart_read', 2)
 
       LOG_INFO("ATMOS_PHY_MP_sdm_restart_read",*) 'Closed restart file (ATMOS PHY MP SDM)  '
 
@@ -4885,12 +4913,12 @@ contains
          call sdm_restart_create(basename, sdnum_s2c, sdnumasl_s2c, &
             sdqk_s2c, sdqi_s2c, sdqj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
             SDM_FLAG_tracking, sdtrackid_s2c, &
-            aslmw, aslion, aslrho, nb, DZ, DX, DY, OFFSET_Z, OFFSET_X, OFFSET_Y, sst, sen )
+            aslmw, aslion, aslrho, nb, DZ, DX, DY, OFFSET_Z, OFFSET_X, OFFSET_Y, sst, sen, nbx, nby, nbz )
       else
          call sdm_restart_create(basename, sdnum_s2c, sdnumasl_s2c, &
             sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
             SDM_FLAG_tracking, sdtrackid_s2c, &
-            aslmw, aslion, aslrho, nb, DZ, DX, DY, OFFSET_Z, OFFSET_X, OFFSET_Y, sst, sen )
+            aslmw, aslion, aslrho, nb, DZ, DX, DY, OFFSET_Z, OFFSET_X, OFFSET_Y, sst, sen, nbx, nby, nbz )
       endif
       call PROF_rapend  ('MP_SDM_restart_file', 2)
 
