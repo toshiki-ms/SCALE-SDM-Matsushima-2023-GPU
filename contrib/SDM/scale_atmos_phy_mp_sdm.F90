@@ -120,18 +120,16 @@ module scale_atmos_phy_mp_sdm
    integer, allocatable :: gpu_sst0(:), gpu_sen0(:)                 ! block ranges of the initial layout (restart files)
 #ifdef SCALE_CUDA
    real(RP_MP), allocatable :: gpu_ss(:,:,:), gpu_eq_a(:,:,:), gpu_dtivfdk(:,:,:)  ! condensation coefficients
-   ! SD history queued to the output worker (MP_sdm_gpu_history_job): slots 1:hist_num of the CPU arrays,
-   ! block ranges hist_sst:hist_sen
-   integer :: hist_num = 0
-   real(DP) :: hist_time = 0.0_DP  ! time of that output (the worker may write it after the time has advanced)
-   integer, allocatable :: hist_sst(:), hist_sen(:)
    interface
-      !> fn is called by the output worker of scale_file_netcdf.c after the queued NetCDF calls
-      function file_aio_call_c( fn ) result( error ) bind(C, name='file_aio_call_c')
-        use iso_c_binding, only: c_funptr, c_int
-        type(c_funptr), value :: fn
+      !> job(arg) is called by the output worker of scale_file_netcdf.c after the queued NetCDF calls;
+      !> bytes: the size of its data (counted in the data queued to the worker)
+      function file_aio_job_c( job, arg, bytes ) result( error ) bind(C, name='file_aio_job_c')
+        use iso_c_binding, only: c_funptr, c_ptr, c_size_t, c_int
+        type(c_funptr),    value :: job
+        type(c_ptr),       value :: arg
+        integer(c_size_t), value :: bytes
         integer(c_int) :: error
-      end function file_aio_call_c
+      end function file_aio_job_c
    end interface
 #endif
 
@@ -1385,7 +1383,9 @@ contains
          if( do_puthist ) then
 
             call FILE_HISTORY_put( itemid, 1.0_RP )
-            call FILE_aio_wait
+            ! the SD file uses NetCDF directly: here only after the output worker (the SD history of
+            ! the resident GPU mode is written by the worker itself)
+            if( flag_first_history_output .or. .not. gpu_hydro ) call FILE_aio_wait
 
             if( flag_first_history_output ) then
 
@@ -4216,65 +4216,31 @@ contains
       return
    end subroutine MP_sdm_gpu_to_blocks
 
-   !> SD history in the resident GPU mode: the SDs to write are selected on the device and come to
-   !> slots 1:nsel of the CPU arrays in the order of the CPU block layout (sdm_gpu_history_sds), so
+   !> SD history in the resident GPU mode: the SDs to write are selected on the device and copied into
+   !> pinned host memory (sdm_gpu_history_stage) in the order of the CPU block layout, so that
    !> sdm_history_write writes the same SDs in the same order as from the CPU block layout. The write
-   !> (NetCDF, compression) is queued to the output worker (MP_sdm_gpu_history_job) and overlaps the
-   !> next steps; the CPU arrays are not changed before the next FILE_aio_wait (next SD history,
-   !> restart, close).
+   !> (NetCDF, compression) is queued to the output worker (MP_sdm_gpu_history_job), which waits for
+   !> the copies; the model waits only for the number of SDs.
    subroutine MP_sdm_gpu_history_write
       use iso_c_binding, only: &
-         c_int8_t, c_funloc
+         c_ptr, c_funloc, c_size_t
       use scale_prc, only: &
          PRC_myrank, &
          PRC_abort
-      use m_sdm_common, only: &
-         INVALID
       use scale_time, only: &
          TIME_NOWDAYSEC
-      integer :: counts(nb)
-      integer(c_int8_t), allocatable :: act(:)
-      integer :: nsel, num, n
+      type(c_ptr) :: stage
+      integer :: nsel
       logical :: all
 
       all = .not. SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED
-      allocate( act(merge(sdnum_s2c, 1, all)) )
       !$acc host_data use_device(TEMP1)
-      nsel = sdm_gpu_history_sds( TEMP1, aslion(1), aslmw(1), merge(1, 0, all), nb, nbx, nby, KSBA, ISBA, JSBA, &
-                                  KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, sdnum_s2c, counts,                       &
-                                  sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, act,           &
-                                  sdtrackid_s2c%id, sdtrackid_s2c%irank, sdtrackid_s2c%prank,               &
-                                  merge(1, 0, SDM_FLAG_tracking), PRC_myrank )
+      stage = sdm_gpu_history_stage( TEMP1, aslion(1), aslmw(1), merge(1, 0, all), nb, nbx, nby, KSBA, ISBA, JSBA, &
+                                     KE2-KS2+1, IE2-IS2+1, JE2-JS2+1, merge(1, 0, SDM_FLAG_tracking), PRC_myrank, &
+                                     TIME_NOWDAYSEC, nsel )
       !$acc end host_data
 
-      if( .not. allocated(hist_sst) ) allocate( hist_sst(nb), hist_sen(nb) )
-      num = 0
-      do n = 1, nb
-         hist_sst(n) = num + 1
-         num = num + counts(n)
-         hist_sen(n) = num
-      enddo
-      if( all ) then
-         do n = 1, nsel
-            is_activated(n) = act(n) /= 0
-         enddo
-      else
-         is_activated(1:nsel) = .true.
-      endif
-      ! an empty slot behind them: HISTORY_PARTICLE_write_npb reads the entry after the last one
-      num = nsel
-      if( nsel < sdnum_s2c ) then
-         num = nsel + 1
-         sdrk_s2c(num) = INVALID
-         sdri_s2c(num) = INVALID
-         sdrj_s2c(num) = INVALID
-         sdn_s2c(num) = 0
-         is_activated(num) = .false.
-      endif
-      hist_num = num
-      hist_time = TIME_NOWDAYSEC
-
-      if( file_aio_call_c( c_funloc(MP_sdm_gpu_history_job) ) /= 0 ) then
+      if( file_aio_job_c( c_funloc(MP_sdm_gpu_history_job), stage, int(nsel, c_size_t) * 41_c_size_t ) /= 0 ) then
          LOG_ERROR("MP_sdm_gpu_history_write",*) 'cannot queue the SD history to the output worker'
          call PRC_abort
       endif
@@ -4282,24 +4248,95 @@ contains
       return
    end subroutine MP_sdm_gpu_history_write
 
-   !> The write of MP_sdm_gpu_history_write, called by the output worker; returns the first NetCDF error,
-   !> which the main thread reports at the next FILE_aio_wait
-   function MP_sdm_gpu_history_job() result( status ) bind(C)
+   !> The write of MP_sdm_gpu_history_write, called by the output worker with the stage of the SDs;
+   !> returns the first NetCDF error, which the main thread reports at the next FILE_aio_wait
+   function MP_sdm_gpu_history_job( stage ) result( status ) bind(C)
       use iso_c_binding, only: &
-         c_int
+         c_int, c_ptr, c_double, c_f_pointer, c_int8_t, c_int32_t, c_int64_t
+      use m_sdm_common, only: &
+         INVALID, &
+         tracking_id
       use m_sdm_file, only: &
          sdm_history_write, &
          sdm_file_in_worker, &
          sdm_file_worker_status
+      type(c_ptr), value :: stage
       integer(c_int) :: status
+
+      type(c_ptr) :: p_start, p_n, p_rk, p_ri, p_rj, p_r, p_asl, p_act, p_id, p_irank, p_prank
+      integer(c_int)     :: nsel
+      real(c_double)     :: time
+      integer(c_int32_t), pointer :: start(:), id(:), irank(:), prank(:)
+      integer(c_int64_t), pointer :: sn(:)
+      real(RP_MP),        pointer :: rk(:), ri(:), rj(:), r(:), asl(:)
+      integer(c_int8_t),  pointer :: act(:)
+      logical(1), allocatable :: activated(:)
+      integer,    allocatable :: hsst(:), hsen(:)
+      type(tracking_id) :: tid
+      integer :: num, n
+
+      if( sdm_gpu_history_wait( stage ) /= 0 ) then
+         call sdm_gpu_history_release( stage )
+         status = -1001  ! FILE_STAGED_ERROR (scale_file_staged.h)
+         return
+      endif
+      call sdm_gpu_history_buffers( stage, nsel, time, p_start, p_n, p_rk, p_ri, p_rj, p_r, p_asl, p_act, &
+                                    p_id, p_irank, p_prank )
+      ! an empty slot behind the SDs: HISTORY_PARTICLE_write_npb reads the entry after the last one
+      num = nsel
+      if( nsel < sdnum_s2c ) num = nsel + 1
+      call c_f_pointer( p_start, start, (/ nb+1 /) )
+      call c_f_pointer( p_n,  sn, (/ num /) )
+      call c_f_pointer( p_rk, rk, (/ num /) )
+      call c_f_pointer( p_ri, ri, (/ num /) )
+      call c_f_pointer( p_rj, rj, (/ num /) )
+      call c_f_pointer( p_r,  r,  (/ num /) )
+      call c_f_pointer( p_asl, asl, (/ num /) )
+      allocate( activated(num), hsst(nb), hsen(nb) )
+      if( SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED ) then
+         activated(1:nsel) = .true.
+      else
+         call c_f_pointer( p_act, act, (/ num /) )
+         do n = 1, nsel
+            activated(n) = act(n) /= 0
+         enddo
+      endif
+      if( num > nsel ) then
+         rk(num) = INVALID
+         ri(num) = INVALID
+         rj(num) = INVALID
+         sn(num) = 0
+         r(num) = 0.0_RP_MP
+         asl(num) = 0.0_RP_MP
+         activated(num) = .false.
+      endif
+      do n = 1, nb
+         hsst(n) = start(n) + 1
+         hsen(n) = start(n+1)
+      enddo
+      if( SDM_FLAG_tracking ) then
+         call c_f_pointer( p_id, id, (/ num /) )
+         call c_f_pointer( p_irank, irank, (/ num /) )
+         call c_f_pointer( p_prank, prank, (/ num /) )
+         allocate( tid%id(num), tid%irank(num), tid%prank(num) )
+         tid%id(1:nsel) = id(1:nsel)
+         tid%irank(1:nsel) = irank(1:nsel)
+         tid%prank(1:nsel) = prank(1:nsel)
+         if( num > nsel ) then
+            tid%id(num) = 0
+            tid%irank(num) = 0
+            tid%prank(num) = 0
+         endif
+      endif
 
       sdm_file_in_worker = .true.
       sdm_file_worker_status = 0  ! NF90_NOERR
-      call sdm_history_write( fid, hist_num, sdnumasl_s2c, sdrk_s2c, sdri_s2c, sdrj_s2c, sdn_s2c, sdr_s2c, sdasl_s2c, &
-                              SDM_FLAG_tracking, sdtrackid_s2c, is_activated, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
-                              nb, hist_sst, hist_sen, time=hist_time )
+      call sdm_history_write( fid, num, sdnumasl_s2c, rk, ri, rj, sn, r, asl, &
+                              SDM_FLAG_tracking, tid, activated, SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, &
+                              nb, hsst, hsen, time=time )
       sdm_file_in_worker = .false.
       status = sdm_file_worker_status
+      call sdm_gpu_history_release( stage )
 
       return
    end function MP_sdm_gpu_history_job
@@ -4896,7 +4933,6 @@ contains
 
 #ifdef SCALE_CUDA
       if( SDM_use_cuda .and. gpu_loaded ) then
-         call FILE_aio_wait  ! the queued SD history may still read the CPU arrays
          call PROF_rapstart('MP_SDM_restart_blocks', 2)
          call MP_sdm_gpu_to_blocks( for_restart=.true. )
          call PROF_rapend  ('MP_SDM_restart_blocks', 2)
