@@ -16,7 +16,7 @@ Definitions (Sect. 5.2 of the paper):
   The paper does not give these choices in detail, so the adiabatic lines may differ slightly from the paper.
 
 The grid history holds DENS, RHOT and QV as differences from the reference state; the reference state
-(ATMOS_REFSTATE_TYPE = "INIT") is read from refstate.pe*.nc (written with ATMOS_REFSTATE_OUT_BASENAME).
+(ATMOS_REFSTATE_TYPE = "INIT") is read from refstate.zarr or refstate.pe*.nc (written with ATMOS_REFSTATE_OUT_BASENAME).
 
 Usage:
   python plot_fig9.py RUN_DIR REFSTATE_DIR TIME OUTPUT.png [--npx 2 --npy 2] [--title TEXT]
@@ -24,14 +24,12 @@ RUN_DIR holds the history and the SD history (history.pe*.nc and history_sd.pe*.
 history_sd.zarr; SCMS/50m_sdm, history every 60 s).
 """
 import argparse
-import glob
 import os
 import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import netCDF4
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,10 +72,6 @@ def read_grid(run, names, t, npx, npy):
     return history_io.grid_global(run, names, it, npx, npy)
 
 
-def read_ref(files, names):
-    """vertical profiles of the reference state (horizontally uniform; the same in every file)"""
-    with netCDF4.Dataset(files[0]) as d:
-        return {name: np.asarray(d[name][:], dtype=np.float64)[:, None, None] for name in names}
 
 
 def main():
@@ -90,11 +84,10 @@ def main():
     a = ap.parse_args()
 
     sdf = history_io.sd_sources(a.run)
-    reff = sorted(glob.glob(os.path.join(a.refstate, "refstate.pe*.nc")))
 
     # grid fields (full values = difference + reference state)
     g = read_grid(a.run, ["DENS", "RHOT", "QV", "QH_sd", "QC_sd", "QR_sd", "MOMZ"], a.time, a.npx, a.npy)
-    ref = read_ref(reff, ["DENS_ref", "POTT_ref", "QV_ref"])
+    ref = {k: v[:, None, None] for k, v in history_io.refstate_profiles(a.refstate, ["DENS_ref", "POTT_ref", "QV_ref"]).items()}
     nz, ny, nx = g["DENS"].shape
     if ref["DENS_ref"].shape[0] != nz:
         raise SystemExit(f"refstate levels {ref['DENS_ref'].shape[0]} != history levels {nz}")

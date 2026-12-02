@@ -60,7 +60,7 @@ When the SDM runs on the CPU in a GPU-enabled build, the fluid fields are copied
 | NVIDIA HPC SDK (`nvfortran`, `nvcc`) | 25.9 (CUDA 13.0) |
 | CUDA-aware MPI | HPC-X 2.24 (Open MPI 4.1) bundled with the HPC SDK |
 | netCDF-C, netCDF-Fortran | 4.9.2, 4.6.1 |
-| c-blosc 1.x (Zarr history; README.md, Installing c-blosc) | 1.21.7 |
+| c-blosc 1.x (Zarr stores; README.md, Installing c-blosc) | 1.21.7 |
 | Optional: HDF5 1.10.2 or later and libdeflate (multithreaded compression of SD restart files) | HDF5 1.14.6 |
 
 The target GPU is set by `-gpu=cc90` in `FFLAGS_OPENACC` (`sysdep/Makedef.Linux64-nvidia`) and by `-arch=sm_90` in `NVCCFLAGS` (`Mkinclude`; can be overridden from the environment).
@@ -84,7 +84,7 @@ export SCALE_ENABLE_OPENACC=T          # OpenACC (the OpenACC and GPU builds do 
 export SCALE_ENABLE_CUDA=T             # CUDA C parts, including the SDM on the GPU
 export SCALE_NETCDF_INCLUDE="-I$(nc-config --includedir) -I$(nf-config --includedir)"
 export SCALE_NETCDF_LIBS="$(nf-config --flibs) $(nc-config --libs)"
-export SCALE_BLOSC=<install directory of c-blosc 1.x>   # Zarr history (README.md, Installing c-blosc); without it, NetCDF
+export SCALE_BLOSC=<install directory of c-blosc 1.x>   # Zarr stores (README.md, Installing c-blosc); without it, NetCDF
 # optional, for the multithreaded compression of SD restart files
 # export SCALE_HDF5_INCLUDE="-I<hdf5>/include"
 # export SCALE_HDF5_LIBS="-L<hdf5>/lib -lhdf5 -ldeflate -lpthread"
@@ -132,6 +132,7 @@ Every part with a CUDA C version has the same two items in its own namelist: `*_
 | `PARAM_FILE_HISTORY` | `FILE_HISTORY_FORMAT` | `'ZARR'` when built with c-blosc (`SCALE_BLOSC`), otherwise `'NETCDF'` | The history and the SD history in Zarr stores (`history.zarr`, `history_sd.zarr`); `'NETCDF'`: NetCDF files of each process |
 | | `zarr:async=1`, `netcdf:async=1` in `FILE_HISTORY_OPTIONS` | not set | Write the history with an output thread, overlapped with the computation |
 | | `zarr:time_shard=N` in `FILE_HISTORY_OPTIONS` | 1 | Output times in one shard (one file per process and variable) |
+| `PARAM_FILE_CARTESC` | `FILE_CARTESC_FORMAT` | `'ZARR'` when built with c-blosc (`SCALE_BLOSC`), otherwise `'NETCDF'` | The initial and restart files (grid, SDs, random numbers) in Zarr stores, which a restart with other processes can read; `'NETCDF'`: NetCDF files of each process |
 | `PARAM_FILE_PARTICLE` | `FILE_PARTICLE_PARALLEL_CHUNKS` | `.true.` when built with HDF5 | Compress and decompress SD restart files with several threads |
 
 The `*_use_cuda` and `*_check_cuda` items stop the model with a message when they are set to `.true.` in a build without `SCALE_ENABLE_CUDA`.
