@@ -33,6 +33,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <mpi.h>
 
 #include <algorithm>
@@ -181,7 +182,10 @@ struct State {
   float *ecoll = nullptr;        // collision efficiency table ecoll_t(22,0:16), Fortran order
   int32_t *pair = nullptr;       // random permutation of the SDs within each cell (local index), by ord place
   unsigned long long *events = nullptr;  // number of pairs that coalesced (diagnostic)
-  int32_t *coal_flag = nullptr;  // per cell: coalescence this step (k_block_flags)
+  int32_t *coal_flag = nullptr;  // per cell: coalescence this step (k_block_flags, k_cell_flags)
+  int32_t *cell_count = nullptr; // per cell: SDs, from k_block_rhow (for k_cell_flags)
+  float *act_bound = nullptr;    // per cell: an SD of it is an activated droplet for eq_ia below this (k_block_rhow)
+  bool cell_stats = false;       // cell_count and act_bound describe the SDs of this step
   int32_t *coal_cells = nullptr; // the flagged cells, in order
   int32_t *coal_n = nullptr;     // their number (device scalar)
   int32_t *bflag = nullptr;      // per block: a cell of it coalesces this step
@@ -319,9 +323,6 @@ __global__ void k_scale_fields(int64_t ncell, MotionInputs f, double dt, double 
                         float(f.vy_dz[c] * dz / dy * dt * qg), 0.0f);
 }
 
-// Floor division by the cell size for fixed-point coordinates (arithmetic shift).
-__device__ inline int64_t cell_of(int64_t q) { return q >> kShiftBits; }
-
 // Destination key of an SD that leaves its block, from its cell after the motion (KA-fastest full-array
 // index c) and its multiplicity ns: its new block b in [0, nb); nb + column (i + IA*j) below the bottom
 // (precipitation); nb + IA*JA removed (above the top or merged); nb + IA*JA + 1 out of the interior through
@@ -335,19 +336,14 @@ __device__ __forceinline__ int32_t dest_key(const Grid& g, const int32_t* __rest
   const int b = cblk[c];
   return b >= 0 ? b : int32_t(nb + ncol + 1);
 }
-__device__ inline float frac_of(int64_t q) {
-  return float(q & (kQG - 1)) * (1.0f / float(kQG));
-}
 
-// Displacement (fixed-point units per step) at position (qz, qx, qy).
-__device__ inline void interpolate(const Grid& g, const MotionFields& mf, int64_t qz, int64_t qx,
-                                   int64_t qy, float& dz, float& dx, float& dy) {
-  int64_t k = cell_of(qz), i = cell_of(qx), j = cell_of(qy);
-  float sz = frac_of(qz), sx = frac_of(qx), sy = frac_of(qy);
-  int64_t c = g.lin(k, i, j);
-  int64_t cz = c - 1;              // lower z face of the cell
-  int64_t cx = c - g.KA;           // west x face
-  int64_t cy = c - int64_t(g.KA) * g.IA;  // south y face
+// Displacement (fixed-point units per step) in cell c (KA-fastest index of the full array) at the fractions
+// sz, sx, sy of the cell.
+__device__ __forceinline__ void interpolate_cell(const Grid& g, const MotionFields& mf, int c, float sz, float sx,
+                                                 float sy, float& dz, float& dx, float& dy) {
+  const int cz = c - 1;              // lower z face of the cell
+  const int cx = c - g.KA;           // west x face
+  const int cy = c - g.KA * g.IA;    // south y face
 
   const float4 x0 = mf.x[cx], x1 = mf.x[c], y0 = mf.y[cy], y1 = mf.y[c], z0 = mf.z[cz], z1 = mf.z[c];
   float velx0 = x0.x, velx1 = x1.x, velx_dy0 = x0.y, velx_dy1 = x1.y, velx_dz0 = x0.z, velx_dz1 = x1.z;
@@ -368,6 +364,14 @@ __device__ inline void interpolate(const Grid& g, const MotionFields& mf, int64_
   float vzc0 = velz0 + velz_dx0 * (sx - 0.5f) + velz_dy0 * (sy - 0.5f);
   float vzc1 = velz1 + velz_dx1 * (sx - 0.5f) + velz_dy1 * (sy - 0.5f);
   dz = (1.0f - sz) * c3 * sz + (1.0f - sz) * vzc0 + sz * vzc1;
+}
+__device__ __forceinline__ float frac_units(int f) { return float(f) * (1.0f / float(kQG)); }
+// ... at the fixed-point position (qz, qx, qy) of the full array (below 2^31 in every direction)
+__device__ __forceinline__ void interpolate(const Grid& g, const MotionFields& mf, int qz, int qx, int qy,
+                                            float& dz, float& dx, float& dy) {
+  const int m = int(kQG - 1);
+  const int c = (qz >> kShiftBits) + g.KA * ((qx >> kShiftBits) + g.IA * (qy >> kShiftBits));
+  interpolate_cell(g, mf, c, frac_units(qz & m), frac_units(qx & m), frac_units(qy & m), dz, dx, dy);
 }
 
 // Problems found on the device, read by the host one step later (sdm_gpu_boundary): a block without
@@ -412,24 +416,21 @@ k_motion(Grid g, MotionFields mf, const int32_t* __restrict__ bseg, const int32_
     const unsigned long long kij = mf.kij[c];
     const int k = int(kij & 0xffff), i = int((kij >> 16) & 0xffffff), j = int(kij >> 40);
     const uint64_t p0 = pos[s];
-    int64_t qz = int64_t(k) * kQG + pos_z(p0), qx = int64_t(i) * kQG + pos_x(p0), qy = int64_t(j) * kQG + pos_y(p0);
+    const int fz = pos_z(p0), fx = pos_x(p0), fy = pos_y(p0);
     const float vt = vt_coef ? terminal_displacement(vt_coef + int64_t(c) * kVtCoefs, r[s], vt_fac) : 0.0f;
 
+    // fixed-point positions in the full array in 32 bits (below 2^28; the shift and the mask keep their
+    // meaning for negative values); the first stage is in the SD's own cell
     float dz, dx, dy;
-    interpolate(g, mf, qz, qx, qy, dz, dx, dy);
+    interpolate_cell(g, mf, c, frac_units(fz), frac_units(fx), frac_units(fy), dz, dx, dy);
+    const int qz0 = k * int(kQG) + fz, qx0 = i * int(kQG) + fx, qy0 = j * int(kQG) + fy;
     // vt is rounded on its own, as when it was read from memory: the subtraction must not be merged
     // with its last multiplication into a multiply-add
-    int64_t mz = qz + int64_t(roundf(__fsub_rn(dz, vt) * 0.5f));
-    int64_t mx = qx + int64_t(roundf(dx * 0.5f));
-    int64_t my = qy + int64_t(roundf(dy * 0.5f));
-    interpolate(g, mf, mz, mx, my, dz, dx, dy);
-    qz += int64_t(roundf(__fsub_rn(dz, vt)));
-    qx += int64_t(roundf(dx));
-    qy += int64_t(roundf(dy));
-
-    // in 32 bits: the positions in the full array are below 2^28 (the shift and the mask keep their
-    // meaning for negative values); the new cell from the old one and the change of the indices
-    const int q32z = int(qz), q32x = int(qx), q32y = int(qy);
+    interpolate(g, mf, qz0 + int(roundf(__fsub_rn(dz, vt) * 0.5f)), qx0 + int(roundf(dx * 0.5f)),
+                qy0 + int(roundf(dy * 0.5f)), dz, dx, dy);
+    const int q32z = qz0 + int(roundf(__fsub_rn(dz, vt))), q32x = qx0 + int(roundf(dx)),
+              q32y = qy0 + int(roundf(dy));
+    // the new cell from the old one and the change of the indices
     const int kn = q32z >> kShiftBits, in = q32x >> kShiftBits, jn = q32y >> kShiftBits;
     pos[s] = pack_pos(q32z & int(kQG - 1), q32x & int(kQG - 1), q32y & int(kQG - 1));
     const bool outx = in < g.IS - 1 || in > g.IE - 1, outy = jn < g.JS - 1 || jn > g.JE - 1;
@@ -750,6 +751,35 @@ k_block_flags(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt
   if (tid == 0) bflag[b] = any;
 }
 
+// An SD with r^2 = R and 3 eq_b = t counts as an activated droplet (sdm_is_activated) when R > t * eq_ia,
+// that is, for eq_ia below R / t (0: never, infinity: always).
+__device__ __forceinline__ float activation_ratio(float R, float t) {
+  if (!(R > 0.0f)) return 0.0f;
+  return t > 0.0f ? __fdividef(R, t) : CUDART_INF_F;
+}
+
+// The same flags as k_block_flags from the counts and activation bounds per cell that k_block_rhow left
+// for the SDs of this step (the temperature after the condensation is known only now).
+template <class P>
+__global__ void k_cell_flags(const int32_t* __restrict__ bcell, int ncb, const double* __restrict__ temp,
+                             const int32_t* __restrict__ cell_count, const float* __restrict__ act_bound, P p,
+                             int32_t* __restrict__ flag, int32_t* __restrict__ bflag) {
+  __shared__ int any;
+  const int b = blockIdx.x;
+  if (threadIdx.x == 0) any = 0;
+  __syncthreads();
+  for (int l = threadIdx.x; l < ncb; l += blockDim.x) {
+    const int c = bcell[int64_t(b) * ncb + l];
+    if (c < 0) continue;
+    const float eq_ia = float(temp[c] / double(p.curvef_fac));
+    const int f = cell_count[c] > 1 && (p.all_cells || eq_ia < act_bound[c]);
+    flag[c] = f;
+    if (f) any = 1;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) bflag[b] = any;
+}
+
 // The movers of every block: lr[2b], lr[2b+1] = their range in the mover list
 __global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
                                const int32_t* __restrict__ msl, const int32_t* __restrict__ nsel, int stage_cap,
@@ -768,26 +798,36 @@ struct CondParams {
   float aslion, aslmw, asl_ff_fac;
 };
 
+// Division and square root of the radius update without the correctly rounded sequences (an approximate
+// reciprocal or square root instead of the iterated corrections and range checks): the update is bound by its
+// instructions, and these were a third of them.
+__device__ __forceinline__ float cdiv(float a, float b) { return __fdividef(a, b); }
+__device__ __forceinline__ float csqrt(float x) {
+  float y;
+  asm("sqrt.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
 __device__ inline float newton_step(float& rdi, float& rd2, float crd, float dtiv, float eq_a,
                                     float eq_b, float eq_c, float limit) {
   float rd3 = rd2 * rdi;
   float dterm1 = 2.0f * dtiv * (rd3 * eq_c + (eq_b - eq_a * rd2));
   float dterm2 = rd3 * rd2 - dtiv * (-3.0f * eq_b + eq_a * rd2);
   float f = rd3 * (rd2 - crd * crd) - dterm1;
-  float dr2 = f / dterm2;
+  float dr2 = cdiv(f, dterm2);
   float res = fabsf(dr2);
   dr2 = fminf(dr2, limit);
   rd2 = rd2 - rd2 * dr2;
-  rdi = sqrtf(rd2);
+  rdi = csqrt(rd2);
   return res;
 }
 
 __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, float eq_c) {
   const float r2 = 2.0f;
-  float Ri = sqrtf(eq_b / eq_a * 5.0f);
+  float Ri = csqrt(cdiv(eq_b, eq_a) * 5.0f);
   // number of substeps that guarantees a unique solution of the Newton method
   // (stored as integer(2) in the CPU version)
-  int substep = int16_t(int32_t(ceilf(1.1f / (12.5f / (dtiv)*eq_b / (eq_a * eq_a) * Ri))));
+  int substep = int16_t(int32_t(ceilf(cdiv(1.1f, cdiv(cdiv(12.5f, dtiv) * eq_b, eq_a * eq_a) * Ri))));
 
   if (substep == 1) {
     float crd = r0, rdi = r0, res = kCondError + 1.0f;
@@ -799,13 +839,13 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
     return rdi;
   }
 
-  float Rc = sqrtf(eq_b / eq_a * 3.0f);
-  float dtiv_sub = dtiv / substep;
+  float Rc = csqrt(cdiv(eq_b, eq_a) * 3.0f);
+  float dtiv_sub = cdiv(dtiv, float(substep));
   // whether the supersaturation exceeds the critical supersaturation
   float a3 = 7.0f, b = 1.0f;
   if (eq_c > 0) {
-    float a = eq_a / eq_c;
-    b = eq_b / eq_c;
+    float a = cdiv(eq_a, eq_c);
+    b = cdiv(eq_b, eq_c);
     a3 = a * a * a;
   }
   bool flag_ss = a3 < b * (27.0f / 4.0f);
@@ -814,7 +854,7 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
   if (substep >= 4) {
     float rdi = Ri * r2, rd2 = rdi * rdi, rd3 = rd2 * rdi;
     float dterm1 = 2.0f * dtiv_sub * (rd3 * eq_c + (eq_b - eq_a * rd2));
-    ivtd_ri2 = rd3 / dterm1;
+    ivtd_ri2 = cdiv(rd3, dterm1);
     rdi = flag_ss ? Ri : Rc;
     rd2 = rdi * rdi;
     rd3 = rd2 * rdi;
@@ -860,7 +900,7 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
 }
 
 // The new radii go to r_new (the radii before the step stay in r for the liquid water). The kernel is bound
-// by its instructions (divisions, square roots and the branches of evolve_radius): 32 registers (8 blocks of
+// by its instructions (the arithmetic and the branches of evolve_radius): 32 registers (8 blocks of
 // 256 threads per SM). One thread per SD, also for the rare SDs whose solution needs substeps.
 constexpr int kCondThreads = 256;
 __global__ void __launch_bounds__(kCondThreads, 8)
@@ -871,8 +911,7 @@ k_condensation(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcn
   const BlockRange br(bseg, bcnt);
   for (int s = br.s0 + threadIdx.x; s < br.s1; s += blockDim.x) {
     const int c = cell[s];
-    float eq_b = asl[s] * p.aslion / p.aslmw;
-    eq_b = eq_b * p.asl_ff_fac;
+    const float eq_b = cdiv(asl[s] * p.aslion, p.aslmw) * p.asl_ff_fac;
     r_new[s] = evolve_radius(r[s], dtiv_grid[c], eq_a_grid[c], eq_b, ss[c]);
   }
 }
@@ -888,19 +927,25 @@ __device__ __forceinline__ double warp_sum(double v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
+// With them, the SDs of every cell and the largest activation ratio of its SDs (activation_ratio) for
+// k_cell_flags.
 __global__ void __launch_bounds__(1024)
 k_block_rhow(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt, const int32_t* __restrict__ bcell,
              int ncb, const uint8_t* __restrict__ lcell,
              const int64_t* __restrict__ n, const float* __restrict__ r_old, const float* __restrict__ r_new,
+             const float* __restrict__ asl, CondParams p,
              const double* __restrict__ ivolume, double fac, double* __restrict__ rhow_old,
-             double* __restrict__ rhow_new) {
+             double* __restrict__ rhow_new, int32_t* __restrict__ cell_count, float* __restrict__ act_bound) {
   extern __shared__ double rhow_smem[];
+  __shared__ int cnt[kMaxBlockCells];
+  __shared__ unsigned xb[kMaxBlockCells];  // bits of non-negative floats: their order is the order of the floats
   const int nw = blockDim.x >> 5;             // warps (chosen by the launch for the number of blocks)
   double* wso = rhow_smem;                    // [nw][ncb]
   double* wsn = rhow_smem + nw * ncb;
   const int b = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
   const int first = bseg[b], count = bcnt[b];
   for (int l = threadIdx.x; l < nw * ncb; l += blockDim.x) wso[l] = wsn[l] = 0.0;
+  for (int l = threadIdx.x; l < ncb; l += blockDim.x) cnt[l] = 0, xb[l] = 0u;
   __syncthreads();
   const int nch = (count + 31) / 32;
   const int ch0 = int(int64_t(nch) * w / nw), ch1 = int(int64_t(nch) * (w + 1) / nw);
@@ -909,16 +954,25 @@ k_block_rhow(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
     const int q = ch * 32 + lane;
     int l = -1;
     double co = 0.0, cn = 0.0;
+    float xa = 0.0f;
     if (q < count) {
       const int s = first + q;
       l = lcell[s];
-      const double mult = double(n[s]) / 1.0e18;   // [um^3] -> [m^3]
-      const double ro = r_old[s], rn = r_new[s];
+      const double mult = double(n[s]) * 1.0e-18;  // [um^3] -> [m^3]
+      const float rf = r_new[s];
+      const double ro = r_old[s], rn = rf;
       co = mult * ro * ro * ro;
       cn = mult * rn * rn * rn;
+      const float eq_b = cdiv(asl[s] * p.aslion, p.aslmw) * p.asl_ff_fac;
+      xa = activation_ratio(rf * rf, 3 * eq_b);
     }
     const unsigned peers = __match_any_sync(0xffffffffu, l);
     const bool leader = l >= 0 && (peers & lt) == 0;
+    const unsigned xm = __reduce_max_sync(peers, __float_as_uint(xa));
+    if (leader) {
+      atomicAdd(&cnt[l], __popc(peers));
+      atomicMax(&xb[l], xm);
+    }
     double so = co, sn = cn;
     unsigned multi = __ballot_sync(0xffffffffu, leader && __popc(peers) > 1);
     while (multi) {  // the cells with two lanes or more, one at a time
@@ -939,6 +993,8 @@ k_block_rhow(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
     for (int u = 0; u < nw; ++u) { so += wso[u * ncb + l]; sn += wsn[u * ncb + l]; }
     rhow_old[c] = so * fac * ivolume[c];
     rhow_new[c] = sn * fac * ivolume[c];
+    cell_count[c] = cnt[l];
+    act_bound[c] = __uint_as_float(xb[l]);
   }
 }
 
@@ -1954,6 +2010,7 @@ void free_state() {
                   (void*)S.skey, (void*)S.skey_sorted, (void*)S.sidx, (void*)S.sidx_sorted, (void*)S.slo,
                   (void*)S.shi, (void*)S.kstart, (void*)S.flags, (void*)S.far, S.cub_tmp, (void*)S.rhow_old,
                   (void*)S.rhow_new, (void*)S.ivolume, (void*)S.ecoll, (void*)S.events, (void*)S.coal_flag,
+                  (void*)S.cell_count, (void*)S.act_bound,
                   (void*)S.coal_cells, (void*)S.coal_n, (void*)S.bflag, (void*)S.blist, S.pack_send,
                   S.pack_recv, (void*)S.prec, (void*)S.iarea, (void*)S.hist_blk, (void*)S.hist_key,
                   (void*)S.hist_key_sorted, (void*)S.hist_idx, (void*)S.hist_start, S.hist_stage,
@@ -2460,6 +2517,8 @@ void sdm_gpu_init(int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS
   SDM_CUDA_CHECK(cudaMalloc(&S.ecoll, sizeof(float) * 22 * 17));
   SDM_CUDA_CHECK(cudaMalloc(&S.events, sizeof(unsigned long long)));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_flag, sizeof(int32_t) * nc));
+  SDM_CUDA_CHECK(cudaMalloc(&S.cell_count, sizeof(int32_t) * nc));
+  SDM_CUDA_CHECK(cudaMalloc(&S.act_bound, sizeof(float) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_cells, sizeof(int32_t) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_n, 2 * sizeof(int32_t)));
   SDM_CUDA_CHECK(cudaMalloc(&S.bflag, sizeof(int32_t) * S.nb));
@@ -2527,6 +2586,7 @@ void sdm_gpu_mkinit(int nbc, const int* sst, const int* nvalid, const int* ksba,
                     double dens50, int stochastic, double check, int do_cond, const float* ss, const float* eq_a,
                     float aslion, float aslmw, float asl_ff_fac, float error, int track, int* sdvnum,
                     double* nmax, double* nmin, int* over) {
+  S.cell_stats = false;
   const Grid& g = S.g;
   const int64_t nc = g.size();
   const int nb = S.nb, ncb = S.ncb;
@@ -2661,6 +2721,7 @@ void sdm_gpu_load_blocks(int nb, const int* sst, const int* sen2, const int* ksb
                          const int* isba, const int* jsba, int nzb, int nxb, int nyb,
                          const float* sdrk, const float* sdri, const float* sdrj,
                          const int64_t* sdn, const float* sdr, const float* sdasl) {
+  S.cell_stats = false;
   HostSDs h;
   S.src_index.clear();
   S.src_block.clear();
@@ -2703,6 +2764,7 @@ void sdm_gpu_motion(const double* velz, const double* velx, const double* vely,
   const int th = 256;
   S.wrap_x = wrap_x != 0;
   S.wrap_y = wrap_y != 0;
+  S.cell_stats = false;
   MotionInputs in{velz, velx, vely, velz_dx, velz_dy, velx_dy, velx_dz, vely_dx, vely_dz};
   k_scale_fields<<<blocks_for(nc, th), th, 0, S.stream>>>(nc, in, dt, dz, dx, dy, S.mf);
   const float fac = float(1.0 / dz * dt * double(kQG));
@@ -2783,7 +2845,9 @@ void sdm_gpu_condensation(const float* ss, const float* eq_a, const float* dtivf
   const double fac = 4.0 / 3.0 * one_pi * rho_water;
 const int nw = block_warps();
   k_block_rhow<<<S.nb, 32 * nw, 2 * sizeof(double) * nw * S.ncb, S.stream>>>(
-      S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, S.n, S.r_old, S.r, S.ivolume, fac, S.rhow_old, S.rhow_new);
+      S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, S.n, S.r_old, S.r, S.asl, p, S.ivolume, fac, S.rhow_old, S.rhow_new,
+      S.cell_count, S.act_bound);
+  S.cell_stats = true;
   SDM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2878,10 +2942,15 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
   p.k0 = S.seed;
   p.k1 = S.coal_step++;
   p.rank = S.rank;
-  // the cells to coalesce, then one warp per listed cell (enough warps to fill the GPU once)
-  k_block_flags<<<S.nb, 32 * block_warps(), 0, S.stream>>>(S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, temp, S.r,
-                                                            S.asl, p,
-                                             S.coal_flag, S.bflag);
+  // the cells to coalesce (from the cell values of the condensation step when it ran: no pass over the SDs),
+  // then one warp per listed cell (enough warps to fill the GPU once)
+  if (S.cell_stats)
+    k_cell_flags<<<S.nb, 32 * ((S.ncb + 31) / 32), 0, S.stream>>>(S.bcell, S.ncb, temp, S.cell_count, S.act_bound,
+                                                                   p, S.coal_flag, S.bflag);
+  else
+    k_block_flags<<<S.nb, 32 * block_warps(), 0, S.stream>>>(S.bseg, S.bcnt, S.bcell, S.ncb, S.lcell, temp, S.r,
+                                                              S.asl, p, S.coal_flag, S.bflag);
+  S.cell_stats = false;
   if (!S.ord_valid) {  // the cells of the blocks with coalescence by cell
     thrust::counting_iterator<int32_t> itb(0);
     size_t bb = 0;
@@ -2978,6 +3047,7 @@ void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, doub
   MPI_Comm comm = MPI_Comm_f2c(MPI_Fint(comm_f));
   int me = 0;
   MPI_Comm_rank(comm, &me);
+  S.cell_stats = false;
   const bool wrap_x = west == me && east == me, wrap_y = south == me && north == me;
   const bool local = wrap_x && wrap_y;
   const bool moved_now = S.cells_moved;
