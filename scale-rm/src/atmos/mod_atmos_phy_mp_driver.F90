@@ -529,6 +529,8 @@ contains
        ATMOS_PHY_MP_sn14_finalize
     use scale_atmos_phy_mp_suzuki10, only: &
        ATMOS_PHY_MP_suzuki10_finalize
+    use scale_atmos_phy_mp_sdm, only: &
+       ATMOS_PHY_MP_sdm_coalescence_report
     implicit none
     !---------------------------------------------------------------------------
 
@@ -544,6 +546,8 @@ contains
           call ATMOS_PHY_MP_sn14_finalize
        case ( 'SUZUKI10' )
           call ATMOS_PHY_MP_suzuki10_finalize
+       case ( 'SDM' )
+          call ATMOS_PHY_MP_sdm_coalescence_report
        end select
     end if
 

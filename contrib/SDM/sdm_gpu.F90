@@ -26,6 +26,7 @@ module m_sdm_gpu
   public :: sdm_gpu_compare_condensation
   public :: sdm_gpu_coalescence_setup
   public :: sdm_gpu_coalescence
+  public :: sdm_gpu_coalescence_stats
   public :: sdm_gpu_get_rhow
   public :: sdm_gpu_boundary
   public :: sdm_gpu_store_blocks
@@ -165,17 +166,25 @@ module m_sdm_gpu
        integer(c_int64_t), value  :: first_step  ! counter of the first coalescence step of this run
      end subroutine sdm_gpu_coalescence_setup
 
-     !> Stochastic coalescence on the device for one microphysics step
-     subroutine sdm_gpu_coalescence( dens, temp, pres, dt, aslion, aslmw, all_cells, with_totals, &
+     !> Stochastic coalescence on the device for one microphysics step (substep = 1: substeps of
+     !! SDM_coalescence_substep = "adaptive")
+     subroutine sdm_gpu_coalescence( dens, temp, pres, dt, aslion, aslmw, all_cells, substep, with_totals, &
           n_before, n_after, m_before, m_after, events ) bind(C, name='sdm_gpu_coalescence')
        import :: c_int, c_float, c_double, c_int64_t
        real(c_double),     intent(in)  :: dens(*), temp(*), pres(*)
        real(c_double),     value       :: dt
        real(c_float),      value       :: aslion, aslmw
-       integer(c_int),     value       :: all_cells, with_totals
+       integer(c_int),     value       :: all_cells, substep, with_totals
        real(c_double),     intent(out) :: n_before, n_after, m_before, m_after
        integer(c_int64_t), intent(out) :: events
      end subroutine sdm_gpu_coalescence
+
+     !> Coalescence since the start of the run: pairs capped by the multiplicities, collisions lost by the cap,
+     !! cells with substeps, substeps beyond the first, largest number of substeps of a cell
+     subroutine sdm_gpu_coalescence_stats( stats ) bind(C, name='sdm_gpu_coalescence_stats')
+       import :: c_double
+       real(c_double), intent(out) :: stats(5)
+     end subroutine sdm_gpu_coalescence_stats
 
      !> Liquid water density before and after the last condensation step (host or device arrays)
      subroutine sdm_gpu_get_rhow( rhow_old, rhow_new ) bind(C, name='sdm_gpu_get_rhow')
