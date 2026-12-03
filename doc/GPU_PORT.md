@@ -174,15 +174,15 @@ The table lists the parts of the paper and how the GPU version does them.
 |---|---|---|
 | Blocks of cells (3.3.1) | The super-droplets of a block of cells (at most 8×8×8) are processed together in the cache | Blocks of 4×4×4 cells (`SDM_GPU_BLOCK`). One CUDA thread block works on one block of cells; the sums over the cells of a block (liquid water before and after condensation, the cells that take part in coalescence) are kept in shared memory and added in a fixed order, so repeated runs give identical results |
 | Super-droplet data (3.3.2) | Less information per super-droplet (positions relative to the block) | The cell (index in the full grid), the cell within the block (1 byte), and the position within the cell in units of 2⁻²¹ cell, as the CPU version (three 21-bit fractions in one 64-bit word) |
-| Activation–condensation (3.3.3) | BDF1 with Newton iterations; the uniqueness of the solution decides between the iteration (two Newton steps per loop, until all super-droplets of the group converge) and substeps; the super-droplets are listed per case so that the loops are SIMD vectors | The same solver, uniqueness condition, two Newton steps per loop, and substeps, with one thread per super-droplet: a warp (32 super-droplets) iterates until all its super-droplets converge. No lists: a warp runs its threads that need substeps by itself while other warps go on, and they are rare (0.005 % of the super-droplets per step in SCMS 100 m). Blocks that are entirely subsaturated use the same solver (no separate loop) |
-| Coalescence (3.3.4) | Only in blocks with clouds; only the cell indices are sorted, not the attributes | Only the cells with two or more super-droplets and an activated droplet, and only the blocks that have such a cell: in these blocks an index of the slots by cell is built (the attributes are not sorted); one warp per cell, Philox random numbers per cell |
+| Activation–condensation (3.3.3) | BDF1 with Newton iterations; the uniqueness of the solution decides between the iteration (two Newton steps per loop, until all super-droplets of the group converge) and substeps; the super-droplets are listed per case so that the loops are SIMD vectors | The same solver, uniqueness condition, two Newton steps per loop, and substeps, with one thread per super-droplet: a warp (32 super-droplets) iterates until all its super-droplets converge. No lists: a warp runs its threads that need substeps by itself while other warps go on, and they are rare (0.005 % of the super-droplets per step in SCMS 100 m). Blocks that are entirely subsaturated use the same solver (no separate loop). Divisions and square roots use the approximate single-precision instructions of the GPU (`__fdividef`, `sqrt.approx.f32`) |
+| Coalescence (3.3.4) | Only in blocks with clouds; only the cell indices are sorted, not the attributes | Only the cells with two or more super-droplets and an activated droplet, and only the blocks that have such a cell: in these blocks an index of the slots by cell is built (the attributes are not sorted); one warp per cell, Philox random numbers per cell. These cells are found without another pass over the super-droplets: when the liquid water after condensation is summed per cell, the number of super-droplets and the largest r²/(3b) of the cell (b: solute term) are kept too, and the cell has an activated droplet when this exceeds T/A (curvature term A/T), that is, when a radius exceeds the critical radius |
 | Movement between blocks (3.3.5) | Only the super-droplets that move to an adjacent block are copied; every block has buffer slots | In each step only the super-droplets that leave their block are moved: to a neighbouring block, to another process (exchanged with CUDA-aware MPI from GPU buffers), out at the bottom (surface precipitation, summed per column on the GPU), or removed by coalescence. Each block takes the super-droplets that arrive from its 26 neighbours into its free slots, and fills the slots of those that left with its last super-droplets. The others are not moved. With one process (periodic boundaries), the host does not wait for the GPU in this step |
 | Free slots | `sdm_extbuf` % of the super-droplets of the whole height, distributed in proportion to the air density (as the buffer of the CPU blocks); the paper notes that adapting the block sizes to the air density and to fluctuations would reduce the buffer | Each block gets its super-droplets, the same density-proportional share of `sdm_extbuf`, and a fixed part of 1/8 of the mean number per block. In SCMS, the fixed part covers the super-droplets that updrafts lift above the top of the initial super-droplets (`sdm_zupper`) and the rain that collects in the lowest blocks. When a block has fewer free slots than 1/16 of its slots (at least 32), all blocks get new ranges from their current numbers in the same step, on the GPU (the arrays keep their addresses; the host only writes a line to the LOG) |
 | Order within a block | No explicit defragmentation: the movement and the sorting with blocks as the key in every step are expected to defragment the arrays | Every 60 steps (`SDM_GPU_DEFRAG`) the super-droplets of every block are rewritten in cell order, since the super-droplets that change their cell within a block stay in their slots |
 
 GPU memory for the super-droplets: about 56 bytes per slot (68 with SD tracking), including the buffers for the super-droplets that move.
 The arrays have the slots of the blocks and room for later new ranges (32 slots per block and 1/32 of the super-droplets).
-In SCMS with the size of the paper on one GPU (7.17×10⁸ super-droplets, 1.04×10⁹ slots), the GPU used 70.0 GB after the first step and at most 71.7 GiB (Performance).
+In SCMS with the size of the paper on one GPU (7.17×10⁸ super-droplets, 1.04×10⁹ slots), the GPU used 69.9 GB after the first step and at most 71.7 GiB (Performance).
 
 Changes to the original code that also concern the CPU version:
 
@@ -225,6 +225,7 @@ To compare initial states, set `RANDOM_FIX = .true.` in `PARAM_RANDOM` of `init.
 Reasons why the GPU and CPU versions are not bitwise identical:
 
 - fused multiply-adds (FMA) are used in different places;
+- the condensation of the GPU version uses approximate single-precision division and square root;
 - random numbers: the CPU version uses Mersenne Twister streams per OpenMP thread, the GPU version a counter-based Philox generator;
 - the Newton iteration of condensation stops on the largest residual of a block in the CPU version and per super-droplet in the GPU version;
 - the GPU version keeps the super-droplets in blocks and moves only those that leave a block, so their order within a cell differs from the CPU version; the order sets the pairs of coalescence and the order of sums.
@@ -273,7 +274,7 @@ Bottom: the GPU version with `warmbubble/tracking/run.conf` and `SDM_DCI_Order =
 
 Contoured frequency by altitude diagrams of the cloud droplet number concentration, the LWC, and the mean and standard deviation of the radius.
 Top: the top row of Fig. 9 (SDM128, α = 1.0, t = 6600 s).
-Bottom: the 4-node GPU run of Performance at t = 6300 s.
+Bottom: a 4-node run of the GPU version (`SCMS/50m_sdm/run.miyabi-gpu.conf`) at t = 6300 s.
 The paper takes the snapshot when the cloud top first almost reaches its local maximum; in the GPU run this happens at 6300 s (5.05 km; `cloud_top.py`, with the cloud top as the highest level that has a cell with cloud and rain water of at least 0.01 g m⁻³).
 Both scripts take the run directory and the directory of the reference state, which `SCMS/50m_sdm/run.miyabi-gpu.conf` writes to `LOCALTMP/refstate` (`ATMOS_REFSTATE_OUT_BASENAME`).
 The script of the paper was not published, so `plot_fig9.py` follows the definitions in the text of the paper:
@@ -289,8 +290,8 @@ SCMS 50 m with the size of the paper: 200×200×160 grid points, 128 SDs per cel
 | System | Node hours | Elapsed time | Energy | GPU memory (peak) |
 |---|---|---|---|---|
 | A64FX (FX1000), 2 nodes, from the paper | 12.4 (boost) – 13.0 | 6.2 – 6.5 h | 1.5 – 1.8 kWh | – |
-| GH200, 1 GPU | 0.93 (13.3 – 14.0 times less) | 3350 s (6.7 – 7.0 times shorter) | 0.72 kWh (2.1 – 2.5 times less) | 71.7 GiB |
-| GH200, 4 nodes | 1.18 (10.5 – 11.0 times less) | 1063 s (21 – 22 times shorter) | 0.79 kWh (1.9 – 2.3 times less) | 19.2 GiB per GPU |
+| GH200, 1 GPU | 0.84 (14.7 – 15.5 times less) | 3028 s (7.4 – 7.7 times shorter) | 0.64 kWh (2.3 – 2.8 times less) | 71.7 GiB |
+| GH200, 4 nodes | 1.09 (11.4 – 12.0 times less) | 978 s (23 – 24 times shorter) | 0.67 kWh (2.2 – 2.7 times less) | 19.2 GiB per GPU |
 
 Conditions:
 
@@ -300,9 +301,45 @@ Conditions:
   (they avoid staging GPU buffers through host memory; the elapsed time was about the same without them).
 - 1 GPU: `init.miyabi-gpu.conf` and `run.miyabi-gpu.conf` with `PRC_NUM_X = PRC_NUM_Y = 1` and `IMAX = JMAX = 200` (the initial files are made again for this layout), and in the run file `nbx = 20`, `nby = 40`.
 - A64FX: node hours and energy read from Fig. 8 of the paper; elapsed time = node hours / 2 nodes.
+- Divisions and square roots of the SDM are approximate in both: the A64FX build (`-Kfast` of `Makedef.FUGAKU`, which includes `-Kfp_relaxed`) computes them from reciprocal estimates (`frecpe`, `frsqrte`) with Newton steps, and its objects of the SDM have no division or square-root instruction (with `-Knofp_relaxed`, the condensation has 359 and 170 of them); the GPU version uses the approximate instructions in the condensation (SDM on the GPU).
 - GH200: elapsed time of the run (`scale-rm run.conf`, without making the initial files); node hours = nodes × elapsed time. Built without c-blosc, so the history is written as NetCDF files (`netcdf:async=1`).
-- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory), averaged over the samples of the run every 10 s, times elapsed time; for 4 nodes, the power of the first node times 4 (771 W on 1 GPU, 673 W per node on 4 nodes).
+- GH200 energy: module power (`nvidia-smi`, `module.power.draw.average`, including CPU and memory), averaged over the samples of the run every 10 s, times elapsed time; for 4 nodes, the power of the first node times 4 (763 W on 1 GPU, 617 W per node on 4 nodes).
 - GPU memory: the largest `memory.used` of `nvidia-smi` during the run (first node for 4 nodes).
+
+### Time per part of a step
+
+Time per step on the GPU, measured with Nsight Systems while the clouds grow towards their highest top: in the 4-node run over 645 steps from t ≈ 5790 s (first node; on the other nodes each part differs by less than 0.05 ms; two of these steps write the history), on 1 GPU over the 264 steps before t = 5700 s (without the waiting in the one step that writes the history).
+
+| Part | 4 nodes | Share | 1 GPU | Share |
+|---|---|---|---|---|
+| Dynamics (large and short time steps, tracer advection) | 4.68 ms | 25 % | 17.26 ms | 31 % |
+| SDM: motion (velocities at the super-droplets, terminal velocity) | 3.17 ms | 17 % | 12.36 ms | 22 % |
+| SDM: condensation (radii, liquid water per cell) | 3.15 ms | 17 % | 12.34 ms | 22 % |
+| SDM: movement between blocks and processes | 1.08 ms | 6 % | 4.05 ms | 7 % |
+| SDM: coupling with the fluid (velocities, condensation coefficients, tendencies) | 0.75 ms | 4 % | 2.76 ms | 5 % |
+| SDM: coalescence | 0.23 ms | 1 % | 0.64 ms | 1 % |
+| Turbulence, surface fluxes, diagnostics and checks, halo packing, history data | 2.08 ms | 11 % | 6.72 ms | 12 % |
+| GPU waiting | 3.43 ms | 18 % | 0.31 ms | 1 % |
+| Step | 18.56 ms | | 56.42 ms | |
+
+On 4 nodes the GPU waits mostly for the halo exchanges of the dynamics between the nodes (2.7 ms per step); the exchange of super-droplets between processes adds 0.06 ms.
+
+### Use of the GPU
+
+Main kernels in SCMS 100 m on one GPU from t = 7200 s (8.96×10⁷ super-droplets, clouds and rain), measured with Nsight Compute over 10 steps.
+The GH200 reads and writes its memory at up to 4.0 TB/s and issues up to 1.05×10¹² warp instructions per second (132 SMs × 4 schedulers × 1.98 GHz), that is, 0.26 warp instructions per byte.
+
+| Kernel | Time per step | Memory traffic per SD | Memory throughput (of 4.0 TB/s) | Issue slots busy | Warp instructions per byte | Active threads per warp |
+|---|---|---|---|---|---|---|
+| Motion (`k_motion`) | 1.61 ms | 33 B | 46 % | 66 % | 0.29 | 31.5 |
+| Condensation (`k_condensation`) | 1.05 ms | 17 B | 36 % | 84 % | 0.48 | 18.9 |
+| Liquid water and super-droplets per cell (`k_block_rhow`) | 0.88 ms | 22 B | 54 % | 82 % | 0.29 | 26.4 |
+| Short time step of the dynamics (`k_heve_stage`, 8 per step) | 1.60 ms | – | 43 % | 57 % | 0.25 | 27.1 |
+
+The kernels of the super-droplets (motion, condensation, movement, coalescence) read and write 77 bytes per super-droplet and step: 1.7 ms at 4.0 TB/s, 38 % of their 4.5 ms.
+They are limited by the issue of instructions rather than by the memory: condensation and the sums per cell keep 82–84 % of the issue slots busy, and they execute more warp instructions per byte (0.29–0.48) than the 0.26 at which the GPU is as fast in issuing instructions as in moving the bytes.
+In the condensation, 41 % of the threads of a warp are idle on average, because the super-droplets of a warp need different numbers of Newton steps, and some need substeps.
+The motion reads the velocities of the cells of its super-droplets (gathers) and waits for these reads.
 
 ## 10. Limitations
 
