@@ -182,6 +182,10 @@ struct State {
   float *ecoll = nullptr;        // collision efficiency table ecoll_t(22,0:16), Fortran order
   int32_t *pair = nullptr;       // random permutation of the SDs within each cell (local index), by ord place
   unsigned long long *events = nullptr;  // number of pairs that coalesced (diagnostic)
+  float *erow = nullptr;         // per column k of ecoll_t: its largest efficiency (bound of the substeps)
+  double *coal_stats = nullptr;  // since the start of the run: pairs capped, collisions lost by the cap,
+                                 // cells with substeps, substeps beyond the first (sdm_gpu_coalescence_stats)
+  unsigned int *coal_maxsub = nullptr;  // largest number of substeps of a cell
   int32_t *coal_flag = nullptr;  // per cell: coalescence this step (k_block_flags, k_cell_flags)
   int32_t *cell_count = nullptr; // per cell: SDs, from k_block_rhow (for k_cell_flags)
   float *act_bound = nullptr;    // per cell: an SD of it is an activated droplet for eq_ia below this (k_block_rhow)
@@ -1113,19 +1117,107 @@ struct CoalParams {
   float aslion, aslmw, asl_ff_fac, curvef_fac;
   double dt;
   int all_cells;                 // SDM_Do_coalescence_noncloudy_grids
+  int substep;                   // SDM_coalescence_substep = "adaptive"
   uint32_t k0, k1, rank;
 };
+
+constexpr int kMaxSubsteps = 256;  // substeps of a cell in a step at most: the last one takes the time left
+
+// Columns of Hall's table for the larger radius r3 [um] of a pair: ecoll_t(:,irr-1) and ecoll_t(:,irr),
+// with the weight pp of the second.
+__device__ inline int hall_row(float r3, float& pp) {
+  int irr;
+  if (r3 <= 6.0f) { irr = 1; pp = 0.0f; }
+  else if (r3 <= 10.0f) { pp = 0.5f * r3 - 1.0f; irr = int(pp); pp -= irr; }
+  else if (r3 <= 30.0f) { pp = 0.2f * r3 + 2.0f; irr = int(pp); pp -= irr; }
+  else if (r3 <= 70.0f) { pp = 0.1f * r3 + 5.0f; irr = int(pp); pp -= irr; }
+  else if (r3 <= 100.0f) { pp = (r3 - 70.0f) / 30.0f + 12.0f; irr = int(pp); pp -= irr; }
+  else if (r3 <= 200.0f) { pp = 0.02f * r3 + 11.0f; irr = int(pp); pp -= irr; }
+  else if (r3 <= 300.0f) { pp = 0.01f * r3 + 13.0f; irr = int(pp); pp -= irr; }
+  else { irr = 16; pp = 0.0f; }
+  return irr;
+}
+
+// Expected collisions of one droplet pair of radii r1, r2 [um] in the step: (r1 + r2)^2 E |v1 - v2| ivt,
+// ivt = step / cell volume (ecoll holds pi r^2 per um^2).
+__device__ inline float hall_rate(float r1, float r2, const float* __restrict__ vt, const float* __restrict__ ecoll,
+                                  float ivt) {
+  float sumr = r1 + r2;
+  float r3 = fmaxf(r1, r2), r4 = fminf(r1, r2);
+  float q = 20.0f * (r4 / r3) + 2.0f;
+  float pp;
+  int irr = hall_row(r3, pp);
+  int iqq = int(q);
+  q -= iqq;
+  auto e = [&](int i, int k) { return ecoll[(i - 1) + 22 * k]; };  // ecoll_t(i,k)
+  float ea = (1.0f - q) * e(iqq - 1, irr - 1) + q * e(iqq, irr - 1);
+  float eb = (1.0f - q) * e(iqq - 1, irr) + q * e(iqq, irr);
+  float c_rate = sumr * sumr * ((1.0f - pp) * ea + pp * eb);
+  float dvz = fabsf(terminal_displacement(vt, r1, 1.0f) - terminal_displacement(vt, r2, 1.0f));
+  return c_rate * ivt * dvz;
+}
+
+// Substeps of a cell (the same on all lanes of the warp): the least M with p / floor(xi_max / xi_min) <= M for
+// every pair of its SDs, p the expected events of the pair in the time of ivt (time / cell volume). An SD with
+// B = 8 r^2 E v xi ivt premium <= 1 (E: the largest efficiency of its columns of the table, v its terminal
+// velocity) bounds every pair in which it has the larger radius, since p / floor(xi_max / xi_min) <=
+// 2 p xi_min / xi_max, (r1 + r2)^2 <= 4 r^2 and |v1 - v2| <= v; the pairs of the other SDs are evaluated.
+__device__ int cell_substeps(const int32_t* __restrict__ sl, int freq, const float* __restrict__ r,
+                             const int64_t* __restrict__ n, const float* __restrict__ vt,
+                             const float* __restrict__ ecoll, const float* __restrict__ erow, float ivt,
+                             int ipremium, int lane) {
+  float pmax = 0.0f;  // largest p / floor(xi_max / xi_min) of the evaluated pairs
+  for (int b = 0; b < freq; b += 32) {
+    const int i = b + lane;
+    float ri = 0.0f;
+    int64_t ni = 0;
+    bool check = false;
+    if (i < freq) {
+      const int s = sl[i];
+      ri = r[s];
+      ni = n[s];
+      float pp;
+      const int irr = hall_row(ri, pp);
+      const float e = fmaxf(erow[irr - 1], erow[irr]);
+      check = 8.0f * ri * ri * e * terminal_displacement(vt, ri, 1.0f) * float(ni) * ivt * float(ipremium) > 1.0f;
+    }
+    unsigned mask = __ballot_sync(0xffffffffu, check);
+    while (mask) {
+      const int l = __ffs(mask) - 1;
+      mask &= mask - 1;
+      const float rl = __shfl_sync(0xffffffffu, ri, l);
+      const int64_t nl = __shfl_sync(0xffffffffu, ni, l);
+      for (int j = lane; j < freq; j += 32) {
+        if (j == b + l) continue;
+        const int s = sl[j];
+        const float rj = r[s];
+        const int64_t nj = n[s];
+        if (rj > rl || nj <= 0) continue;
+        const int64_t nmax = max(nl, nj), nmin = min(nl, nj);
+        const float p = hall_rate(rl, rj, vt, ecoll, ivt) * float(nmax) * float(ipremium);
+        pmax = fmaxf(pmax, p / float(nmax / nmin));
+      }
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) pmax = fmaxf(pmax, __shfl_xor_sync(0xffffffffu, pmax, o));
+  if (pmax <= 1.0f) return 1;
+  return int(fminf(ceilf(pmax * 1.0001f), float(kMaxSubsteps)));  // margin for the rounding of p / M
+}
 
 // One warp per listed cell (grid-stride over the list): the random permutation is built by lane 0
 // in the same order (the random numbers are drawn by all lanes), and the pairs, which are
 // disjoint, are shared by the lanes. The operations of every pair are those of one thread per cell.
+// With substeps (p.substep), every substep of a cell takes 1/M of the time left, M from cell_substeps for its SDs as
+// they are then, and pairs the SDs still present by a new permutation; the expected events of every pair then fit
+// the multiplicities.
 __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* __restrict__ ncells,
                               const int32_t* __restrict__ cstart, const int32_t* __restrict__ cend,
                               const int32_t* __restrict__ ord, const double* __restrict__ ivolume,
                               const float* __restrict__ vt_coef, const float* __restrict__ ecoll,
-                              CoalParams p, int64_t* __restrict__ n, float* __restrict__ r,
-                              float* __restrict__ asl, int32_t* __restrict__ perm,
-                              unsigned long long* __restrict__ events, uint8_t* __restrict__ mflag) {
+                              const float* __restrict__ erow, CoalParams p, int64_t* __restrict__ n,
+                              float* __restrict__ r, float* __restrict__ asl, int32_t* __restrict__ perm,
+                              unsigned long long* __restrict__ events, uint8_t* __restrict__ mflag,
+                              double* __restrict__ stats, unsigned int* __restrict__ maxsub) {
   const int lane = threadIdx.x % 32;
   const int64_t nwarps = int64_t(gridDim.x) * blockDim.x / 32;
   const int count = *ncells;
@@ -1135,82 +1227,118 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
     const int s0 = cstart[c];
     const int freq = cend[c] - s0;
     const int32_t* sl = ord + s0;  // the slots of the cell
-
     const uint32_t cu = uint32_t(c);
     int32_t* pm = perm + s0;
-    for (int b = 0; b < freq; b += 32) {  // inside-out Fisher-Yates
-      const int il = b + lane;
-      const int jl = il < freq ? min(int(uniform01(p.k0, p.k1, cu, il, 0, p.rank) * float(il + 1)), il) : 0;
-      const int m = min(32, freq - b);
-      for (int l = 0; l < m; ++l) {
-        const int j = __shfl_sync(0xffffffffu, jl, l);
-        if (lane == 0) {
-          const int i = b + l;
-          if (j != i) pm[i] = pm[j];
-          pm[j] = i;
+    const float* vt = vt_coef + c * kVtCoefs;
+
+    double tleft = p.dt;  // time of the step left for the cell
+    int nsub = 0;         // substeps taken
+    for (;;) {
+      int live = freq;  // SDs of the cell in this substep
+      if (nsub > 0) {
+        // the SDs still present (an SD merged in an earlier substep has multiplicity 0)
+        live = 0;
+        for (int b = 0; b < freq; b += 32) {
+          const int i = b + lane;
+          const bool keep = i < freq && n[sl[i]] > 0;
+          const unsigned mask = __ballot_sync(0xffffffffu, keep);
+          if (keep) pm[live + __popc(mask & ((1u << lane) - 1u))] = i;
+          live += __popc(mask);
+        }
+        __syncwarp();
+      }
+
+      // substeps for the time left, from the SDs as they are now; this one takes 1/M of it (all of it at the
+      // last substep allowed)
+      int msub = 1;
+      if (p.substep && live > 1 && nsub < kMaxSubsteps - 1)
+        msub = cell_substeps(sl, freq, r, n, vt, ecoll, erow, float(ivolume[c] * tleft), live - 1 + live % 2, lane);
+      const double dts = msub == 1 ? tleft : tleft / msub;
+      const float ivt = float(ivolume[c] * dts);
+
+      if (nsub == 0) {
+        for (int b = 0; b < freq; b += 32) {  // inside-out Fisher-Yates
+          const int il = b + lane;
+          const int jl = il < freq ? min(int(uniform01(p.k0, p.k1, cu, il, 0, p.rank) * float(il + 1)), il) : 0;
+          const int m = min(32, freq - b);
+          for (int l = 0; l < m; ++l) {
+            const int j = __shfl_sync(0xffffffffu, jl, l);
+            if (lane == 0) {
+              const int i = b + l;
+              if (j != i) pm[i] = pm[j];
+              pm[j] = i;
+            }
+          }
+        }
+      } else {
+        for (int b = 0; b < live; b += 32) {  // Fisher-Yates of the SDs present
+          const int il = b + lane;
+          const int jl =
+              il < live ? min(int(uniform01(p.k0, p.k1, cu, il, 2 * nsub, p.rank) * float(il + 1)), il) : 0;
+          const int m = min(32, live - b);
+          for (int l = 0; l < m; ++l) {
+            const int j = __shfl_sync(0xffffffffu, jl, l);
+            if (lane == 0) {
+              const int i = b + l;
+              const int v = pm[i];
+              pm[i] = pm[j];
+              pm[j] = v;
+            }
+          }
         }
       }
-    }
-    __syncwarp();
+      __syncwarp();
 
-    const float* vt = vt_coef + c * kVtCoefs;
-    const float ivt = float(ivolume[c] * p.dt);
-    const int ipremium = freq - 1 + freq % 2;
-    for (int m = lane; m < freq / 2; m += 32) {
-      int a = sl[pm[2 * m]], b = sl[pm[2 * m + 1]];
-      float r1 = r[a], r2 = r[b];
-      float sumr = r1 + r2;
-      float r3 = fmaxf(r1, r2), r4 = fminf(r1, r2);
-      float q = 20.0f * (r4 / r3) + 2.0f;
-      int irr;
-      float pp;
-      if (r3 <= 6.0f) { irr = 1; pp = 0.0f; }
-      else if (r3 <= 10.0f) { pp = 0.5f * r3 - 1.0f; irr = int(pp); pp -= irr; }
-      else if (r3 <= 30.0f) { pp = 0.2f * r3 + 2.0f; irr = int(pp); pp -= irr; }
-      else if (r3 <= 70.0f) { pp = 0.1f * r3 + 5.0f; irr = int(pp); pp -= irr; }
-      else if (r3 <= 100.0f) { pp = (r3 - 70.0f) / 30.0f + 12.0f; irr = int(pp); pp -= irr; }
-      else if (r3 <= 200.0f) { pp = 0.02f * r3 + 11.0f; irr = int(pp); pp -= irr; }
-      else if (r3 <= 300.0f) { pp = 0.01f * r3 + 13.0f; irr = int(pp); pp -= irr; }
-      else { irr = 16; pp = 0.0f; }
-      int iqq = int(q);
-      q -= iqq;
-      auto e = [&](int i, int k) { return ecoll[(i - 1) + 22 * k]; };  // ecoll_t(i,k)
-      float ea = (1.0f - q) * e(iqq - 1, irr - 1) + q * e(iqq, irr - 1);
-      float eb = (1.0f - q) * e(iqq - 1, irr) + q * e(iqq, irr);
-      float c_rate = sumr * sumr * ((1.0f - pp) * ea + pp * eb);
-      float dvz = fabsf(terminal_displacement(vt, r1, 1.0f) - terminal_displacement(vt, r2, 1.0f));
-      c_rate = c_rate * ivt * dvz;
-      int64_t na = n[a], nb = n[b];
-      c_rate = c_rate * float(max(na, nb)) * float(ipremium);
+      const int ipremium = live - 1 + live % 2;
+      const uint32_t purpose = nsub == 0 ? 1u : uint32_t(2 * nsub + 1);
+      for (int m = lane; m < live / 2; m += 32) {
+        int a = sl[pm[2 * m]], b = sl[pm[2 * m + 1]];
+        float c_rate = hall_rate(r[a], r[b], vt, ecoll, ivt);
+        int64_t na = n[a], nb = n[b];
+        c_rate = c_rate * float(max(na, nb)) * float(ipremium);
 
-      int64_t ncol = int64_t(c_rate);
-      if (uniform01(p.k0, p.k1, cu, m, 1, p.rank) < c_rate - float(ncol)) ++ncol;
-      if (ncol == 0) continue;
-      if (nb > na) {  // a: larger multiplicity
-        int t = a; a = b; b = t;
-        int64_t tn = na; na = nb; nb = tn;
+        int64_t ncol = int64_t(c_rate);
+        if (uniform01(p.k0, p.k1, cu, m, purpose, p.rank) < c_rate - float(ncol)) ++ncol;
+        if (ncol == 0) continue;
+        if (nb > na) {  // a: larger multiplicity
+          int t = a; a = b; b = t;
+          int64_t tn = na; na = nb; nb = tn;
+        }
+        const int64_t cap = na / nb;
+        if (ncol > cap) {  // collision deficit: the events the multiplicities cannot realize are dropped
+          atomicAdd(&stats[0], 1.0);
+          atomicAdd(&stats[1], double(nb) * double(ncol - cap));
+          ncol = cap;
+        }
+        if (ncol == 0) continue;
+        const bool same = na <= nb * ncol;  // coalescing SDs end with equal multiplicity
+        ++nev;
+        float m1 = r[a] * r[a] * r[a], m2 = r[b] * r[b] * r[b];
+        float rn = expf(logf(m1 * float(ncol) + m2) / 3.0f);
+        r[b] = rn;
+        float asl2 = asl[b] + asl[a] * float(ncol);
+        asl[b] = asl2;
+        if (same) {
+          r[a] = rn;
+          asl[a] = asl2;
+          int64_t n3 = nb / 2;  // 0: SD b is merged and removed in the boundary step
+          n[a] = na - n3;
+          n[b] = n3;
+          if (n3 == 0) mflag[b] = 1;
+        } else {
+          n[a] = na - nb * ncol;
+        }
       }
-      ncol = min(ncol, na / nb);
-      if (ncol == 0) continue;
-      const bool same = na <= nb * ncol;  // coalescing SDs end with equal multiplicity
-      ++nev;
-      float m1 = r[a] * r[a] * r[a], m2 = r[b] * r[b] * r[b];
-      float rn = expf(logf(m1 * float(ncol) + m2) / 3.0f);
-      r[b] = rn;
-      float asl2 = asl[b] + asl[a] * float(ncol);
-      asl[b] = asl2;
-      if (same) {
-        r[a] = rn;
-        asl[a] = asl2;
-        int64_t n3 = nb / 2;  // 0: SD b is merged and removed in the boundary step
-        n[a] = na - n3;
-        n[b] = n3;
-        if (n3 == 0) mflag[b] = 1;
-      } else {
-        n[a] = na - nb * ncol;
-      }
+      __syncwarp();  // the next permutation is written by lane 0
+      ++nsub;
+      if (msub == 1) break;
+      tleft -= dts;
     }
-    __syncwarp();  // the next cell's permutation is written by lane 0
+    if (nsub > 1 && lane == 0) {
+      atomicAdd(&stats[2], 1.0);
+      atomicAdd(&stats[3], double(nsub - 1));
+      atomicMax(maxsub, unsigned(nsub));
+    }
   }
   for (int o = 16; o > 0; o >>= 1) nev += __shfl_down_sync(0xffffffffu, nev, o);
   if (lane == 0 && nev) atomicAdd(events, nev);
@@ -2009,7 +2137,8 @@ void free_state() {
                   (void*)S.clocal, (void*)S.bcell, (void*)S.cstart, (void*)S.cend, (void*)S.nsel, (void*)S.stage,
                   (void*)S.skey, (void*)S.skey_sorted, (void*)S.sidx, (void*)S.sidx_sorted, (void*)S.slo,
                   (void*)S.shi, (void*)S.kstart, (void*)S.flags, (void*)S.far, S.cub_tmp, (void*)S.rhow_old,
-                  (void*)S.rhow_new, (void*)S.ivolume, (void*)S.ecoll, (void*)S.events, (void*)S.coal_flag,
+                  (void*)S.rhow_new, (void*)S.ivolume, (void*)S.ecoll, (void*)S.events, (void*)S.erow,
+                  (void*)S.coal_stats, (void*)S.coal_maxsub, (void*)S.coal_flag,
                   (void*)S.cell_count, (void*)S.act_bound,
                   (void*)S.coal_cells, (void*)S.coal_n, (void*)S.bflag, (void*)S.blist, S.pack_send,
                   S.pack_recv, (void*)S.prec, (void*)S.iarea, (void*)S.hist_blk, (void*)S.hist_key,
@@ -2516,6 +2645,11 @@ void sdm_gpu_init(int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS
   SDM_CUDA_CHECK(cudaMalloc(&S.ivolume, sizeof(double) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.ecoll, sizeof(float) * 22 * 17));
   SDM_CUDA_CHECK(cudaMalloc(&S.events, sizeof(unsigned long long)));
+  SDM_CUDA_CHECK(cudaMalloc(&S.erow, sizeof(float) * 17));
+  SDM_CUDA_CHECK(cudaMalloc(&S.coal_stats, sizeof(double) * 4));
+  SDM_CUDA_CHECK(cudaMalloc(&S.coal_maxsub, sizeof(unsigned int)));
+  SDM_CUDA_CHECK(cudaMemset(S.coal_stats, 0, sizeof(double) * 4));
+  SDM_CUDA_CHECK(cudaMemset(S.coal_maxsub, 0, sizeof(unsigned int)));
   SDM_CUDA_CHECK(cudaMalloc(&S.coal_flag, sizeof(int32_t) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.cell_count, sizeof(int32_t) * nc));
   SDM_CUDA_CHECK(cudaMalloc(&S.act_bound, sizeof(float) * nc));
@@ -2901,6 +3035,12 @@ void sdm_gpu_compare_condensation(const float* sdr, const double* rhow_old, cons
 // that the random numbers of the run before are not used again).
 void sdm_gpu_coalescence_setup(const float* ecoll_t, int seed, int rank, int64_t first_step) {
   SDM_CUDA_CHECK(cudaMemcpy(S.ecoll, ecoll_t, sizeof(float) * 22 * 17, cudaMemcpyHostToDevice));
+  float erow[17];
+  for (int k = 0; k < 17; ++k) {
+    erow[k] = 0.0f;
+    for (int i = 0; i < 22; ++i) erow[k] = std::max(erow[k], ecoll_t[i + 22 * k]);
+  }
+  SDM_CUDA_CHECK(cudaMemcpy(S.erow, erow, sizeof(erow), cudaMemcpyHostToDevice));
   S.seed = uint32_t(seed);
   S.rank = uint32_t(rank);
   S.coal_step = uint32_t(first_step);
@@ -2910,9 +3050,10 @@ void sdm_gpu_coalescence_setup(const float* ecoll_t, int seed, int rank, int64_t
 // Stochastic coalescence for one microphysics step. dens, temp and pres are the fields after
 // the condensation update (for the terminal velocity and activation). SDs must still be
 // sorted by cell (sdm_gpu_condensation). With with_totals, returns the totals of
-// multiplicity and of multiplicity * r^3 before and after, and the number of coalescing pairs.
+// multiplicity and of multiplicity * r^3 before and after, and the number of coalescing pairs. substep: 1 for
+// the substeps of SDM_coalescence_substep = "adaptive".
 void sdm_gpu_coalescence(const double* dens, const double* temp, const double* pres, double dt,
-                         float aslion, float aslmw, int all_cells, int with_totals,
+                         float aslion, float aslmw, int all_cells, int substep, int with_totals,
                          double* n_before, double* n_after, double* m_before, double* m_after,
                          int64_t* events) {
   const int64_t nc = S.g.size();
@@ -2939,6 +3080,7 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
   p.curvef_fac = 3.3E-7f * 1.0e6f;  // CurveF [m K] -> [um K]
   p.dt = dt;
   p.all_cells = all_cells;
+  p.substep = substep;
   p.k0 = S.seed;
   p.k1 = S.coal_step++;
   p.rank = S.rank;
@@ -2974,7 +3116,8 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
     coal_blocks = nsm * std::max(per_sm, 1);
   }
   k_coalescence<<<coal_blocks, 128, 0, S.stream>>>(S.coal_cells, S.coal_n, S.cstart, S.cend, S.ord, S.ivolume,
-                                                   S.mf.vt, S.ecoll, p, S.n, S.r, S.asl, S.pair, S.events, S.mflag);
+                                                   S.mf.vt, S.ecoll, S.erow, p, S.n, S.r, S.asl, S.pair, S.events,
+                                                   S.mflag, S.coal_stats, S.coal_maxsub);
   SDM_CUDA_CHECK(cudaGetLastError());
   if (with_totals) {
     SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
@@ -2983,6 +3126,17 @@ void sdm_gpu_coalescence(const double* dens, const double* temp, const double* p
     *events = int64_t(ev);
     totals(n_after, m_after);
   }
+}
+
+// Coalescence since the start of the run: pairs whose events were capped by the multiplicities, collisions
+// lost by the cap (events beyond floor(xi_max / xi_min) times xi_min), cells that took substeps, substeps
+// beyond the first, and the largest number of substeps of a cell.
+void sdm_gpu_coalescence_stats(double* out) {
+  unsigned int m = 0;
+  SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
+  SDM_CUDA_CHECK(cudaMemcpy(out, S.coal_stats, sizeof(double) * 4, cudaMemcpyDeviceToHost));
+  SDM_CUDA_CHECK(cudaMemcpy(&m, S.coal_maxsub, sizeof(m), cudaMemcpyDeviceToHost));
+  out[4] = double(m);
 }
 
 // Liquid water density before and after the last condensation step.

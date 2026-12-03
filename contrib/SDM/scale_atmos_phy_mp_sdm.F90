@@ -49,6 +49,7 @@ module scale_atmos_phy_mp_sdm
    public :: ATMOS_PHY_MP_sdm_random_setup
    public :: ATMOS_PHY_MP_sdm_tracer_setup
    public :: ATMOS_PHY_MP_sdm_finalize
+   public :: ATMOS_PHY_MP_sdm_coalescence_report
    public :: ATMOS_PHY_MP_sdm_tendency
    public :: ATMOS_PHY_MP_sdm_restart_create
    public :: ATMOS_PHY_MP_sdm_check_slots_zarr
@@ -90,6 +91,12 @@ module scale_atmos_phy_mp_sdm
    logical, save     :: MP_do_autoconversion = .true.
    logical, save     :: MP_do_precipitation  = .true.
    logical, save     :: MP_do_movement = .true.
+
+   ! coalescence: "adaptive" (a cell takes substeps so that the expected events of every pair of super-droplets fit
+   ! their multiplicities, doc/COALESCENCE_SUBSTEP.md) or "none" (one step; the events beyond the multiplicities
+   ! are dropped, Shima et al., 2009)
+   character(len=H_SHORT), save :: SDM_coalescence_substep = "none"
+   logical, save     :: coal_substep = .false.    ! SDM_coalescence_substep = "adaptive"
 
    real(RP_MP), save :: SDM_sdnmlvol = 1.E+6_RP_MP ! Normal volume for number concentration of S.D. [m3]
    real(RP_MP), save :: SDM_inisdnc  = 128.0_RP_MP ! Number of super droplets per sdm_nmlvol at initial [1/m^3]
@@ -427,6 +434,7 @@ contains
          MP_do_autoconversion, &
          MP_do_precipitation,  &
          MP_do_movement,       &
+         SDM_coalescence_substep, &
          SDM_FLAG_tracking,   &
          SDM_sdnmlvol,        &
          SDM_inisdnc,         &
@@ -490,6 +498,17 @@ contains
          call PRC_abort
       endif
       LOG_NML(PARAM_ATMOS_PHY_MP_SDM)
+
+      select case( trim(SDM_coalescence_substep) )
+      case( "adaptive" )
+         coal_substep = .true.
+      case( "none" )
+         coal_substep = .false.
+      case default
+         LOG_ERROR("ATMOS_PHY_MP_sdm_setup",*) 'SDM_coalescence_substep must be "adaptive" or "none": ', &
+              trim(SDM_coalescence_substep)
+         call PRC_abort
+      end select
 
       !--- read namelist
       rewind(IO_FID_CONF)
@@ -836,6 +855,38 @@ contains
 #endif
 
    end subroutine ATMOS_PHY_MP_sdm_finalize
+
+   !-----------------------------------------------------------------------------
+   !> totals of the coalescence over the run (all processes) in the LOG: the pairs whose events were capped by the
+   !> multiplicities and the collisions lost by the cap (the collision deficit), and the substeps of
+   !> SDM_coalescence_substep = "adaptive"
+   subroutine ATMOS_PHY_MP_sdm_coalescence_report
+      use mpi
+      use scale_prc, only: &
+         PRC_LOCAL_COMM_WORLD
+      use m_sdm_coalescence, only: &
+         sdm_coales_stats
+      real(DP) :: stats(5), total(4), largest
+      integer :: ierr
+
+      stats(:) = sdm_coales_stats(:)
+#ifdef SCALE_CUDA
+      if( SDM_use_cuda ) call sdm_gpu_coalescence_stats( stats )
+#endif
+      call MPI_Allreduce( stats(1:4), total, 4, MPI_DOUBLE_PRECISION, MPI_SUM, PRC_LOCAL_COMM_WORLD, ierr )
+      call MPI_Allreduce( stats(5), largest, 1, MPI_DOUBLE_PRECISION, MPI_MAX, PRC_LOCAL_COMM_WORLD, ierr )
+
+      LOG_NEWLINE
+      LOG_INFO("ATMOS_PHY_MP_sdm_coalescence_report",*) 'Coalescence over the run (all processes)'
+      LOG_INFO_CONT(*) 'pairs capped by the multiplicities : ', total(1)
+      LOG_INFO_CONT(*) 'collisions lost by the cap         : ', total(2)
+      if( coal_substep ) then
+         LOG_INFO_CONT(*) 'steps of a cell with substeps      : ', total(3)
+         LOG_INFO_CONT(*) 'substeps beyond the first         : ', total(4)
+         LOG_INFO_CONT(*) 'largest substeps of a cell        : ', nint(largest)
+      endif
+
+   end subroutine ATMOS_PHY_MP_sdm_coalescence_report
 
    !-----------------------------------------------------------------------------
    !> Cloud Microphysics
@@ -3681,7 +3732,7 @@ contains
             !$acc data copyin(DENS, TEMP, PRES)
             !$acc host_data use_device(DENS, TEMP, PRES)
             call sdm_gpu_coalescence( DENS, TEMP, PRES, dt, aslion(1), aslmw(1),            &
-                                      merge(1, 0, SDM_Do_coalescence_noncloudy_grids), 1,  &
+                                      merge(1, 0, SDM_Do_coalescence_noncloudy_grids), merge(1, 0, coal_substep), 1, &
                                       gpu_n0, gpu_n1, gpu_m0, gpu_m1, gpu_events )
             !$acc end host_data
             !$acc end data
@@ -3746,7 +3797,7 @@ contains
 
                ivolumeB(:,:,:) = ivolume(KSB:KEB,ISB:IEB,JSB:JEB)
 
-               call sdm_coales_rp( dim, dt, ivolumeB(:,:,:),                                 & ! [IN]
+               call sdm_coales_rp( dim, dt, ivolumeB(:,:,:), coal_substep,                   & ! [IN]
                   sdnum_t, sdnumasl, pwork_t_rp(1:sdnum_t,t),                                & ! [IN]
                   sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t),                     & ! [IN]
                   idx(sst_t:sen_t), sdrk(sst_t:sen_t), sdri(sst_t:sen_t), sdrj(sst_t:sen_t), & ! [INOUT]
@@ -3795,7 +3846,7 @@ contains
                      sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t), & ! [IN]
                      flag_cloudy(:) )                                         ! [IN, OPTIONAL]
 
-                  call sdm_coales_rp( dim, dt, ivolumeB(:,:,:),                                   & ! [IN]
+                  call sdm_coales_rp( dim, dt, ivolumeB(:,:,:), coal_substep,                     & ! [IN]
                      sdnum_t, sdnumasl, pwork_t_rp(1:sdnum_t,t),                                  & ! [IN]
                      sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t),                       & ! [IN]
                      idx(sst_t:sen_t), sdrk(sst_t:sen_t), sdri(sst_t:sen_t), sdrj(sst_t:sen_t),   & ! [INOUT]
@@ -3995,7 +4046,8 @@ contains
          call PROF_rapstart('MP_SDM_autoconversion', 2)
          !$acc host_data use_device(DENS, TEMP, PRES)
          call sdm_gpu_coalescence( DENS, TEMP, PRES, dt, aslion(1), aslmw(1), &
-                                   merge(1, 0, SDM_Do_coalescence_noncloudy_grids), 0, d1, d2, d3, d4, nev )
+                                   merge(1, 0, SDM_Do_coalescence_noncloudy_grids), merge(1, 0, coal_substep), 0, &
+                                   d1, d2, d3, d4, nev )
          !$acc end host_data
          call PROF_rapend('MP_SDM_autoconversion', 2)
       endif
@@ -5101,7 +5153,7 @@ contains
 
                ivolumeB(:,:,:) = ivolume(KSB:KEB,ISB:IEB,JSB:JEB)
 
-               call sdm_coales_ipos( dim, dt, ivolumeB(:,:,:),                               & ! [IN]
+               call sdm_coales_ipos( dim, dt, ivolumeB(:,:,:), coal_substep,                 & ! [IN]
                   sdnum_t, sdnumasl, pwork_t_rp(1:sdnum_t,t),                                & ! [IN]
                   sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t),                     & ! [IN]
                   idx(sst_t:sen_t), sdqk(sst_t:sen_t), sdqi(sst_t:sen_t), sdqj(sst_t:sen_t), & ! [INOUT]
@@ -5146,7 +5198,7 @@ contains
                      sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t), & ! [IN]
                      flag_cloudy(:) )                                         ! [IN, OPTIONAL]
 
-                  call sdm_coales_ipos( dim, dt, ivolumeB(:,:,:),                               & ! [IN]
+                  call sdm_coales_ipos( dim, dt, ivolumeB(:,:,:), coal_substep,                 & ! [IN]
                      sdnum_t, sdnumasl, pwork_t_rp(1:sdnum_t,t),                                & ! [IN]
                      sort_freq(:), sort_tag(:), coales_pair_t(1:sdnum_t,t),                     & ! [IN]
                      idx(sst_t:sen_t), sdqk(sst_t:sen_t), sdqi(sst_t:sen_t), sdqj(sst_t:sen_t), & ! [INOUT]

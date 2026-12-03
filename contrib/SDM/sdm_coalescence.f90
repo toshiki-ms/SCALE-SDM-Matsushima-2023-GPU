@@ -27,8 +27,14 @@ module m_sdm_coalescence
   public :: sdm_coales_kernel_table
   public :: sdm_coales_preparation, sdm_coales_rp, sdm_coales_ipos
 
+  !> Since the start of the run: pairs whose events were capped by the multiplicities, collisions lost by the
+  !! cap, cells that took substeps (SDM_coalescence_substep = "adaptive"), substeps beyond the first, and the
+  !! largest number of substeps of a cell
+  real(DP), public, save :: sdm_coales_stats(5) = 0.0_DP
+
   integer, parameter :: RP_RND = RP_MP
   integer, parameter :: freq_max_limit = 4096
+  integer, parameter :: max_substeps = 256  ! substeps of a cell at most (beyond, the cap acts and is counted)
   integer(IP_ND) :: MERGED = (-2_8)**(IP_ND*8-1)
 
   real(RP_MP) :: ratcol(21), r0col(15), ecoll(15,21)
@@ -162,10 +168,157 @@ contains
 
        end do
 
+       ! the SD without a pair, so that icp lists all SDs of the cell (sdm_coales_substeps)
+       if( mod(sort_freqm,2) == 1 ) then
+          icp(sort_tagm + sort_freqm) = sort_id( sort_tagm + perm(sort_freqm) )
+       endif
+
     end do
 
     return
  end subroutine sdm_coales_preparation
+
+  !> Columns irr-1 and irr of ecoll_t for the larger radius r3 [um] of a pair, with the weight p of the second
+  pure subroutine hall_column( r3, irr, p )
+    real(RP_MP), intent(in)  :: r3
+    integer,     intent(out) :: irr
+    real(RP_MP), intent(out) :: p
+
+    if( r3 <= 6.0_RP_MP ) then
+       irr = 1
+       p = 0.0_RP_MP
+    elseif( r3 <= 10.0_RP_MP ) then
+       p = 0.5_RP_MP * r3 - 1.0_RP_MP
+       irr = p
+       p = p - irr
+    elseif( r3 <= 30.0_RP_MP ) then
+       p = 0.2_RP_MP * r3 + 2.0_RP_MP
+       irr = p
+       p = p - irr
+    elseif( r3 <= 70.0_RP_MP ) then
+       p = 0.1_RP_MP * r3 + 5.0_RP_MP
+       irr = p
+       p = p - irr
+    elseif( r3 <= 100.0_RP_MP ) then
+       p = ( r3 - 70.0_RP_MP ) / 30.0_RP_MP + 12.0_RP_MP
+       irr = p
+       p = p - irr
+    elseif( r3 <= 200.0_RP_MP ) then
+       p = 0.02_RP_MP * r3 + 11.0_RP_MP
+       irr = p
+       p = p - irr
+    elseif( r3 <= 300.0_RP_MP ) then
+       p = 0.01_RP_MP * r3 + 13.0_RP_MP
+       irr = p
+       p = p - irr
+    else
+       irr = 16
+       p = 0.0_RP_MP
+    endif
+
+  end subroutine hall_column
+
+  !> Hall's kernel without the velocity difference, (r1 + r2)^2 E [m^2] (r1, r2 in um; ecoll_t of
+  !! sdm_coales_kernel_table)
+  pure function hall_area( r1, r2, ecoll_t ) result( area )
+    real(RP_MP), intent(in) :: r1, r2
+    real(RP_MP), intent(in) :: ecoll_t(22,0:16)
+    real(RP_MP) :: area
+    real(RP_MP) :: sumr, r3, r4, q, p, a, b
+    integer :: irr, iqq
+
+    sumr = r1 + r2
+    r3 = max( r1, r2 )
+    r4 = min( r1, r2 )
+    q  = 20.0_RP_MP * ( r4 / r3 ) + 2.0_RP_MP
+    call hall_column( r3, irr, p )
+    iqq = q
+    q = q - iqq
+
+    a = (1.0_RP_MP - q) * ecoll_t(iqq-1,irr-1) + q * ecoll_t(iqq,irr-1)
+    b = (1.0_RP_MP - q) * ecoll_t(iqq-1,irr)   + q * ecoll_t(iqq,irr)
+    area = sumr * sumr * ( (1.0_RP_MP - p) * a + p * b )
+
+  end function hall_area
+
+  !> Substeps of each cell for SDM_coalescence_substep = "adaptive": the least M with
+  !! p / floor(xi_max / xi_min) <= M for every pair of SDs of the cell, p the expected events of the pair in the
+  !! time for which ivolume * dt is given (the time left / cell volume, from sdm_coales_substep_next). An SD with
+  !! B = 8 r^2 E v xi ivt premium <= 1 (E: the largest efficiency of its columns of the table, v the largest
+  !! terminal velocity of the cell) bounds every pair in which it has the larger radius, since p / floor(xi_max / xi_min) <=
+  !! 2 p xi_min / xi_max, (r1 + r2)^2 <= 4 r^2 and |v1 - v2| <= v; the pairs of the other SDs are evaluated.
+  !! icp lists the SDs of each cell (sdm_coales_preparation).
+  subroutine sdm_coales_substeps( &
+     dim, dt, ivolume, &
+     sd_num, sd_vz, &
+     sort_freq, sort_tag, icp, &
+     sd_n, sd_r, &
+     nsub )
+    integer, intent(in) :: dim
+    real(DP), intent(in) :: dt              ! time step
+    real(RP), intent(in) :: ivolume(dim) ! inverse of cell volume
+    integer, intent(in) :: sd_num    ! Number of super-droplets
+    real(RP_MP), intent(in) :: sd_vz(1:sd_num) ! terminal velocity of super-droplets
+    integer, intent(in) :: sort_freq(dim+1) ! number of super-droplets in each SD-grid
+    integer, intent(in) :: sort_tag(dim+1) ! accumulated number of super-droplets in each SD-grid -1
+    integer, intent(in) :: icp(1:sd_num) ! the SDs of each cell
+    integer(IP_ND), intent(in) :: sd_n(1:sd_num)  ! multiplicity of super-droplets
+    real(RP_MP),    intent(in) :: sd_r(1:sd_num)  ! equivalent radius of super-droplets
+    integer, intent(out) :: nsub(dim) ! substeps of each cell
+
+    real(RP_MP) :: ecoll_t(22,0:16), ecol_max(0:16)
+    real(RP_MP) :: ivt, pmax, p, e, w, vmax
+    integer(IP_ND) :: nmax, nmin
+    integer :: freq, tag, ipremium, irr
+    integer :: i, j, k, m, si, sj
+
+    call sdm_coales_kernel_table( ecoll_t )
+    do k = 0, 16
+       ecol_max(k) = maxval( ecoll_t(:,k) )
+    enddo
+
+    do m = 1, dim
+       nsub(m) = 1
+       freq = sort_freq(m)
+       if( freq <= 1 ) cycle
+       tag = sort_tag(m)
+       ivt = ivolume(m) * dt
+       ipremium = freq - 1 + mod(freq,2)
+
+       ! the largest terminal velocity of the cell bounds |v1 - v2|: sd_vz is that of the radius at the start of the
+       ! step, so it need not grow with the radius in the later substeps
+       vmax = 0.0_RP_MP
+       do i = 1, freq
+          vmax = max( vmax, abs(sd_vz(icp(tag + i))) )
+       enddo
+
+       pmax = 0.0_RP_MP
+       do i = 1, freq
+          si = icp(tag + i)
+          call hall_column( sd_r(si), irr, w )
+          e = max( ecol_max(irr-1), ecol_max(irr) )
+          if( 8.0_RP_MP * sd_r(si) * sd_r(si) * e * vmax * real(sd_n(si),RP_MP) * ivt &
+              * real(ipremium,RP_MP) <= 1.0_RP_MP ) cycle
+          do j = 1, freq
+             if( j == i ) cycle
+             sj = icp(tag + j)
+             if( sd_r(sj) > sd_r(si) .or. sd_n(sj) <= 0 ) cycle
+             nmax = max( sd_n(si), sd_n(sj) )
+             nmin = min( sd_n(si), sd_n(sj) )
+             p = hall_area( sd_r(si), sd_r(sj), ecoll_t ) * ivt * abs( sd_vz(si) - sd_vz(sj) ) &
+                 * real(nmax,RP_MP) * real(ipremium,RP_MP)
+             pmax = max( pmax, p / real(nmax/nmin,RP_MP) )
+          enddo
+       enddo
+       ! margin 1.0001 for the rounding of p / M
+       if( pmax * 1.0001_RP_MP >= real(max_substeps,RP_MP) ) then
+          nsub(m) = max_substeps
+       elseif( pmax > 1.0_RP_MP ) then
+          nsub(m) = ceiling( pmax * 1.0001_RP_MP )
+       endif
+    enddo
+
+  end subroutine sdm_coales_substeps
 
   !> Hall's collision efficiency table scaled to pi*r^2 [m^2] (r in um), extended at the table
   !! boundaries; the same table as ecoll_t in sdm_coales_main (used by the GPU version)
@@ -203,8 +356,6 @@ contains
     use m_sdm_random_mt, only: &
        RANDOM_uniform, &
        msize => MINSIZE_RANDOM_SP
-    use m_sdm_common, only: &
-       ONE_PI
 
     integer, intent(in) :: dim
     real(DP), intent(in) :: dt              ! tims step
@@ -224,7 +375,6 @@ contains
     logical, intent(out) :: flag_droplet_merged_incell(dim)
     integer(IP_ND), intent(out) :: ncol(sd_num/2)
 
-    real(RP_MP), parameter :: micro2m = 1.E-6_RP_MP           ! converter of unit [micro m] => [m]
     ! working array
     real(RP_RND)   :: sd_rand(max(msize,ceiling(sd_num/2/real(4))*4)) ! random numbers
     real(RP_MP)    :: c_rate(1:sd_num/2) ! coalescence probability
@@ -240,22 +390,16 @@ contains
     real(RP_MP) :: sd_m2   ! with large/small multiplicity
     real(RP_MP) :: sd_r1   ! radius of super-droplets
     real(RP_MP) :: sd_r2   ! with large/small multiplicity
-    real(RP_MP) :: sd_r3   ! radius of super-droplets
-    real(RP_MP) :: sd_r4   ! with large/small multiplicity
-    !real(RP_MP) :: sd_rk1  ! index[k/real] of super-droplets with large multiplicity
     real(RP_MP) :: dvz     ! difference in terminal velocity of a pair of super-droplets
-    real(RP_MP) :: sumr
     real(RP_MP) :: frac    ! fraction parts
-    real(RP_MP) :: rq      ! radius ratio of a pair of super-droplets
-    real(RP_MP) :: p       ! temporary
-    real(RP_MP) :: q       ! temporary
+    real(DP)    :: ncapped ! pairs whose events were capped by the multiplicities
+    real(DP)    :: nlost   ! collisions lost by the cap
 
     integer(IP_ND) :: sd_nmax  ! maximum multiplicity
     integer(IP_ND) :: sd_n1    ! multiplicity of super-droplets with large multiplicity
     integer(IP_ND) :: sd_n2    ! multiplicity of super-droplets  with small multiplicity
     integer(IP_ND) :: sd_n3    ! multiplicity of super-droplets  with small multiplicity
 
-    integer :: irr, iqq           ! index of coef.
     integer :: i, k, m, n
     integer :: tc, tp             ! index
 
@@ -266,10 +410,7 @@ contains
 
     integer :: sort_tag2(dim+1) ! number of super-droplets in each SD-grid
 
-    real(RP_MP) :: a, b, c
     real(RP_MP) :: ecoll_t(22,0:16)
-    real(RP_MP) :: e1, e2, e3, e4
-    !real(RP_MP) :: scale(8), offset1(8), offset2(8)
 
     sort_tag2(1) = 0
     do m=2, dim+1
@@ -280,48 +421,10 @@ contains
        endif
     enddo
 
-    ! modify kernel table for table boundary
-    do k = 1, 15
-       do i = 1, 21
-          ecoll_t(i,k) = ecoll(k,i)
-          if( k==15 ) then
-             ! limiter
-             ecoll_t(i,k) = min(ecoll_t(i,k), 1.0_RP_MP)
-          endif
-          ! scaling
-          ecoll_t(i,k) = ecoll_t(i,k) * ONE_PI * ( micro2m * micro2m )
-       enddo
-    enddo
-    ecoll_t(:,0) = ecoll_t(:,1)
-    ecoll_t(:,16) = ecoll_t(:,15)
-    ecoll_t(22,:) = ecoll_t(21,:)
+    ncapped = 0.0_DP
+    nlost = 0.0_DP
 
-!!$    scale(1) = 0.0_RP_MP
-!!$    scale(2) = 0.5_RP_MP
-!!$    scale(3) = 0.2_RP_MP
-!!$    scale(4) = 0.1_RP_MP
-!!$    scale(5) = 1.0_RP_MP / 30.0_RP_MP
-!!$    scale(6) = 0.02_RP_MP
-!!$    scale(7) = 0.01_RP_MP
-!!$    scale(8) = 0.0_RP_MP
-!!$
-!!$    offset1(1) = 0
-!!$    offset1(2) = r0col(1)
-!!$    offset1(3) = r0col(3)
-!!$    offset1(4) = r0col(7)
-!!$    offset1(5) = r0col(11)
-!!$    offset1(6) = r0col(12)
-!!$    offset1(7) = r0col(14)
-!!$    offset1(8) = r0col(15)
-!!$
-!!$    offset2(1) = 1.0_RP_MP
-!!$    offset2(2) = 2.0_RP_MP
-!!$    offset2(3) = 4.0_RP_MP
-!!$    offset2(4) = 8.0_RP_MP
-!!$    offset2(5) = 12.0_RP_MP
-!!$    offset2(6) = 13.0_RP_MP
-!!$    offset2(7) = 15.0_RP_MP
-!!$    offset2(8) = 16.0_RP_MP
+    call sdm_coales_kernel_table( ecoll_t )
 
     !### Hall's kernel (m^2) ###!
 
@@ -342,91 +445,7 @@ contains
           icptc = icp(tc)
           icptp = icp(tp)
 
-          sd_r1 = sd_r(icptc)
-          sd_r2 = sd_r(icptp)
-
-          sumr = sd_r1 + sd_r2
-          sd_r3 = max( sd_r1, sd_r2 )
-          sd_r4 = min( sd_r1, sd_r2 )
-
-          rq = sd_r4 / sd_r3
-          q  = 20.0_RP_MP * rq + 2.0_RP_MP
-
-          !! Get index of the array {r0,rat}.
-
-          if( sd_r3 <= 6.0_RP_MP ) then
-             irr = 1
-             p = 0.0_RP_MP
-          elseif( sd_r3 <= 10.0_RP_MP ) then
-             !p = 0.5_RP_MP * ( sd_r3 - 6.0_RP_MP ) + 2.0_RP_MP
-             p = 0.5_RP_MP * sd_r3 - 1.0_RP_MP
-             irr = p
-             p = p - irr
-          elseif( sd_r3 <= 30.0_RP_MP ) then
-             !p = 0.2_RP_MP * ( sd_r3 - 10.0_RP_MP ) + 4.0_RP_MP
-             p = 0.2_RP_MP * sd_r3 + 2.0_RP_MP
-             irr = p
-             p = p - irr
-          elseif( sd_r3 <= 70.0_RP_MP ) then
-             !p = 0.1_RP_MP * ( sd_r3 - 30.0_RP_MP ) + 8.0_RP_MP
-             p = 0.1_RP_MP * sd_r3 + 5.0_RP_MP
-             irr = p
-             p = p - irr
-          elseif( sd_r3 <= 100.0_RP_MP ) then
-             p = ( sd_r3 - 70.0_RP_MP ) / 30.0_RP_MP + 12.0_RP_MP
-             irr = p
-             p = p - irr
-          elseif( sd_r3 <= 200.0_RP_MP ) then
-             !p = 0.02_RP_MP * ( sd_r3 - 100.0_RP_MP ) + 13.0_RP_MP
-             p = 0.02_RP_MP * sd_r3 + 11.0_RP_MP
-             irr = p
-             p = p - irr
-          elseif( sd_r3 <= 300.0_RP_MP ) then
-             !p = 0.01_RP_MP * ( sd_r3 - 200.0_RP_MP ) + 15.0_RP_MP
-             p = 0.01_RP_MP * sd_r3 + 13.0_RP_MP
-             irr = p
-             p = p - irr
-          else
-             irr = 16
-             p = 0.0_RP_MP
-          endif
-
-!!$          if( sd_r3 <= 6.0_RP_MP ) then
-!!$             i=1
-!!$          elseif( sd_r3 <= 10.0_RP_MP ) then
-!!$             i=2
-!!$          elseif( sd_r3 <= 30.0_RP_MP ) then
-!!$             i=3
-!!$          elseif( sd_r3 <= 70.0_RP_MP ) then
-!!$             i=4
-!!$          elseif( sd_r3 <= 100.0_RP_MP ) then
-!!$             i=5
-!!$          elseif( sd_r3 <= 200.0_RP_MP ) then
-!!$             i=6
-!!$          elseif( sd_r3 <= 300.0_RP_MP ) then
-!!$             i=7
-!!$          else
-!!$             i=8
-!!$          endif
-!!$
-!!$          p = scale(i) * ( sd_r3 - offset1(i) ) + offset2(i)
-!!$          irr = int(p)
-!!$          p = p - irr
-
-          iqq = q
-          q = q - iqq
-
-          e1 = ecoll_t(iqq-1,irr-1)
-          e2 = ecoll_t(iqq,  irr-1)
-          e3 = ecoll_t(iqq-1,irr)
-          e4 = ecoll_t(iqq,  irr)
-
-          a = (1.0_RP_MP - q) * e1 + q * e2
-          b = (1.0_RP_MP - q) * e3 + q * e4
-          c = (1.0_RP_MP - p) * a  + p * b
-
-          !! Get c_rate
-          c_rate(sort_tag2m + n) = sumr * sumr * c
+          c_rate(sort_tag2m + n) = hall_area( sd_r(icptc), sd_r(icptp), ecoll_t )
 
        end do
 
@@ -545,7 +564,12 @@ contains
 
           endif
 
-          sd_ncol = min( sd_ncol, int(sd_n1/sd_n2,kind=IP_ND) )
+          if( sd_ncol > sd_n1/sd_n2 ) then
+             ! collision deficit: the events the multiplicities cannot realize are dropped
+             ncapped = ncapped + 1.0_DP
+             nlost = nlost + real(sd_n2,DP) * real(sd_ncol - sd_n1/sd_n2,DP)
+             sd_ncol = sd_n1/sd_n2
+          endif
 
           if( sd_ncol==0 ) then
              ! no coalescence
@@ -708,25 +732,105 @@ contains
 
     end do
 
+    if( ncapped > 0.0_DP ) then
+       !$omp atomic
+       sdm_coales_stats(1) = sdm_coales_stats(1) + ncapped
+       !$omp atomic
+       sdm_coales_stats(2) = sdm_coales_stats(2) + nlost
+    endif
+
     return
  end subroutine sdm_coales_main
 
+  !> Next substep of the cells with time left (SDM_coalescence_substep = "adaptive"): from the SDs listed by icp as
+  !! they are now, the substeps M for the time left of each cell (sdm_coales_substeps; 1 at the last substep
+  !! allowed), and the inverse cell volume for a substep of 1/M of the time left (sdm_coales_main takes
+  !! ivolume * dt). The time left and the substeps taken are updated.
+  subroutine sdm_coales_substep_next( &
+     dim, dt, ivolume, last, &
+     sd_num, sd_vz, &
+     sort_freq, sort_tag, icp, &
+     sd_n, sd_r, &
+     tleft, ntaken, ivolume_sub )
+    integer, intent(in) :: dim
+    real(DP), intent(in) :: dt              ! time step
+    real(RP), intent(in) :: ivolume(dim) ! inverse of cell volume
+    logical, intent(in) :: last ! the last substep allowed: the cells take all their time left
+    integer, intent(in) :: sd_num    ! Number of super-droplets
+    real(RP_MP), intent(in) :: sd_vz(1:sd_num) ! terminal velocity of super-droplets
+    integer, intent(in) :: sort_freq(dim+1) ! number of super-droplets in each SD-grid
+    integer, intent(in) :: sort_tag(dim+1) ! accumulated number of super-droplets in each SD-grid -1
+    integer, intent(in) :: icp(1:sd_num) ! the SDs of each cell
+    integer(IP_ND), intent(in) :: sd_n(1:sd_num)  ! multiplicity of super-droplets
+    real(RP_MP),    intent(in) :: sd_r(1:sd_num)  ! equivalent radius of super-droplets
+    real(DP), intent(inout) :: tleft(dim) ! time of the step left of each cell (0: done)
+    integer, intent(inout) :: ntaken(dim) ! substeps taken by each cell
+    real(RP), intent(out) :: ivolume_sub(dim) ! inverse of cell volume * time of this substep / dt
+
+    real(RP) :: ivolume_left(dim) ! inverse of cell volume * time left / dt
+    integer :: nsub(dim)
+    integer :: m
+
+    ivolume_left(:) = ivolume(:) * real(tleft(:) / dt, RP)
+    if( last ) then
+       nsub(:) = 1
+    else
+       call sdm_coales_substeps( dim, dt, ivolume_left, sd_num, sd_vz, sort_freq, sort_tag, icp, sd_n, sd_r, nsub )
+    endif
+
+    do m = 1, dim
+       if( tleft(m) <= 0.0_DP ) then
+          ivolume_sub(m) = 0.0_RP
+       elseif( nsub(m) == 1 ) then
+          ivolume_sub(m) = ivolume_left(m)
+          tleft(m) = 0.0_DP
+          ntaken(m) = ntaken(m) + 1
+       else
+          ivolume_sub(m) = ivolume_left(m) / real(nsub(m),RP)
+          tleft(m) = tleft(m) - tleft(m) / real(nsub(m),DP)
+          ntaken(m) = ntaken(m) + 1
+       endif
+    enddo
+
+  end subroutine sdm_coales_substep_next
+
+  !> Add the substeps taken by the cells in a step to sdm_coales_stats
+  subroutine sdm_coales_substep_stats( dim, ntaken )
+    integer, intent(in) :: dim
+    integer, intent(in) :: ntaken(dim) ! substeps taken by each cell
+
+    real(DP) :: ncells, nextra, nmax
+
+    ncells = real(count(ntaken(:) > 1),DP)
+    if( ncells > 0.0_DP ) then
+       nextra = real(sum(ntaken(:) - 1, mask=ntaken(:) > 1),DP)
+       nmax = real(maxval(ntaken(:)),DP)
+       !$omp atomic
+       sdm_coales_stats(3) = sdm_coales_stats(3) + ncells
+       !$omp atomic
+       sdm_coales_stats(4) = sdm_coales_stats(4) + nextra
+       !$omp critical (sdm_coales_stats_max)
+       sdm_coales_stats(5) = max( sdm_coales_stats(5), nmax )
+       !$omp end critical (sdm_coales_stats_max)
+    endif
+
+  end subroutine sdm_coales_substep_stats
+
 !OCL SERIAL
   subroutine sdm_coales_rp( &
-     dim, dt, ivolume, &
+     dim, dt, ivolume, substep, &
      sd_num, sd_numasl, sd_vz, &
      sort_freq, sort_tag, icp, &
      idx, sd_rk, sd_ri, sd_rj, &
      sd_n,sd_r,sd_asl, &
      num_merged )
-    use m_sdm_random_mt, only: &
-       RANDOM_uniform
     use m_sdm_common, only: &
        INVALID
 
     integer, intent(in) :: dim
     real(DP), intent(in) :: dt              ! tims step
     real(RP), intent(in) :: ivolume(dim) ! inverse of cell volume
+    logical, intent(in) :: substep ! SDM_coalescence_substep = "adaptive"
     integer, intent(in) :: sd_num    ! Number of super-droplets
     integer, intent(in) :: sd_numasl ! Number of kind of chemical material contained as water-soluble aerosol in super droplets
     real(RP_MP), intent(in) :: sd_vz(1:sd_num) ! terminal velocity of super-droplets
@@ -748,153 +852,110 @@ contains
 
     ! working array
     integer(IP_ND) :: ncol(sd_num/2)
-    integer(IP_ND) :: sd_ncol ! how many times coalescence occurs
 
-    integer :: m, n
-    integer :: tc, tp             ! index
-    integer :: icptp
-    integer :: sort_tagm
-    integer :: sort_freqm
-    integer :: sort_tag2m
+    real(DP) :: tleft(dim) ! time of the step left of each cell
+    integer :: ntaken(dim) ! substeps taken by each cell
+    real(RP) :: ivolume_sub(dim) ! inverse of cell volume * time of the substep / dt
+    integer, allocatable :: sort_freq_s(:), sort_tag_s(:), icp_s(:) ! pairs of the later substeps
+    integer :: s
 
-    integer :: sort_tag2(dim+1) ! number of super-droplets in each SD-grid
+    num_merged = 0
 
+    if( .not. substep ) then
+       call sdm_coales_main( &
+          dim, dt, ivolume, &
+          sd_num, sd_numasl, sd_vz, &
+          sort_freq, sort_tag, icp, &
+          sd_n,sd_r,sd_asl, &
+          ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+       call set_merged_invalid( sort_freq, sort_tag, icp )
+       return
+    endif
+
+    ! substeps: each takes 1/M of the time left of a cell, M from its SDs as they are then
+    tleft(:) = dt
+    ntaken(:) = 0
+    call sdm_coales_substep_next( dim, dt, ivolume, .false., sd_num, sd_vz, sort_freq, sort_tag, icp, &
+                                  sd_n, sd_r, tleft, ntaken, ivolume_sub )
     call sdm_coales_main( &
-       dim, dt, ivolume, &
+       dim, dt, ivolume_sub, &
        sd_num, sd_numasl, sd_vz, &
        sort_freq, sort_tag, icp, &
        sd_n,sd_r,sd_asl, &
        ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+    call set_merged_invalid( sort_freq, sort_tag, icp )
 
-    ! set merged SD to INVALID
-
-    num_merged = 0
-    if( flag_droplet_merged_inbox ) then
-
-       sort_tag2(1) = 0
-       do m=2, dim+1
-          if( sort_freq(m-1) <= 1 ) then
-             sort_tag2(m) = sort_tag2(m-1)
-          else
-             sort_tag2(m) = sort_tag2(m-1) + sort_freq(m-1)/2
-          endif
+    if( any(tleft(:) > 0.0_DP) ) then
+       allocate( sort_freq_s(dim+1), sort_tag_s(dim+1), icp_s(sd_num) )
+       s = 1
+       do while( any(tleft(:) > 0.0_DP) )
+          s = s + 1
+          ! a new random pairing of the SDs still present in the cells with time left
+          call sdm_coales_preparation( dim, sd_num, idx, sort_freq_s, sort_tag_s, icp_s, tleft(:) > 0.0_DP )
+          call sdm_coales_substep_next( dim, dt, ivolume, s == max_substeps, sd_num, sd_vz, &
+                                        sort_freq_s, sort_tag_s, icp_s, sd_n, sd_r, tleft, ntaken, ivolume_sub )
+          call sdm_coales_main( &
+             dim, dt, ivolume_sub, &
+             sd_num, sd_numasl, sd_vz, &
+             sort_freq_s, sort_tag_s, icp_s, &
+             sd_n,sd_r,sd_asl, &
+             ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+          call set_merged_invalid( sort_freq_s, sort_tag_s, icp_s )
        enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                idx( icptp ) = 0
-                num_merged = num_merged + 1
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_rk( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_ri( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_rj( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
+       deallocate( sort_freq_s, sort_tag_s, icp_s )
     endif
+    call sdm_coales_substep_stats( dim, ntaken )
 
     return
+
+  contains
+
+    !> Set the SDs merged by sdm_coales_main (multiplicity 0) to INVALID
+    subroutine set_merged_invalid( freq, tag, pair )
+      integer, intent(in) :: freq(dim+1), tag(dim+1), pair(1:sd_num)
+
+      integer :: tag2(dim+1)
+      integer :: m, n, tp
+
+      if( .not. flag_droplet_merged_inbox ) return
+
+      tag2(1) = 0
+      do m=2, dim+1
+         if( freq(m-1) <= 1 ) then
+            tag2(m) = tag2(m-1)
+         else
+            tag2(m) = tag2(m-1) + freq(m-1)/2
+         endif
+      enddo
+
+      do m=1, dim
+         if( freq(m) <= 1 ) cycle
+         if( .not. flag_droplet_merged_incell(m) ) cycle
+
+         do n=1, freq(m)/2
+            if( ncol(tag2(m) + n) == MERGED ) then
+               tp = pair( tag(m) + n + freq(m)/2 )
+               idx( tp ) = 0
+               sd_rk( tp ) = INVALID
+               sd_ri( tp ) = INVALID
+               sd_rj( tp ) = INVALID
+               num_merged = num_merged + 1
+            endif
+         end do
+      enddo
+
+    end subroutine set_merged_invalid
+
  end subroutine sdm_coales_rp
 
 !OCL SERIAL
  subroutine sdm_coales_ipos( &
-     dim, dt, ivolume, &
+     dim, dt, ivolume, substep, &
      sd_num, sd_numasl, sd_vz, &
      sort_freq, sort_tag, icp, &
      idx, sd_qk, sd_qi, sd_qj, &
      sd_n, sd_r, sd_asl, &
      num_merged )
-    use m_sdm_random_mt, only: &
-       RANDOM_uniform
     use m_sdm_common, only: &
        IP_POS, &
        INVALID => INVALID_POS
@@ -902,6 +963,7 @@ contains
     integer, intent(in) :: dim
     real(DP), intent(in) :: dt              ! tims step
     real(RP), intent(in) :: ivolume(dim) ! inverse of cell volume
+    logical, intent(in) :: substep ! SDM_coalescence_substep = "adaptive"
     integer, intent(in) :: sd_num    ! Number of super-droplets
     integer, intent(in) :: sd_numasl ! Number of kind of chemical material contained as water-soluble aerosol in super droplets
     real(RP_MP), intent(in) :: sd_vz(1:sd_num) ! terminal velocity of super-droplets
@@ -916,147 +978,107 @@ contains
     real(RP_MP),    intent(inout) :: sd_r(1:sd_num)  ! equivalent radius of super-droplets
     real(RP_MP),    intent(inout) :: sd_asl(1:sd_num,1:sd_numasl) ! aerosol mass of super-droplets
     integer, intent(out) :: num_merged
+
     ! flags
     logical :: flag_droplet_merged_inbox
     logical :: flag_droplet_merged_incell(dim)
 
     ! working array
     integer(IP_ND) :: ncol(sd_num/2)
-    integer(IP_ND) :: sd_ncol ! how many times coalescence occurs
 
-    integer :: m, n
-    integer :: tc, tp             ! index
-    integer :: icptp
-    integer :: sort_tagm
-    integer :: sort_freqm
-    integer :: sort_tag2m
+    real(DP) :: tleft(dim) ! time of the step left of each cell
+    integer :: ntaken(dim) ! substeps taken by each cell
+    real(RP) :: ivolume_sub(dim) ! inverse of cell volume * time of the substep / dt
+    integer, allocatable :: sort_freq_s(:), sort_tag_s(:), icp_s(:) ! pairs of the later substeps
+    integer :: s
 
-    integer :: sort_tag2(dim+1) ! number of super-droplets in each SD-grid
+    num_merged = 0
 
+    if( .not. substep ) then
+       call sdm_coales_main( &
+          dim, dt, ivolume, &
+          sd_num, sd_numasl, sd_vz, &
+          sort_freq, sort_tag, icp, &
+          sd_n,sd_r,sd_asl, &
+          ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+       call set_merged_invalid( sort_freq, sort_tag, icp )
+       return
+    endif
+
+    ! substeps: each takes 1/M of the time left of a cell, M from its SDs as they are then
+    tleft(:) = dt
+    ntaken(:) = 0
+    call sdm_coales_substep_next( dim, dt, ivolume, .false., sd_num, sd_vz, sort_freq, sort_tag, icp, &
+                                  sd_n, sd_r, tleft, ntaken, ivolume_sub )
     call sdm_coales_main( &
-       dim, dt, ivolume, &
+       dim, dt, ivolume_sub, &
        sd_num, sd_numasl, sd_vz, &
        sort_freq, sort_tag, icp, &
        sd_n,sd_r,sd_asl, &
        ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+    call set_merged_invalid( sort_freq, sort_tag, icp )
 
-    ! set merged SD to INVALID
-
-    num_merged = 0
-    if( flag_droplet_merged_inbox ) then
-
-       sort_tag2(1) = 0
-       do m=2, dim+1
-          if( sort_freq(m-1) <= 1 ) then
-             sort_tag2(m) = sort_tag2(m-1)
-          else
-             sort_tag2(m) = sort_tag2(m-1) + sort_freq(m-1)/2
-          endif
+    if( any(tleft(:) > 0.0_DP) ) then
+       allocate( sort_freq_s(dim+1), sort_tag_s(dim+1), icp_s(sd_num) )
+       s = 1
+       do while( any(tleft(:) > 0.0_DP) )
+          s = s + 1
+          ! a new random pairing of the SDs still present in the cells with time left
+          call sdm_coales_preparation( dim, sd_num, idx, sort_freq_s, sort_tag_s, icp_s, tleft(:) > 0.0_DP )
+          call sdm_coales_substep_next( dim, dt, ivolume, s == max_substeps, sd_num, sd_vz, &
+                                        sort_freq_s, sort_tag_s, icp_s, sd_n, sd_r, tleft, ntaken, ivolume_sub )
+          call sdm_coales_main( &
+             dim, dt, ivolume_sub, &
+             sd_num, sd_numasl, sd_vz, &
+             sort_freq_s, sort_tag_s, icp_s, &
+             sd_n,sd_r,sd_asl, &
+             ncol, flag_droplet_merged_inbox, flag_droplet_merged_incell )
+          call set_merged_invalid( sort_freq_s, sort_tag_s, icp_s )
        enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                idx( icptp ) = 0
-                num_merged = num_merged + 1
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_qk( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_qi( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
-       do m=1, dim
-          sort_freqm = sort_freq(m)
-          if( sort_freqm <= 1 ) cycle
-
-          if( .not. flag_droplet_merged_incell(m) ) cycle
-
-          sort_tagm = sort_tag(m)
-          sort_tag2m = sort_tag2(m)
-
-          do n=1, sort_freqm/2
-
-             sd_ncol = ncol(sort_tag2m + n)
-
-             if( sd_ncol == MERGED ) then
-
-                tp = sort_tagm + n + sort_freqm/2
-                icptp = icp(tp)
-                sd_qj( icptp ) = INVALID
-
-             endif
-
-          end do
-
-       enddo
-
+       deallocate( sort_freq_s, sort_tag_s, icp_s )
     endif
+    call sdm_coales_substep_stats( dim, ntaken )
 
     return
+
+  contains
+
+    !> Set the SDs merged by sdm_coales_main (multiplicity 0) to INVALID
+    subroutine set_merged_invalid( freq, tag, pair )
+      integer, intent(in) :: freq(dim+1), tag(dim+1), pair(1:sd_num)
+
+      integer :: tag2(dim+1)
+      integer :: m, n, tp
+
+      if( .not. flag_droplet_merged_inbox ) return
+
+      tag2(1) = 0
+      do m=2, dim+1
+         if( freq(m-1) <= 1 ) then
+            tag2(m) = tag2(m-1)
+         else
+            tag2(m) = tag2(m-1) + freq(m-1)/2
+         endif
+      enddo
+
+      do m=1, dim
+         if( freq(m) <= 1 ) cycle
+         if( .not. flag_droplet_merged_incell(m) ) cycle
+
+         do n=1, freq(m)/2
+            if( ncol(tag2(m) + n) == MERGED ) then
+               tp = pair( tag(m) + n + freq(m)/2 )
+               idx( tp ) = 0
+               sd_qk( tp ) = INVALID
+               sd_qi( tp ) = INVALID
+               sd_qj( tp ) = INVALID
+               num_merged = num_merged + 1
+            endif
+         end do
+      enddo
+
+    end subroutine set_merged_invalid
+
  end subroutine sdm_coales_ipos
 
 end module m_sdm_coalescence
