@@ -187,6 +187,9 @@ In SCMS with the size of the paper on one GPU (7.17×10⁸ super-droplets, 1.04�
 Changes to the original code that also concern the CPU version:
 
 - `sdm_idutil.f90`: with SDM blocks of more than 8 cells, single-precision rounding put a super-droplet just below a cell boundary into the next cell, which led to a NaN radius. The cell index is now computed exactly.
+- `sdm_coalescence.f90`: when the events of a pair take all droplets of the SD with the larger multiplicity (ξ_j = γ̃ ξ_k), the ξ_k droplets formed are shared by the two SDs, ξ'_j = ξ_k − ⌊ξ_k/2⌋ and ξ'_k = ⌊ξ_k/2⌋ (Shima et al., 2009). The original code set ξ'_j = ξ_j − ⌊ξ_k/2⌋: the same for γ̃ = 1, but for γ̃ ≥ 2 it added (γ̃ − 1) ξ_k droplets of the new radius. The GPU version, which followed it, is changed likewise.
+  - This needs γ̃ ≥ 2 events in a pair whose multiplicities are exact multiples (ξ_k = 1 divides all). It did not happen in the warm bubble: the results are bitwise identical before and after the change (CPU and GPU versions, 1800 s).
+  - In a box of 8 cells of 1 m³ with 128 SDs each, multiplicities of 1–2×10⁷ and radii of 5–500 µm (about 70 kg of water per m³), with steps of 30 s, the water Σ ξ R³ grew 1.7×10¹² times in 100 steps (5400 times on the GPU). With `SDM_coalescence_substep = "adaptive"`, it grew more than 10¹⁹ times in the first step, until radii became infinite and then NaN.
 - `sdm_shifta.h`: a replacement for `SHIFTA`, which nvfortran does not provide.
 - `scale_prof.F90`: a Fortran interface to the Fujitsu Power API (`module pwrf`), for systems that provide only the C library `libpwr`.
 - `shallowcloud/bomex-50m/Makefile`: a build directory for BOMEX (the relative paths of `shallowcloud/bomex-2m/Makefile` do not match its location).

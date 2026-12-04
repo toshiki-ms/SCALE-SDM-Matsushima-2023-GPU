@@ -1334,8 +1334,10 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
         if (same) {
           r[a] = rn;
           asl[a] = asl2;
+          // na = nb * ncol: all droplets of a are collected, and the nb droplets formed are shared by the two SDs
+          // (Shima et al., 2009)
           int64_t n3 = nb / 2;  // 0: SD b is merged and removed in the boundary step
-          n[a] = na - n3;
+          n[a] = nb - n3;
           n[b] = n3;
           if (n3 == 0) mflag[b] = 1;
         } else {

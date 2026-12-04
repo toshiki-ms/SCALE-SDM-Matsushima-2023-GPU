@@ -712,8 +712,10 @@ contains
           else
 
              !! coalescent SDs with same multiplicity
+             !! sd_n1 = sd_n2*|sd_ncol|: all droplets of icptc are collected, and the sd_n2 droplets formed are
+             !! shared by the two SDs (Shima et al., 2009)
              sd_n3 = int( sd_n2/2, kind=IP_ND )
-             sd_n1 = sd_n1 - sd_n3
+             sd_n1 = sd_n2 - sd_n3
              sd_n2 = sd_n3
 
              sd_n( icptc )  = sd_n1
