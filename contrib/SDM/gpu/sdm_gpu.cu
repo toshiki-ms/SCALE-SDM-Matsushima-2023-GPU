@@ -798,6 +798,16 @@ __global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const i
 constexpr int kCondItr = 20;
 constexpr float kCondError = 1.0E-2f;
 
+// Ventilation factor of a falling droplet of radius r [um] (SDM_condensation_ventilation; Bayley et al., 2026, a fit to
+// Kinzer and Gunn, 1951, and Pruppacher and Rasmussen, 1979): f = 1 + 1 / (1 / (c1 R^1.963) + 1 / (c2 R^0.702)) with
+// R in m, c1 = 6.954e7, c2 = 1.069e3, at most 20 (R about 3.3 mm). It multiplies the growth rate.
+__device__ __forceinline__ float ventilation_factor(float r) {
+  const float lr = __logf(r * 1.0e-6f);
+  const float a = __expf(-18.057413f - 1.963f * lr);  // 1 / (c1 R^1.963)
+  const float b = __expf(-6.974479f - 0.702f * lr);   // 1 / (c2 R^0.702)
+  return fminf(1.0f + 1.0f / (a + b), 20.0f);
+}
+
 struct CondParams {
   float aslion, aslmw, asl_ff_fac;
 };
@@ -905,8 +915,10 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
 
 // The new radii go to r_new (the radii before the step stay in r for the liquid water). The kernel is bound
 // by its instructions (the arithmetic and the branches of evolve_radius): 32 registers (8 blocks of
-// 256 threads per SM). One thread per SD, also for the rare SDs whose solution needs substeps.
+// 256 threads per SM). One thread per SD, also for the rare SDs whose solution needs substeps. Vent: the
+// growth coefficient of the cell times the ventilation factor at the radius before the step.
 constexpr int kCondThreads = 256;
+template <bool Vent>
 __global__ void __launch_bounds__(kCondThreads, 8)
 k_condensation(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcnt,
                const int32_t* __restrict__ cell, const float* __restrict__ asl, const float* __restrict__ ss,
@@ -916,7 +928,8 @@ k_condensation(const int32_t* __restrict__ bseg, const int32_t* __restrict__ bcn
   for (int s = br.s0 + threadIdx.x; s < br.s1; s += blockDim.x) {
     const int c = cell[s];
     const float eq_b = cdiv(asl[s] * p.aslion, p.aslmw) * p.asl_ff_fac;
-    r_new[s] = evolve_radius(r[s], dtiv_grid[c], eq_a_grid[c], eq_b, ss[c]);
+    const float dtiv = Vent ? dtiv_grid[c] * ventilation_factor(r[s]) : dtiv_grid[c];
+    r_new[s] = evolve_radius(r[s], dtiv, eq_a_grid[c], eq_b, ss[c]);
   }
 }
 
@@ -2964,17 +2977,22 @@ void sdm_gpu_compare_positions(const float* sdrk, const float* sdri, const float
 
 // Condensation / evaporation for one microphysics step. ss, eq_a and dtivfdk are the per-cell
 // coefficients of sdm_condevp_calc_coef. Leaves the liquid water density before and after the
-// step on the device (sdm_gpu_get_rhow).
+// step on the device (sdm_gpu_get_rhow). ventilation: 1 for the ventilation factor of the SDs
+// (SDM_condensation_ventilation).
 void sdm_gpu_condensation(const float* ss, const float* eq_a, const float* dtivfdk, float aslion,
-                          float aslmw, double one_pi, double rho_water) {
+                          float aslmw, double one_pi, double rho_water, int ventilation) {
   CondParams p{};
   p.aslion = aslion;
   p.aslmw = aslmw;
   p.asl_ff_fac = (4.3E-6f * 1.0e18f) / 1.0e12f;  // ASL_FF [m3] -> [um3], [pg] -> [g]
   // the new radii go to the work array, which then becomes the radius array (r_old: the radii
   // before the step)
-  k_condensation<<<block_grid(), kCondThreads, 0, S.stream>>>(S.bseg, S.bcnt, S.cell, S.asl, ss, eq_a, dtivfdk, p,
-                                                              S.r, S.r_old);
+  if (ventilation)
+    k_condensation<true><<<block_grid(), kCondThreads, 0, S.stream>>>(S.bseg, S.bcnt, S.cell, S.asl, ss, eq_a,
+                                                                      dtivfdk, p, S.r, S.r_old);
+  else
+    k_condensation<false><<<block_grid(), kCondThreads, 0, S.stream>>>(S.bseg, S.bcnt, S.cell, S.asl, ss, eq_a,
+                                                                       dtivfdk, p, S.r, S.r_old);
   std::swap(S.r, S.r_old);
   const double fac = 4.0 / 3.0 * one_pi * rho_water;
 const int nw = block_warps();

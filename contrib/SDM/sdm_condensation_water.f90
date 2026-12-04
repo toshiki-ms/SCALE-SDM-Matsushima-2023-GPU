@@ -954,7 +954,7 @@ contains
 
 !OCL SERIAL
    subroutine sdm_condevp_calc_evolution( &
-    dim, SS, eq_a_grid, dtivfdk_grid, dt, &
+    dim, SS, eq_a_grid, dtivfdk_grid, dt, ventilation, &
     sd_num, sd_numasl, &
     idx, sd_asl, &
     sdm_aslmw, sdm_aslion,&
@@ -974,6 +974,7 @@ contains
     real(RP_MP), intent(in) :: eq_a_grid(dim)
     real(RP_MP), intent(in) :: dtivfdk_grid(dim)
     real(DP), intent(in) :: dt  ! tims step of {condensation/evaporation} process
+    logical,  intent(in) :: ventilation ! ventilation factor of the super-droplets (SDM_condensation_ventilation)
     ! particle
     integer,  intent(in)    :: sd_num      ! number of super-droplets
     integer,  intent(in)    :: sd_numasl   ! number of kind of chemical material contained as water-soluble aerosol in super droplets
@@ -992,6 +993,7 @@ contains
     integer(IP_IDX) :: idx_tmp(sd_num)
     real(RP_MP) :: sd_r_tmp(sd_num)
     real(RP_MP) :: eq_b_sd_tmp(sd_num)
+    real(RP_MP) :: fv_sd(sd_num)   ! ventilation factor at the radius before the step (1 without ventilation)
 
     real(RP_MP) :: ivt       ! 1.d0 / t_sd
     real(RP_MP) :: Fac_dd    ! Fd in growth EQ.(R.R.Rogers)
@@ -1068,6 +1070,14 @@ contains
        eq_b_sd(n) = eq_b_sd(n) * ASL_FF_fac
     enddo
 
+    if( ventilation ) then
+       do n = 1, sd_num
+          fv_sd(n) = sdm_ventilation_factor( sd_r(n) )
+       enddo
+    else
+       fv_sd(:) = 1.0_RP_MP
+    endif
+
     l=0
     do i = 1, dim
        if( Ss(i) >= 0 ) then
@@ -1100,7 +1110,7 @@ contains
 
           !### Get the location and variables of Super-Droplets ###!
 
-          dtivFdk = dtivFdk_grid(i)
+          dtivFdk = dtivFdk_grid(i) * fv_sd(n)
           eq_a    = eq_a_grid(i)
           eq_c    = Ss(i)
 
@@ -1183,7 +1193,7 @@ contains
 
              !### Get the location and variables of Super-Droplets ###!
 
-             dtivFdk = dtivFdk_grid(i)
+             dtivFdk = dtivFdk_grid(i) * fv_sd(n)
              eq_a    = eq_a_grid(i)
              eq_c    = Ss(i)
 
@@ -1263,7 +1273,7 @@ contains
 
              !### Get the location and variables of Super-Droplets ###!
 
-             dtivFdk = dtivFdk_grid(i)
+             dtivFdk = dtivFdk_grid(i) * fv_sd(n)
              eq_a    = eq_a_grid(i)
              eq_c    = Ss(i)
 
@@ -1406,7 +1416,7 @@ contains
           i = idx(n)
           if( i<=0 ) cycle
 
-          dtivFdk = dtivFdk_grid(i)
+          dtivFdk = dtivFdk_grid(i) * fv_sd(n)
           eq_a    = eq_a_grid(i)
           eq_b    = eq_b_sd(n)
           !eq_c    = Ss(i)
@@ -1479,7 +1489,7 @@ contains
 
              !### Get the location and variables of Super-Droplets ###!
 
-             dtivFdk = dtivFdk_grid(i)
+             dtivFdk = dtivFdk_grid(i) * fv_sd(list(l))
              eq_a    = eq_a_grid(i)
              eq_c    = Ss(i)
 
@@ -1557,7 +1567,7 @@ contains
 
           !### Get the location and variables of Super-Droplets ###!
 
-          dtivFdk = dtivFdk_grid(i)
+          dtivFdk = dtivFdk_grid(i) * fv_sd(n)
           eq_a    = eq_a_grid(i)
           eq_c    = Ss(i)
 
@@ -2135,5 +2145,19 @@ contains
 
     return
  end subroutine sdm_condevp_update
+
+  !> Ventilation factor of a falling droplet of radius r [um] (SDM_condensation_ventilation; Bayley et al., 2026, a fit
+  !> to Kinzer and Gunn, 1951, and Pruppacher and Rasmussen, 1979): f = 1 + 1 / (1 / (c1 R^1.963) + 1 / (c2 R^0.702))
+  !> with R in m, c1 = 6.954e7, c2 = 1.069e3, at most 20 (R about 3.3 mm). It multiplies the growth rate.
+  elemental function sdm_ventilation_factor( r ) result( fv )
+    real(RP_MP), intent(in) :: r
+    real(RP_MP) :: fv
+    real(RP_MP) :: rm
+
+    rm = r * 1.0E-6_RP_MP
+    fv = min( 1.0_RP_MP + 1.0_RP_MP / ( 1.0_RP_MP / ( 6.954E7_RP_MP * rm**1.963_RP_MP ) &
+                                      + 1.0_RP_MP / ( 1.069E3_RP_MP * rm**0.702_RP_MP ) ), 20.0_RP_MP )
+
+  end function sdm_ventilation_factor
 
 end module m_sdm_condensation_water
