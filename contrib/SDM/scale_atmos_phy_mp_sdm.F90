@@ -97,6 +97,8 @@ module scale_atmos_phy_mp_sdm
    ! are dropped, Shima et al., 2009)
    character(len=H_SHORT), save :: SDM_coalescence_substep = "none"
    logical, save     :: coal_substep = .false.    ! SDM_coalescence_substep = "adaptive"
+   ! ventilation factor of the falling droplets in the condensation / evaporation (doc/CONDENSATION_VENTILATION.md)
+   logical, save     :: SDM_condensation_ventilation = .false.
 
    real(RP_MP), save :: SDM_sdnmlvol = 1.E+6_RP_MP ! Normal volume for number concentration of S.D. [m3]
    real(RP_MP), save :: SDM_inisdnc  = 128.0_RP_MP ! Number of super droplets per sdm_nmlvol at initial [1/m^3]
@@ -435,6 +437,7 @@ contains
          MP_do_precipitation,  &
          MP_do_movement,       &
          SDM_coalescence_substep, &
+         SDM_condensation_ventilation, &
          SDM_FLAG_tracking,   &
          SDM_sdnmlvol,        &
          SDM_inisdnc,         &
@@ -3623,7 +3626,8 @@ contains
             enddo
             !$acc data copyin(gpu_ss, gpu_eq_a, gpu_dtivfdk)
             !$acc host_data use_device(gpu_ss, gpu_eq_a, gpu_dtivfdk)
-            call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR )
+            call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR, &
+                 merge(1, 0, SDM_condensation_ventilation) )
             !$acc end host_data
             !$acc end data
          endif
@@ -3678,6 +3682,7 @@ contains
                pwork_t_rp(1:sdnum_t2,t) = sdr(sst_tb:sen_tb)
                call sdm_condevp_calc_evolution( &
                   dim, SS_grid(:,:,:), eq_a_grid(:,:,:), dtivfdk_grid(:,:,:), dt, & ! [IN]
+                  SDM_condensation_ventilation,                                   & ! [IN]
                   sdnum_t2, sdnumasl, idx(sst_tb:sen_tb), sdasl(sst_tb:sen_tb),   & ! [IN]
                   aslmw(:), aslion(:),                                            & ! [IN]
                   sdr(sst_tb:sen_tb) )                                              ! [INOUT]
@@ -4028,7 +4033,8 @@ contains
          call MP_sdm_gpu_condensation_coefs( KA, KS, KE, IA, IS, IE, JA, JS, JE, &
             QTRC(:,:,:,I_QV), TEMP, PRES, Qdry, dt, gpu_ss, gpu_eq_a, gpu_dtivfdk )
          !$acc host_data use_device(gpu_ss, gpu_eq_a, gpu_dtivfdk, RWORK)
-         call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR )
+         call sdm_gpu_condensation( gpu_ss, gpu_eq_a, gpu_dtivfdk, aslion(1), aslmw(1), CONST_PI, CONST_DWATR, &
+              merge(1, 0, SDM_condensation_ventilation) )
          call sdm_gpu_get_rhow( RWORK(:,:,:,1), RWORK(:,:,:,2) )
          !$acc end host_data
          call PROF_rapend('MP_SDM_condensation', 2)
@@ -5069,6 +5075,7 @@ contains
                pwork_t_rp(1:sdnum_t2,t) = sdr(sst_tb:sen_tb)
                call sdm_condevp_calc_evolution( &
                   dim, SS_grid(:,:,:), eq_a_grid(:,:,:), dtivfdk_grid(:,:,:), dt, & ! [IN]
+                  SDM_condensation_ventilation,                                   & ! [IN]
                   sdnum_t2, sdnumasl, idx(sst_tb:sen_tb), sdasl(sst_tb:sen_tb),   & ! [IN]
                   aslmw(:), aslion(:),                                            & ! [IN]
                   sdr(sst_tb:sen_tb) )                                              ! [INOUT]

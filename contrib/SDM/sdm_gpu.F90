@@ -119,13 +119,15 @@ module m_sdm_gpu
        integer(c_int64_t), intent(out) :: maxdiff
      end subroutine sdm_gpu_compare_positions
 
-     !> Condensation / evaporation on the device for one microphysics step
-     subroutine sdm_gpu_condensation( ss, eq_a, dtivfdk, aslion, aslmw, one_pi, rho_water ) &
+     !> Condensation / evaporation on the device for one microphysics step; ventilation 1: ventilation factor of
+     !> the super-droplets
+     subroutine sdm_gpu_condensation( ss, eq_a, dtivfdk, aslion, aslmw, one_pi, rho_water, ventilation ) &
           bind(C, name='sdm_gpu_condensation')
-       import :: c_float, c_double
+       import :: c_float, c_double, c_int
        real(c_float),  intent(in) :: ss(*), eq_a(*), dtivfdk(*)
        real(c_float),  value      :: aslion, aslmw
        real(c_double), value      :: one_pi, rho_water
+       integer(c_int), value      :: ventilation
      end subroutine sdm_gpu_condensation
 
      !> Mass ratios of haze, cloud and rain droplets (history) into q(:,:,:,1:3); device arrays
