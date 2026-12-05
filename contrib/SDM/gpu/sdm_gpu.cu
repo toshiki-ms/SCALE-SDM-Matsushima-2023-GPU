@@ -798,7 +798,7 @@ __global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const i
 constexpr int kCondItr = 20;
 constexpr float kCondError = 1.0E-2f;
 
-// Ventilation factor of a falling droplet of radius r [um] (SDM_condensation_ventilation; Bayley et al., 2026, a fit to
+// Ventilation factor of a falling droplet of radius r [um] (SDM_ventilation; Bayley et al., 2026, a fit to
 // Kinzer and Gunn, 1951, and Pruppacher and Rasmussen, 1979): f = 1 + 1 / (1 / (c1 R^1.963) + 1 / (c2 R^0.702)) with
 // R in m, c1 = 6.954e7, c2 = 1.069e3, at most 20 (R about 3.3 mm). It multiplies the growth rate.
 __device__ __forceinline__ float ventilation_factor(float r) {
@@ -2978,7 +2978,7 @@ void sdm_gpu_compare_positions(const float* sdrk, const float* sdri, const float
 // Condensation / evaporation for one microphysics step. ss, eq_a and dtivfdk are the per-cell
 // coefficients of sdm_condevp_calc_coef. Leaves the liquid water density before and after the
 // step on the device (sdm_gpu_get_rhow). ventilation: 1 for the ventilation factor of the SDs
-// (SDM_condensation_ventilation).
+// (SDM_ventilation).
 void sdm_gpu_condensation(const float* ss, const float* eq_a, const float* dtivfdk, float aslion,
                           float aslmw, double one_pi, double rho_water, int ventilation) {
   CondParams p{};

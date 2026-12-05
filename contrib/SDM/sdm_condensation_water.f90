@@ -974,7 +974,7 @@ contains
     real(RP_MP), intent(in) :: eq_a_grid(dim)
     real(RP_MP), intent(in) :: dtivfdk_grid(dim)
     real(DP), intent(in) :: dt  ! tims step of {condensation/evaporation} process
-    logical,  intent(in) :: ventilation ! ventilation factor of the super-droplets (SDM_condensation_ventilation)
+    logical,  intent(in) :: ventilation ! ventilation factor of the super-droplets (SDM_ventilation)
     ! particle
     integer,  intent(in)    :: sd_num      ! number of super-droplets
     integer,  intent(in)    :: sd_numasl   ! number of kind of chemical material contained as water-soluble aerosol in super droplets
@@ -2146,7 +2146,7 @@ contains
     return
  end subroutine sdm_condevp_update
 
-  !> Ventilation factor of a falling droplet of radius r [um] (SDM_condensation_ventilation; Bayley et al., 2026, a fit
+  !> Ventilation factor of a falling droplet of radius r [um] (SDM_ventilation; Bayley et al., 2026, a fit
   !> to Kinzer and Gunn, 1951, and Pruppacher and Rasmussen, 1979): f = 1 + 1 / (1 / (c1 R^1.963) + 1 / (c2 R^0.702))
   !> with R in m, c1 = 6.954e7, c2 = 1.069e3, at most 20 (R about 3.3 mm). It multiplies the growth rate.
   elemental function sdm_ventilation_factor( r ) result( fv )
