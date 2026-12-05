@@ -2,7 +2,7 @@
 
 A falling droplet exchanges vapour and heat faster than one at rest.
 
-| `SDM_condensation_ventilation` (`PARAM_ATMOS_PHY_MP_SDM`) | Condensation / evaporation |
+| `SDM_ventilation` (`PARAM_ATMOS_PHY_MP_SDM`) | Condensation / evaporation |
 |---|---|
 | `.false.` (default) | Without the ventilation factor, as in Matsushima et al. (2023) |
 | `.true.` | The growth coefficient of each super-droplet times its ventilation factor |
