@@ -248,6 +248,7 @@ contains
   !! terminal velocity of the cell) bounds every pair in which it has the larger radius, since p / floor(xi_max / xi_min) <=
   !! 2 p xi_min / xi_max, (r1 + r2)^2 <= 4 r^2 and |v1 - v2| <= v; the pairs of the other SDs are evaluated.
   !! icp lists the SDs of each cell (sdm_coales_preparation).
+!OCL SERIAL
   subroutine sdm_coales_substeps( &
      dim, dt, ivolume, &
      sd_num, sd_vz, &
@@ -746,6 +747,7 @@ contains
   !! they are now, the substeps M for the time left of each cell (sdm_coales_substeps; 1 at the last substep
   !! allowed), and the inverse cell volume for a substep of 1/M of the time left (sdm_coales_main takes
   !! ivolume * dt). The time left and the substeps taken are updated.
+!OCL SERIAL
   subroutine sdm_coales_substep_next( &
      dim, dt, ivolume, last, &
      sd_num, sd_vz, &
@@ -795,6 +797,7 @@ contains
   end subroutine sdm_coales_substep_next
 
   !> Add the substeps taken by the cells in a step to sdm_coales_stats
+!OCL SERIAL
   subroutine sdm_coales_substep_stats( dim, ntaken )
     integer, intent(in) :: dim
     integer, intent(in) :: ntaken(dim) ! substeps taken by each cell

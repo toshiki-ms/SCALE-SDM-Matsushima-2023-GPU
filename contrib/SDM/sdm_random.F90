@@ -688,6 +688,7 @@ contains
     return
  end subroutine RANDOM_normal_SP_private
 
+!OCL SERIAL
   subroutine RANDOM_normal_1D_DP_threadsafe( var, it )
     use scale_const, only: &
        PI => CONST_PI
@@ -715,6 +716,7 @@ contains
     return
  end subroutine RANDOM_normal_1D_DP_threadsafe
 
+!OCL SERIAL
   subroutine RANDOM_normal_1D_SP_threadsafe( var, it )
     use scale_const, only: &
        PI => CONST_PI
