@@ -876,7 +876,7 @@ contains
        call CHECK( __LINE__, VELX_YZ(KS+1,i,j) )
        call CHECK( __LINE__, VELX_YZ(KS+1,i,j+1) )
 #endif
-          S12_Z(KS,i,j) = 0.25_RP * ( &
+          S12_Z(KS,i,j) = 0.5_RP * ( &
                  ( VELX_YZ(KS,i,j+1) - VELX_YZ(KS,i,j) ) * RFDY(j) &
                )
        endif
@@ -887,7 +887,7 @@ contains
        call CHECK( __LINE__, VELX_YZ(KE-1,i,j) )
        call CHECK( __LINE__, VELX_YZ(KE-1,i,j+1) )
 #endif
-          S12_Z(KE,i,j) = 0.25_RP * ( &
+          S12_Z(KE,i,j) = 0.5_RP * ( &
                  ( VELX_YZ(KE,i,j+1) - VELX_YZ(KE,i,j) ) * RFDY(j) &
                )
        endif

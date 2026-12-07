@@ -170,8 +170,7 @@ __global__ void k_strain_nu(const SmgArgs a) {
     }
   }
   if (in(k, KS, KE) && in(j, JS - 1, JE) && in(i, IS - 1, IE)) {
-    const double f = (kd || ku) ? 0.25 : 0.5;
-    double s = f * ((VX[g.at(k, i, j + 1)] - VX[c]) * m.RFDY[j - 1]);
+    double s = 0.5 * ((VX[g.at(k, i, j + 1)] - VX[c]) * m.RFDY[j - 1]);
     w.S12_Z[c] = (s + 0.5 * (VY[g.at(k, i + 1, j)] - VY[c]) * m.RFDX[i - 1]);
   }
 

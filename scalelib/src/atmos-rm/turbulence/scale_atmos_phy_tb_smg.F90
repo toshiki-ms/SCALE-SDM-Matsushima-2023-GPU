@@ -823,6 +823,8 @@ endif
 
     LOG_PROGRESS(*) 'atmosphere / physics / turbulence / Smagorinsky'
 
+    call undef_momz_faces( qflx_sgs_momz )
+
 #ifdef DEBUG
     qflx_sgs_momz(:,:,:,:)   = UNDEF
     qflx_sgs_momx(:,:,:,:)   = UNDEF
@@ -2111,6 +2113,8 @@ endif
 
     par = (/ FmC, FhB, PrN, RiC, RRiC, PrNovRiC, ATMOS_PHY_TB_SMG_NU_MAX, EPS, C1o, tke_fact /)
 
+    call undef_momz_faces( qflx_sgs_momz )
+
     !$acc host_data use_device(MOMZ, MOMX, MOMY, POTT, DENS, QTRC, N2, lambda, &
     !$acc     RCDZ, RFDZ, FDZ, RCDX, RFDX, FDX, RCDY, RFDY, FDY, &
     !$acc     qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, qflx_sgs_rhot, qflx_sgs_rhoq, &
@@ -2126,6 +2130,31 @@ endif
     return
   end subroutine ATMOS_PHY_TB_smg_cuda
 #endif
+
+  !-----------------------------------------------------------------------------
+  !> The horizontal fluxes of MOMZ are computed on the faces k = KS..KE-1, and on k = KE when the domain continues
+  !> above (vertical decomposition). On the bottom and top faces of the domain they are neither computed nor used;
+  !> they are set to UNDEF there, which the history writes as missing values.
+  subroutine undef_momz_faces( qflx_sgs_momz )
+    use scale_const, only: &
+       UNDEF => CONST_UNDEF
+    implicit none
+    real(RP), intent(inout) :: qflx_sgs_momz(KA,IA,JA,3)
+    !---------------------------------------------------------------------------
+
+    if ( BND_D ) then
+       !$acc kernels async default(present)
+       qflx_sgs_momz(KS-1,:,:,XDIR:YDIR) = UNDEF
+       !$acc end kernels
+    endif
+    if ( BND_U ) then
+       !$acc kernels async default(present)
+       qflx_sgs_momz(KE  ,:,:,XDIR:YDIR) = UNDEF
+       !$acc end kernels
+    endif
+
+    return
+  end subroutine undef_momz_faces
 
 
   function mixlen(dz, dx, dy, filter_fact)
