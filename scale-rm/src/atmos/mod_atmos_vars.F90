@@ -1672,7 +1672,7 @@ contains
        return
     endif
 #ifdef SCALE_CUDA
-    ! the checks are queued on the GPU (CUDA C) and evaluated later; without CUDA they are
+    ! the checks are queued on the GPU (CUDA C++) and evaluated later; without CUDA they are
     ! evaluated here by OpenACC reductions
     call report_pending
     queue = ( .not. present(force) ) .and. ( .not. STATISTICS_checktotal ) .and. acc_is_present(DENS) &

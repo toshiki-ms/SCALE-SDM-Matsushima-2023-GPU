@@ -198,7 +198,7 @@ contains
     !---------------------------------------------------------------------------
 
 #ifdef SCALE_CUDA
-    ! on the GPU in CUDA C (one warp per column: the loop below reads memory KA elements apart)
+    ! on the GPU in CUDA C++ (one warp per column: the loop below reads memory KA elements apart)
     if ( RP == 8 .and. acc_is_present(DENS) .and. acc_is_present(PRES) .and. acc_is_present(CZ) &
          .and. acc_is_present(FZ) .and. acc_is_present(PHYD) .and. acc_is_present(PHYDH) ) then
        !$acc host_data use_device(DENS, PRES, CZ, FZ, PHYD, PHYDH)

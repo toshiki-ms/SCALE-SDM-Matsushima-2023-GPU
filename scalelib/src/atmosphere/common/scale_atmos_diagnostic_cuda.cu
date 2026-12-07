@@ -1,4 +1,4 @@
-// CUDA C version of ATMOS_DIAGNOSTIC_get_phyd (scale_atmos_diagnostic.F90): hydrostatic pressure
+// CUDA C++ version of ATMOS_DIAGNOSTIC_get_phyd (scale_atmos_diagnostic.F90): hydrostatic pressure
 // at the full and half levels by downward integration from the top, corrected by the column mean
 // of the deviation from the pressure.
 //

@@ -50,7 +50,7 @@ ifeq ($(SCALE_ENABLE_OPENACC),T)
    FFLAGS += $(FFLAGS_OPENACC)
 endif
 
-# CUDA C parts (short time step, turbulence, halo packing, value checks, hydrostatic pressure, and the SDM in
+# CUDA C++ parts (short time step, turbulence, halo packing, value checks, hydrostatic pressure, and the SDM in
 # contrib/SDM/gpu); they take the OpenACC device-resident arrays and run on the OpenACC queue
 ifeq ($(SCALE_ENABLE_CUDA),T)
    ifneq ($(SCALE_ENABLE_OPENACC),T)
@@ -58,7 +58,7 @@ ifeq ($(SCALE_ENABLE_CUDA),T)
    endif
    FFLAGS             += -DSCALE_CUDA
    NVCC               ?= nvcc
-   # mpi.h for the CUDA C parts: from the Open MPI wrapper (HPC-X of the NVIDIA HPC SDK) unless NVCCFLAGS is set
+   # mpi.h for the CUDA C++ parts: from the Open MPI wrapper (HPC-X of the NVIDIA HPC SDK) unless NVCCFLAGS is set
    ifndef NVCCFLAGS
       MPI_INCDIRS := $(shell mpicc --showme:incdirs 2>/dev/null)
       ifeq ($(strip $(MPI_INCDIRS)),)
