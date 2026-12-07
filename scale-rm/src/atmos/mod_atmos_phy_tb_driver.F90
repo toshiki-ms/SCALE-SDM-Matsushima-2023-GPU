@@ -917,7 +917,9 @@ contains
     do i = IS, IE
     do k = KS, KE
        do n = 1, 3
-          d1 = max( d1, abs( chk_QFLX_MOMZ(k,i,j,n) - QFLX_MOMZ(k,i,j,n) ) ); a1 = max( a1, abs( QFLX_MOMZ(k,i,j,n) ) )
+          if ( n == ZDIR .or. k < KE .or. .not. BND_U ) then ! horizontal MOMZ fluxes on the top face: not computed
+             d1 = max( d1, abs( chk_QFLX_MOMZ(k,i,j,n) - QFLX_MOMZ(k,i,j,n) ) ); a1 = max( a1, abs( QFLX_MOMZ(k,i,j,n) ) )
+          endif
           d2 = max( d2, abs( chk_QFLX_MOMX(k,i,j,n) - QFLX_MOMX(k,i,j,n) ) ); a2 = max( a2, abs( QFLX_MOMX(k,i,j,n) ) )
           d3 = max( d3, abs( chk_QFLX_MOMY(k,i,j,n) - QFLX_MOMY(k,i,j,n) ) ); a3 = max( a3, abs( QFLX_MOMY(k,i,j,n) ) )
           d4 = max( d4, abs( chk_QFLX_RHOT(k,i,j,n) - QFLX_RHOT(k,i,j,n) ) ); a4 = max( a4, abs( QFLX_RHOT(k,i,j,n) ) )
