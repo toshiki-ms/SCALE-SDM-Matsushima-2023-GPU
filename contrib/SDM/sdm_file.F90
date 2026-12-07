@@ -14,6 +14,7 @@ module m_sdm_file
 
    public :: sdm_restart_create, sdm_restart_read
    public :: sdm_history_create, sdm_history_write, sdm_history_close
+   public :: sdm_history_check_blocks
 
    public :: FILE_PARTICLE_setup
    public :: FILE_PARTICLE_finalize
@@ -3787,6 +3788,41 @@ contains
       if( files(fid)%zarr ) call particle_sync( fid )
 
    end subroutine sdm_history_create
+
+   !> Aborts if the SD history cannot hold the positions in the blocks of nk x ni x nj (z, x, y) cells. The history
+   !> writes a position relative to the cell n/2 of its block (offset_z, offset_x, offset_y) as a 16-bit integer of
+   !> shifta(QGRID, SHIFT_BITS-12) units per cell (HISTORY_PARTICLE_write_*toi2, attribute QGRID), and UNDEF_SHORT is
+   !> its fill value: a block of n cells needs n/2 cells below and n - n/2 above within -huge .. huge of the 16 bits.
+   subroutine sdm_history_check_blocks( nk, ni, nj )
+      use scale_prc, only: &
+         PRC_abort
+      use m_sdm_common, only: &
+         SHIFT => SHIFT_BITS, &
+         QGRID
+      integer, intent(in) :: nk, ni, nj
+
+      integer :: unit, nmax
+
+      unit = shifta(QGRID, SHIFT-12)
+      nmax = 1
+      do while( fits(nmax+1) )
+         nmax = nmax + 1
+      enddo
+      if( .not. ( fits(nk) .and. fits(ni) .and. fits(nj) ) ) then
+         LOG_ERROR("sdm_history_check_blocks",*) 'the SD history (HISTORY_ITEM SD) holds the positions in blocks of', &
+            ' at most ', nmax, ' cells in each direction; the blocks have ', nk, ' x ', ni, ' x ', nj, ' (z, x, y)', &
+            ' cells: raise nbz, nbx, nby of PARAM_ATMOS_PHY_MP_SDM_performance'
+         call PRC_abort
+      endif
+
+      return
+   contains
+      logical function fits( n )
+         integer, intent(in) :: n
+         fits = int(n/2, DP) * unit <= int(huge(UNDEF_SHORT), DP) &
+                .and. int(n - n/2, DP) * unit - 1 <= int(huge(UNDEF_SHORT), DP)
+      end function fits
+   end subroutine sdm_history_check_blocks
 
    subroutine sdm_history_write(fid, sdnum, sdnumasl, sd_rk, sd_ri, sd_rj, sd_n, sd_r, sd_asl, SDM_FLAG_tracking, sdtrackid, Is_Activated, &
       SDM_HISTORY_FLAG_OUTPUT_ONLY_ACTIVATED, nb, sst, sen, time )

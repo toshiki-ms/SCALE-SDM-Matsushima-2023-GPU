@@ -921,6 +921,7 @@ contains
          CONST_PI, CONST_DWATR
       use m_sdm_file, only: &
          sdm_history_create, &
+         sdm_history_check_blocks, &
          sdm_history_write, &
          sdm_history_close
       use scale_atmos_refstate, only: &
@@ -1037,6 +1038,8 @@ contains
          DENS1, MOMZ1, MOMX1, MOMY1, RHOT1, QTRC1(:,:,:,I_QV:I_QV), Qdry1, TEMP1, PRES1, CPtot1, CVtot1 )
 
       if( flag_first_call ) then
+
+         if( itemid > 0 ) call sdm_history_check_blocks( KE2-KS2+1, IE2-IS2+1, JE2-JS2+1 )
 
 #ifdef SCALE_CUDA
          if( SDM_check_cuda .or. SDM_use_cuda ) then
