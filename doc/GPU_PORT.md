@@ -109,9 +109,9 @@ make -j 16
   The header of each of these files lists its differences from the A64FX file (process layout, no Fujitsu-specific settings, GPU options); use them as a starting point on other systems.
 - In the GPU build the SDM runs on the GPU by default (`SDM_use_cuda`). Built with c-blosc, the history is written as Zarr stores (`FILE_HISTORY_FORMAT = 'ZARR'` by default); the GPU files write it with an output thread (`zarr:async=1&netcdf:async=1`).
   `SCMS/50m_sdm/run.miyabi-gpu.conf` runs on 4 GPUs (2×2 processes).
-- With the SD history, SDM blocks may span at most 16 cells in each direction: `IMAX/nbx`, `JMAX/nby` and `KMAX/nbz` of a process at most 16.
-  The SD history stores positions as 16-bit integers relative to the block centre (4096 per cell), so larger blocks overflow.
-  This holds for the CPU version as well.
+- With the SD history, SDM blocks may span at most 15 cells in each direction: `IMAX/nbx`, `JMAX/nby` and `KMAX/nbz` of a process at most 15.
+  The SD history stores positions as 16-bit integers relative to the cell n/2 of a block of n cells (4096 per cell, rounded down), and -32768 is the fill value, so the block needs n/2 ≤ 7 cells below and n − n/2 ≤ 8 above.
+  This holds for the CPU version as well; with larger blocks the run stops at its first SDM step.
   For example, SCMS 50 m on one GPU (one process, `IMAX = JMAX = 200`) needs `nbx = 20`, `nby = 40`.
 
 ## 5. Namelist items added for the GPU
