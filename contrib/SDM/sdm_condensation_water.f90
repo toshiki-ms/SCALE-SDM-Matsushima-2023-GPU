@@ -67,7 +67,7 @@ contains
     real(RP_MP) :: dtivfdk_grid(dim)
     real(RP_MP) :: eq_a_grid(dim)
     real(RP_MP) :: eq_b_sd(sd_num)
-    integer(2) :: substep_sd(sd_num)
+    integer    :: substep_sd(sd_num)
     real(RP_MP) :: crd_sd(sd_num)
     real(RP_MP) :: res_sd(sd_num)
     integer(IP_IDX) :: idx_tmp(sd_num)
@@ -987,7 +987,7 @@ contains
 
     ! Work variables
     real(RP_MP) :: eq_b_sd(sd_num)
-    integer(2) :: substep_sd(sd_num)
+    integer    :: substep_sd(sd_num)
     real(RP_MP) :: crd_sd(sd_num)
     real(RP_MP) :: res_sd(sd_num)
     integer(IP_IDX) :: idx_tmp(sd_num)

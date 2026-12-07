@@ -840,8 +840,7 @@ __device__ float evolve_radius(float r0, float dtiv, float eq_a, float eq_b, flo
   const float r2 = 2.0f;
   float Ri = csqrt(cdiv(eq_b, eq_a) * 5.0f);
   // number of substeps that guarantees a unique solution of the Newton method
-  // (stored as integer(2) in the CPU version)
-  int substep = int16_t(int32_t(ceilf(cdiv(1.1f, cdiv(cdiv(12.5f, dtiv) * eq_b, eq_a * eq_a) * Ri))));
+  int substep = int32_t(ceilf(cdiv(1.1f, cdiv(cdiv(12.5f, dtiv) * eq_b, eq_a * eq_a) * Ri)));
 
   if (substep == 1) {
     float crd = r0, rdi = r0, res = kCondError + 1.0f;
