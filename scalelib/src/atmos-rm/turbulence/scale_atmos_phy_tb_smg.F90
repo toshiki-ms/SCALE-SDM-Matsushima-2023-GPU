@@ -100,8 +100,8 @@ module scale_atmos_phy_tb_smg
   logical,  private              :: BND_D = .true.
   logical,  private              :: BND_U = .true.
 
-  ! the scheme in CUDA C (scale_atmos_phy_tb_smg_cuda.cu); the driver also takes the tendencies
-  ! from the fluxes in CUDA C when use_cuda is set
+  ! the scheme in CUDA C++ (scale_atmos_phy_tb_smg_cuda.cu); the driver also takes the tendencies
+  ! from the fluxes in CUDA C++ when use_cuda is set
 #ifdef SCALE_CUDA
   logical,  public, protected    :: ATMOS_PHY_TB_SMG_use_cuda   = .true.  !< use the CUDA version
 #else
@@ -2057,7 +2057,7 @@ endif
 
 #ifdef SCALE_CUDA
   !-----------------------------------------------------------------------------
-  !> ATMOS_PHY_TB_smg in CUDA C (the default options; see the setup), launched on the OpenACC
+  !> ATMOS_PHY_TB_smg in CUDA C++ (the default options; see the setup), launched on the OpenACC
   !> queue without waiting. The arrays must be on the device. TKE is returned, not put to history.
   subroutine ATMOS_PHY_TB_smg_cuda( &
        qflx_sgs_momz, qflx_sgs_momx, qflx_sgs_momy, &

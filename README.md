@@ -24,7 +24,7 @@ Currently, the super-droplet method (SDM) (Shima et al., 2009) is experimentally
 Matsushima et al., 2023 have made modifications and developed the new codes in SCALE related to the SDM, to improve physical and computational performances of the numerical model.
 
 This repository holds that model and its GPU version.
-On NVIDIA GPUs, the dynamics and physics use OpenACC, with CUDA C for the most expensive parts, and the SDM is rewritten in CUDA C.
+On NVIDIA GPUs, the dynamics and physics use OpenACC, with CUDA C++ for the most expensive parts, and the SDM is rewritten in CUDA C++.
 The numerical methods are those of the paper, and the CPU version can still be built from the same source.
 
 | Document | Contents |
@@ -59,7 +59,7 @@ Here, we briefly provide additional information necessary to use the developed m
 * The install paths of netCDF are found with nc-config and nf-config, or set SCALE_NETCDF_INCLUDE and SCALE_NETCDF_LIBS manually.
 * The SD restart files of the SDM in NetCDF are NetCDF-4 files, so netcdf-c must be built with HDF5.
 * Built with c-blosc 1.x (`SCALE_BLOSC`, see [Installing c-blosc](#installing-c-blosc)), the model writes the history, the initial and the restart files as Zarr stores by default ([Zarr output](#zarr-output)); built without it, as NetCDF files of each process. `FILE_HISTORY_FORMAT` and `FILE_CARTESC_FORMAT` select either.
-* The CUDA C parts include `mpi.h`; its directory is found with `mpicc --showme:incdirs` of Open MPI (HPC-X of the NVIDIA HPC SDK). With another MPI, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
+* The CUDA C++ parts include `mpi.h`; its directory is found with `mpicc --showme:incdirs` of Open MPI (HPC-X of the NVIDIA HPC SDK). With another MPI, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
 * The CPU version is built with `SCALE_ENABLE_OPENMP=T` and the `SCALE_SYS` of the compiler:
 
 | SCALE_SYS | Compilers |
@@ -108,7 +108,7 @@ cd SCALE-SDM-Matsushima2023-GPU
 # set environment (on Miyabi-G: module load nvidia/25.9 nv-hpcx/25.9 netcdf/4.9.2 netcdf-fortran/4.6.1)
 export SCALE_SYS=Linux64-nvidia
 export SCALE_ENABLE_OPENACC=T   # dynamics and physics in OpenACC
-export SCALE_ENABLE_CUDA=T      # CUDA C parts, including the SDM on the GPU
+export SCALE_ENABLE_CUDA=T      # CUDA C++ parts, including the SDM on the GPU
 export SCALE_BLOSC=$HOME/opt/c-blosc   # c-blosc 1.x: the history in Zarr (Installing c-blosc); without it, NetCDF
 cd scale-rm/test/case/matsu2023-sdm/warmbubble
 make -j 16

@@ -1,4 +1,4 @@
-// CUDA C version of the Smagorinsky turbulence scheme (ATMOS_PHY_TB_smg with
+// CUDA C++ version of the Smagorinsky turbulence scheme (ATMOS_PHY_TB_smg with
 // ATMOS_PHY_TB_calc_strain_tensor and ATMOS_PHY_TB_calc_flux_phi of scale_atmos_phy_tb_common.F90)
 // and of the tendencies from the SGS fluxes (ATMOS_PHY_TB_calc_tend_MOMZ, _MOMX, _MOMY, _phi).
 //

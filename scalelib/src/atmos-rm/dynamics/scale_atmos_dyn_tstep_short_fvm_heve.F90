@@ -68,7 +68,7 @@ module scale_atmos_dyn_tstep_short_fvm_heve
   logical :: dir_momy(26)
   logical :: dir_rhot(26)
 
-  ! one stage of ATMOS_DYN_Tstep_short_fvm_heve_comp_comm in CUDA C (scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu);
+  ! one stage of ATMOS_DYN_Tstep_short_fvm_heve_comp_comm in CUDA C++ (scale_atmos_dyn_tstep_short_fvm_heve_cuda.cu);
   ! the switches are items of PARAM_ATMOS_DYN (read by mod_atmos_dyn_driver)
 #ifdef SCALE_CUDA
   logical, public :: ATMOS_DYN_use_cuda = .true.      !< use the CUDA version (UD5, walls at the bottom and the top, not TwoD)
@@ -276,7 +276,7 @@ contains
   end subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda_init
 
   !-----------------------------------------------------------------------------
-  !> One stage in CUDA C (launched on the OpenACC queue, no wait)
+  !> One stage in CUDA C++ (launched on the OpenACC queue, no wait)
   subroutine ATMOS_DYN_Tstep_short_fvm_heve_cuda( &
        DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
        DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,            &

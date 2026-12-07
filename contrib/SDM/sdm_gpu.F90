@@ -2,7 +2,7 @@
 !> module SDM GPU
 !!
 !! @par Description
-!!          Interface to the CUDA C implementation of the super-droplet method
+!!          Interface to the CUDA C++ implementation of the super-droplet method
 !!          (gpu/sdm_gpu.cu; design in gpu/DESIGN.md). Grid fields are passed as device
 !!          addresses (OpenACC host_data use_device) unless noted.
 !!

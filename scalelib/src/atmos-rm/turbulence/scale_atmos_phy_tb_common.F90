@@ -58,7 +58,7 @@ module scale_atmos_phy_tb_common
   !++ Private parameters & variables
   !
 #ifdef SCALE_CUDA
-  ! the tendencies from the SGS fluxes in CUDA C (scale_atmos_phy_tb_smg_cuda.cu)
+  ! the tendencies from the SGS fluxes in CUDA C++ (scale_atmos_phy_tb_smg_cuda.cu)
   interface
      subroutine atmos_phy_tb_tend_cuda_c( &
           KA, KS, KE, IA, IS, IE, JA, JS, JE, bnd_d, bnd_u, nq, iq, stream, &
@@ -1835,7 +1835,7 @@ endif
 
 #ifdef SCALE_CUDA
   !-----------------------------------------------------------------------------
-  !> ATMOS_PHY_TB_calc_tend_MOMZ, _MOMX, _MOMY and _phi (RHOT and the tracers iq(1:nq)) in CUDA C:
+  !> ATMOS_PHY_TB_calc_tend_MOMZ, _MOMX, _MOMY and _phi (RHOT and the tracers iq(1:nq)) in CUDA C++:
   !> the divergences of the fluxes are added to the tendencies over the inner domain. Launched on
   !> the OpenACC queue without waiting; the arrays must be on the device.
   subroutine ATMOS_PHY_TB_calc_tend_cuda( &

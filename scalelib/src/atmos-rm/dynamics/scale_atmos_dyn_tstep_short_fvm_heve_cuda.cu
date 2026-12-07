@@ -1,4 +1,4 @@
-// CUDA C version of one stage of the HEVE short time step
+// CUDA C++ version of one stage of the HEVE short time step
 // (ATMOS_DYN_Tstep_short_fvm_heve_comp_comm with the UD5 fluxes of scale_atmos_dyn_fvm_flux_ud5.F90).
 //
 // One thread per grid point (k, i, j) of the inner domain and variable (blockIdx.y: DENS, MOMZ,

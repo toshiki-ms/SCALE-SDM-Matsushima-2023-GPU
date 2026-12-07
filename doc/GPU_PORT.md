@@ -26,26 +26,26 @@ Other schemes have not been ported (see Limitations).
 ### Design
 
 - The dynamics and physics are the original Fortran code with OpenACC directives.
-- The most expensive parts are written in CUDA C and work directly on the arrays that OpenACC keeps on the GPU:
+- The most expensive parts are written in CUDA C++ and work directly on the arrays that OpenACC keeps on the GPU:
   - one RK4 stage of the short time step;
   - Smagorinsky turbulence and its tendencies;
   - packing and unpacking of halos;
   - hydrostatic pressure;
   - the reductions of the value checks.
-- The SDM is rewritten in CUDA C (`contrib/SDM/gpu/sdm_gpu.cu`). It follows the steps and formulas of the CPU version and the data layout of Sect. 3.3 of the paper: the super-droplets are kept in blocks of cells, and in each step only those that leave their block are moved (SDM on the GPU, in Implementation).
+- The SDM is rewritten in CUDA C++ (`contrib/SDM/gpu/sdm_gpu.cu`). It follows the steps and formulas of the CPU version and the data layout of Sect. 3.3 of the paper: the super-droplets are kept in blocks of cells, and in each step only those that leave their block are moved (SDM on the GPU, in Implementation).
 - The model state stays in GPU memory. Data are copied to the CPU only when the CPU needs them: for output, or when a value check finds an invalid value.
 - GPU work is queued asynchronously, so the CPU does not wait for the GPU within a time step.
 
 ### Builds
 
-The CUDA C parts work on the arrays that OpenACC placed on the GPU, and run on the same stream as OpenACC.
+The CUDA C++ parts work on the arrays that OpenACC placed on the GPU, and run on the same stream as OpenACC.
 Therefore CUDA cannot be used without OpenACC; for example, there is no build with the dynamics on the CPU and the SDM on the GPU.
 
 | Build | Settings | Dynamics and physics | SDM |
 |---|---|---|---|
 | CPU | `SCALE_ENABLE_OPENMP=T` | CPU | CPU |
 | OpenACC | `SCALE_ENABLE_OPENACC=T` | GPU (OpenACC only) | CPU |
-| GPU | `SCALE_ENABLE_OPENACC=T`, `SCALE_ENABLE_CUDA=T` | GPU (OpenACC and CUDA C) | GPU (CPU with `SDM_use_cuda = .false.`) |
+| GPU | `SCALE_ENABLE_OPENACC=T`, `SCALE_ENABLE_CUDA=T` | GPU (OpenACC and CUDA C++) | GPU (CPU with `SDM_use_cuda = .false.`) |
 
 Use the GPU build for production runs.
 The OpenACC build is meant for comparisons and debugging.
@@ -81,7 +81,7 @@ Other GPUs have not been tested.
 ```
 export SCALE_SYS=Linux64-nvidia
 export SCALE_ENABLE_OPENACC=T          # OpenACC (the OpenACC and GPU builds do not use OpenMP)
-export SCALE_ENABLE_CUDA=T             # CUDA C parts, including the SDM on the GPU
+export SCALE_ENABLE_CUDA=T             # CUDA C++ parts, including the SDM on the GPU
 export SCALE_NETCDF_INCLUDE="-I$(nc-config --includedir) -I$(nf-config --includedir)"
 export SCALE_NETCDF_LIBS="$(nf-config --flibs) $(nc-config --libs)"
 export SCALE_BLOSC=<install directory of c-blosc 1.x>   # Zarr stores (README.md, Installing c-blosc); without it, NetCDF
@@ -95,7 +95,7 @@ make -j 16
 - On Miyabi-G, the modules are `nvidia/25.9 nv-hpcx/25.9 netcdf/4.9.2 netcdf-fortran/4.6.1`.
 - For the CPU version, set `SCALE_ENABLE_OPENMP=T` instead of `SCALE_ENABLE_OPENACC` and `SCALE_ENABLE_CUDA`. For the OpenACC version, leave out `SCALE_ENABLE_CUDA`.
   `SCALE_ENABLE_OPENMP=T` together with `SCALE_ENABLE_OPENACC=T` stops the build with a message.
-- The CUDA C parts include `mpi.h` from the directory given by `mpicc --showme:incdirs` (Open MPI, as HPC-X of the HPC SDK). With another MPI, or if the build stops there, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
+- The CUDA C++ parts include `mpi.h` from the directory given by `mpicc --showme:incdirs` (Open MPI, as HPC-X of the HPC SDK). With another MPI, or if the build stops there, set `NVCCFLAGS`, e.g. `NVCCFLAGS="-O3 -std=c++17 -arch=sm_90 -I<include directory of the MPI>"`.
 - All builds install into the same `lib/` and `include/`, so build each version in its own copy of the source tree.
 - Build each case in its directory: `warmbubble`, `SCMS/50m_sdm`, `shallowcloud/bomex-50m`.
 
@@ -116,15 +116,15 @@ make -j 16
 
 ## 5. Namelist items added for the GPU
 
-Every part with a CUDA C version has the same two items in its own namelist: `*_use_cuda` (on by default in the GPU build; `.false.` selects the OpenACC or CPU version) and `*_check_cuda` (comparison mode).
+Every part with a CUDA C++ version has the same two items in its own namelist: `*_use_cuda` (on by default in the GPU build; `.false.` selects the OpenACC or CPU version) and `*_check_cuda` (comparison mode).
 
 | Namelist | Item | Default | Meaning |
 |---|---|---|---|
-| `PARAM_ATMOS_DYN` | `ATMOS_DYN_use_cuda` | `.true.` in the GPU build | CUDA C version of the short time step |
+| `PARAM_ATMOS_DYN` | `ATMOS_DYN_use_cuda` | `.true.` in the GPU build | CUDA C++ version of the short time step |
 | | `ATMOS_DYN_check_cuda` | `.false.` | Compute every stage with the OpenACC version as well, and write the differences to the LOG |
 | | `ATMOS_DYN_overlap_cuda` | `.true.` | With MPI neighbours, compute the halo strips first and overlap their exchange with the rest of the stage |
 | | `ATMOS_DYN_use_graph` | `.false.` | Run each call of the dynamics as a CUDA graph. Needs the environment variable `NVCOMPILER_ACC_USE_GRAPH=1` and one process in each horizontal direction |
-| `PARAM_ATMOS_PHY_TB_SMG` | `ATMOS_PHY_TB_SMG_use_cuda` | `.true.` in the GPU build | CUDA C version of the Smagorinsky scheme |
+| `PARAM_ATMOS_PHY_TB_SMG` | `ATMOS_PHY_TB_SMG_use_cuda` | `.true.` in the GPU build | CUDA C++ version of the Smagorinsky scheme |
 | | `ATMOS_PHY_TB_SMG_check_cuda` | `.false.` | Write the differences to the OpenACC version to the LOG |
 | `PARAM_ATMOS_PHY_MP_SDM` | `SDM_use_cuda` | `.true.` in the GPU build | Run the SDM on the GPU, with the super-droplets kept in GPU memory; `.false.` runs it on the CPU |
 | | `SDM_check_cuda` | `.false.` | Check mode: the SDM runs on the CPU, each of its processes is also computed on the GPU from the same input, and the differences are written to the LOG |

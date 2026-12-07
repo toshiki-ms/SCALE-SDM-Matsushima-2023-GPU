@@ -1,4 +1,4 @@
-// GPU (CUDA C) implementation of the super-droplet method in SCALE-RM.
+// GPU (CUDA C++) implementation of the super-droplet method in SCALE-RM.
 //
 // Positions: every super-droplet (SD) stores the 0-based linear index of its cell in the
 // full SDM grid array (k + KA*(i + IA*j), halo included), the index of that cell in its block
