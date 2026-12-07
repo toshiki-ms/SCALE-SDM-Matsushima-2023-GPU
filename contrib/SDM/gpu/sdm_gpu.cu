@@ -1135,6 +1135,7 @@ struct CoalParams {
 };
 
 constexpr int kMaxSubsteps = 256;  // substeps of a cell in a step at most: the last one takes the time left
+constexpr float kCrateMax = 4611686018427387904.0f;  // 2^62: largest expected events of a pair taken
 
 // Columns of Hall's table for the larger radius r3 [um] of a pair: ecoll_t(:,irr-1) and ecoll_t(:,irr),
 // with the weight pp of the second.
@@ -1309,6 +1310,9 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
         float c_rate = hall_rate(r[a], r[b], vt, ecoll, ivt);
         int64_t na = n[a], nb = n[b];
         c_rate = c_rate * float(max(na, nb)) * float(ipremium);
+        // a rate beyond the integers (radii far beyond any drop) would wrap the count around; the events beyond the
+        // multiplicities are dropped below
+        if (c_rate > kCrateMax) c_rate = kCrateMax;
 
         int64_t ncol = int64_t(c_rate);
         if (uniform01(p.k0, p.k1, cu, m, purpose, p.rank) < c_rate - float(ncol)) ++ncol;
@@ -1334,8 +1338,10 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
         if (same) {
           r[a] = rn;
           asl[a] = asl2;
+          // na = nb * ncol: all droplets of a are collected, and the nb droplets formed are shared by the two SDs
+          // (Shima et al., 2009)
           int64_t n3 = nb / 2;  // 0: SD b is merged and removed in the boundary step
-          n[a] = na - n3;
+          n[a] = nb - n3;
           n[b] = n3;
           if (n3 == 0) mflag[b] = 1;
         } else {

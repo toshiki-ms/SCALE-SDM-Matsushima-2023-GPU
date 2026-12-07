@@ -36,6 +36,7 @@ module m_sdm_coalescence
   integer, parameter :: freq_max_limit = 4096
   integer, parameter :: max_substeps = 256  ! substeps of a cell at most (beyond, the cap acts and is counted)
   integer(IP_ND) :: MERGED = (-2_8)**(IP_ND*8-1)
+  real(RP_MP), parameter :: CRATE_MAX = 2.0_RP_MP**(IP_ND*8-2) ! largest expected events of a pair taken
 
   real(RP_MP) :: ratcol(21), r0col(15), ecoll(15,21)
   data r0col /   6.0_RP_MP,  8.0_RP_MP, 10.0_RP_MP, 15.0_RP_MP,  20.0_RP_MP,  25.0_RP_MP,  30.0_RP_MP,  &
@@ -522,6 +523,10 @@ contains
        do n=1, sort_freqm/2
 
           !### set coalescence count ###!
+          ! a rate beyond the integers (radii far beyond any drop) would wrap the count around to negative values
+          ! (the sign marks the SDs of the same multiplicity, and MERGED); the events beyond the multiplicities
+          ! are dropped below
+          if( c_rate(sort_tag2m + n) > CRATE_MAX ) c_rate(sort_tag2m + n) = CRATE_MAX
           sd_ncol = c_rate(sort_tag2m + n)
           frac = c_rate(sort_tag2m + n) - sd_ncol
 
@@ -713,8 +718,10 @@ contains
           else
 
              !! coalescent SDs with same multiplicity
+             !! sd_n1 = sd_n2*|sd_ncol|: all droplets of icptc are collected, and the sd_n2 droplets formed are
+             !! shared by the two SDs (Shima et al., 2009)
              sd_n3 = int( sd_n2/2, kind=IP_ND )
-             sd_n1 = sd_n1 - sd_n3
+             sd_n1 = sd_n2 - sd_n3
              sd_n2 = sd_n3
 
              sd_n( icptc )  = sd_n1
