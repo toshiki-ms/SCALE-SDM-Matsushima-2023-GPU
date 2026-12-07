@@ -284,7 +284,7 @@ Following settings should be carefully chosen if computational performance is cr
 /
 ```
 The GPU version keeps the SDs in its own blocks of cells ([doc/GPU_PORT.md](doc/GPU_PORT.md)); the blocks set here are those of the SD history and restart files:
-a block may span at most 16 cells in each horizontal direction, because the SD history stores positions as 16-bit integers relative to the block centre.
+a block may span at most 15 cells in each direction (`IMAX/nbx`, `JMAX/nby`, `KMAX/nbz`), because the SD history stores positions as 16-bit integers relative to the block centre (doc/GPU_PORT.md); with larger blocks the run stops.
 `sdm_extbuf` also sets the free slots of the blocks of the GPU version.
 
 If you want to change aerosol number concentrations, following lines should be included in run.conf
