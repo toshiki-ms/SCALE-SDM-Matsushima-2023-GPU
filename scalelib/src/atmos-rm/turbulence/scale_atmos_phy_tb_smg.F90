@@ -210,7 +210,8 @@ contains
     if ( ATMOS_PHY_TB_SMG_use_cuda .or. ATMOS_PHY_TB_SMG_check_cuda ) then
        if ( ATMOS_PHY_TB_SMG_backscatter .or. ATMOS_PHY_TB_SMG_implicit .or. ATMOS_PHY_TB_SMG_horizontal ) then
           LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'the CUDA version has no backscatter, implicit or horizontal option; ', &
-                                                 'set ATMOS_PHY_TB_SMG_use_cuda = .false. in PARAM_ATMOS_PHY_TB_SMG'
+                                                 'set ATMOS_PHY_TB_SMG_use_cuda = .false. and ', &
+                                                 'ATMOS_PHY_TB_SMG_check_cuda = .false. in PARAM_ATMOS_PHY_TB_SMG'
           call PRC_abort
        endif
        if ( RP /= 8 ) then
