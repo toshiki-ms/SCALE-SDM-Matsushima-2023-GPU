@@ -743,7 +743,8 @@ contains
              call ATMOS_PHY_MP_suzuki10_cloud_fraction( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), ATMOS_PHY_MP_cldfrac_thleshold, & ! [IN]
-                  ATMOS_PHY_MP_CLDFRAC(:,:,:)                                ) ! [OUT]
+                  ATMOS_PHY_MP_CLDFRAC(:,:,:),                               & ! [OUT]
+                  device = dev                                               ) ! [IN]
           case default
              !$acc kernels async default(present) if(dev)
 !OCL XFILL
@@ -802,7 +803,8 @@ contains
              call ATMOS_PHY_MP_suzuki10_effective_radius( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   DENS(:,:,:), TEMP(:,:,:), QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Re(:,:,:,:)                             ) ! [OUT]
+                  ATMOS_PHY_MP_Re(:,:,:,:),                            & ! [OUT]
+                  device = dev                                         ) ! [IN]
           case default
              !$acc kernels async default(present) if(dev)
 !OCL XFILL
@@ -864,7 +866,8 @@ contains
              call ATMOS_PHY_MP_suzuki10_qtrc2qhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Qe(:,:,:,:)   ) ! [OUT]
+                  ATMOS_PHY_MP_Qe(:,:,:,:),  & ! [OUT]
+                  device = dev               ) ! [IN]
           case default
              !$acc kernels async default(present)
 !OCL XFILL
@@ -918,7 +921,8 @@ contains
              call ATMOS_PHY_MP_suzuki10_qtrc2nhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   DENS(:,:,:), QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Ne(:,:,:,:)                ) ! [OUT]
+                  ATMOS_PHY_MP_Ne(:,:,:,:),               & ! [OUT]
+                  device = dev                            ) ! [IN]
           end select
           DIAG_Ne = .true.
        end if

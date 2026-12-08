@@ -279,6 +279,7 @@ OBJS += $(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_heve_cuda.o
 OBJS += $(BUILD_DIR)/scale_comm_cartesC_cuda.o
 OBJS += $(BUILD_DIR)/scale_atmos_phy_tb_smg_cuda.o
 OBJS += $(BUILD_DIR)/scale_atmos_phy_mp_sn14_cuda.o
+OBJS += $(BUILD_DIR)/scale_atmos_phy_mp_suzuki10_cuda.o
 OBJS += $(BUILD_DIR)/scale_statistics_cuda.o
 OBJS += $(BUILD_DIR)/scale_atmos_diagnostic_cuda.o
 OBJS += $(BUILD_DIR)/scale_file_history_cuda.o
