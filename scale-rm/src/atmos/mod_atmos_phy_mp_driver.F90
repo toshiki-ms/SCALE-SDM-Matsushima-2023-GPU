@@ -115,6 +115,7 @@ module mod_atmos_phy_mp_driver
   ! work arrays of the negative fixer in ATMOS_PHY_MP_driver_adjustment
   real(RP), private, allocatable :: RHOH_nf(:,:,:), DENS_nf(:,:,:), ENGI_nf(:,:,:)
   logical,  private :: refstate_on_device = .false. ! REFSTATE_dens was put on the device here
+  real(RP), private, allocatable :: Qe_hist(:,:,:,:) ! mass ratios of the categories for the history (SUZUKI10)
 #endif
   !-----------------------------------------------------------------------------
 contains
@@ -612,6 +613,10 @@ contains
        !$acc exit data delete(RHOH_nf, DENS_nf, ENGI_nf)
        deallocate( RHOH_nf, DENS_nf, ENGI_nf )
     end if
+    if ( allocated(Qe_hist) ) then
+       !$acc exit data delete(Qe_hist)
+       deallocate( Qe_hist )
+    end if
     ! the reference state is released here before its host array (the finalization of the reference state
     ! comes later)
     if ( refstate_on_device ) then
@@ -992,8 +997,9 @@ contains
     !---------------------------------------------------------------------------
 
 #ifdef _OPENACC
-    ! Kessler, SN14 and SDM run on the GPU; the bulk sedimentation with Kessler and SN14
-    if ( ATMOS_PHY_MP_TYPE /= 'KESSLER' .and. ATMOS_PHY_MP_TYPE /= 'SN14' .and. ATMOS_PHY_MP_TYPE /= 'SDM' ) then
+    ! Kessler, SN14, SUZUKI10 and SDM run on the GPU; the bulk sedimentation with Kessler, SN14 and SUZUKI10
+    if ( ATMOS_PHY_MP_TYPE /= 'KESSLER' .and. ATMOS_PHY_MP_TYPE /= 'SN14' .and. &
+         ATMOS_PHY_MP_TYPE /= 'SUZUKI10' .and. ATMOS_PHY_MP_TYPE /= 'SDM' ) then
        LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) trim(ATMOS_PHY_MP_TYPE), ' is not available in the GPU build'
        call PRC_abort
     end if
@@ -1288,6 +1294,27 @@ contains
                                                   EVAPORATE(:,:,:)                        ) ! [OUT]
           endif
 
+#ifdef _OPENACC
+          ! on the GPU, the mass ratios of the categories are computed for the history only
+          do iq = 1, N_HYD
+             call FILE_HISTORY_query( HIST_hyd_id(iq), HIST_sw(iq) )
+          enddo
+          if ( any( HIST_sw(:) ) ) then
+             if ( .not. allocated(Qe_hist) ) then
+                allocate( Qe_hist(KA,IA,JA,N_HYD) )
+                !$acc enter data create(Qe_hist)
+             end if
+             call ATMOS_PHY_MP_suzuki10_qtrc2qhyd( KA, KS, KE, IA, IS, IE, JA, JS, JE, &  ! [IN]
+                                                   QTRC(:,:,:,QS_MP+1:QE_MP),          &  ! [IN]
+                                                   Qe_hist(:,:,:,:),                   &  ! [OUT]
+                                                   device = .true.                     )  ! [IN]
+             do iq = 1, N_HYD
+                if( HIST_sw(iq) ) then
+                   call FILE_HISTORY_put( HIST_hyd_id(iq), Qe_hist(:,:,:,iq) )
+                endif
+             enddo
+          end if
+#else
           call ATMOS_PHY_MP_suzuki10_qtrc2qhyd( KA, KS, KE, IA, IS, IE, JA, JS, JE, &  ! [IN]
                                                 QTRC(:,:,:,QS_MP+1:QE_MP),          &  ! [IN]
                                                 Qe(:,:,:,:)                         )  ! [OUT]
@@ -1300,6 +1327,7 @@ contains
                 call FILE_HISTORY_put( HIST_hyd_id(iq), Qe(:,:,:,iq) )
              endif
           enddo
+#endif
 
           if( flg_lt ) then
 
@@ -1550,11 +1578,19 @@ contains
 #ifdef _OPENACC
                    end do
                    end do
-#else
+#endif
                 case ( 'SUZUKI10' )
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) gang async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
                    call ATMOS_PHY_MP_suzuki10_terminal_velocity( &
                         KA,        & ! [IN]
                         vterm(:,:) ) ! [OUT]
+#ifdef _OPENACC
+                   end do
+                   end do
 #endif
                 case default
 #ifdef _OPENACC
