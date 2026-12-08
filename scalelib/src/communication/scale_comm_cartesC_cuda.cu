@@ -1,5 +1,5 @@
 // Pack / unpack of the halo exchange of several GPU-resident 3-D variables of one grid in one
-// kernel (scale_comm_cartesC.F90, COMM_vars_multi and friends).
+// kernel for up to kMaxVars variables (scale_comm_cartesC.F90, COMM_vars_multi and friends).
 //
 // The send and receive buffers are the device arrays dev_send/dev_recv(ld, slot) of the Fortran
 // module: segment d (0-based direction W, E, S, N, SW, SE, NW, NE) of a buffer holds the strip of
@@ -7,7 +7,8 @@
 // sent strip, first i, first j of the halo, width in i), Fortran indices. A direction whose bit is
 // set in sbits is exchanged with this process: the unpack reads it from the send buffer.
 // The variables are full (KA, IA, JA) arrays (device addresses). The kernel is queued on the given
-// stream (the OpenACC queue) without waiting.
+// stream (the OpenACC queue) without waiting; more than kMaxVars variables take one kernel for each
+// group of kMaxVars (each variable has its own buffer column).
 
 #include <cuda_runtime.h>
 
@@ -109,31 +110,30 @@ extern "C" void comm_dev_multi_cuda(int unpack, int nv, const intptr_t* addr, co
                                     int sbits, const int* off, const int* reg, double* send,
                                     double* recv, long long ld, intptr_t stream) {
   if (nv <= 0 || n <= 0) return;
-  if (nv > kMaxVars) {
-    std::fprintf(stderr, "COMM_dev: %d variables in one exchange exceed %d\n", nv, kMaxVars);
-    std::abort();
-  }
-  MultiArgs a{};
-  a.nv = nv; a.KA = KA; a.IA = IA; a.KS = KS; a.nk = nk; a.n = n; a.sbits = sbits;
-  for (int d = 0; d <= kNdir; ++d) a.off[d] = off[d];
-  for (int d = 0; d < kNdir; ++d)
-    for (int c = 0; c < 5; ++c) a.reg[d][c] = reg[c + 5 * d];
-  a.ld = ld; a.send = send; a.recv = recv;
-  for (int m = 0; m < nv; ++m) {
-    a.v[m] = reinterpret_cast<double*>(addr[m]);
-    a.slot[m] = slot[m];
-    a.bits[m] = bits[m];
-  }
-  const long long total = (long long)n * nv;
-  const int th = 128;
-  const unsigned blocks = unsigned((total + th - 1) / th);
   cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-  if (unpack == 2) {
-    k_copy_multi<<<blocks, th, 0, s>>>(a);
-  } else if (unpack) {
-    k_unpack_multi<<<blocks, th, 0, s>>>(a);
-  } else {
-    k_pack_multi<<<blocks, th, 0, s>>>(a);
+  for (int m0 = 0; m0 < nv; m0 += kMaxVars) {  // variables m0 ... m0+a.nv-1
+    MultiArgs a{};
+    a.nv = nv - m0 < kMaxVars ? nv - m0 : kMaxVars;
+    a.KA = KA; a.IA = IA; a.KS = KS; a.nk = nk; a.n = n; a.sbits = sbits;
+    for (int d = 0; d <= kNdir; ++d) a.off[d] = off[d];
+    for (int d = 0; d < kNdir; ++d)
+      for (int c = 0; c < 5; ++c) a.reg[d][c] = reg[c + 5 * d];
+    a.ld = ld; a.send = send; a.recv = recv;
+    for (int m = 0; m < a.nv; ++m) {
+      a.v[m] = reinterpret_cast<double*>(addr[m0 + m]);
+      a.slot[m] = slot[m0 + m];
+      a.bits[m] = bits[m0 + m];
+    }
+    const long long total = (long long)n * a.nv;
+    const int th = 128;
+    const unsigned blocks = unsigned((total + th - 1) / th);
+    if (unpack == 2) {
+      k_copy_multi<<<blocks, th, 0, s>>>(a);
+    } else if (unpack) {
+      k_unpack_multi<<<blocks, th, 0, s>>>(a);
+    } else {
+      k_pack_multi<<<blocks, th, 0, s>>>(a);
+    }
   }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
