@@ -4727,8 +4727,6 @@ contains
 
                 suri = gc( i,isml,ijk )
                 surj = gc( j,ilrg,ijk )
-                gc( i,isml,ijk ) = gc( i,isml,ijk )-frci
-                gc( j,ilrg,ijk ) = gc( j,ilrg,ijk )-frcj
                 gc( i,isml,ijk ) = max( gc( i,isml,ijk )-frci, 0.0_RP )
                 gc( j,ilrg,ijk ) = max( gc( j,ilrg,ijk )-frcj, 0.0_RP )
                 frci = suri - gc( i,isml,ijk )
@@ -5101,7 +5099,7 @@ contains
     integer :: s, det
     real(RP) :: nbinr, mbinr        ! use to weight
 !    real(RP) :: beta
-    real(RP) :: tmpi, tmpj
+    real(RP) :: tmpi, tmpj, wpair
 
     integer :: ibnd( ijkmax )
     integer :: iflg( nspc,ijkmax )
@@ -5188,13 +5186,16 @@ contains
           tmpi = gc( i,isml,ijk )
           tmpj = gc( j,ilrg,ijk )
 
-          gc( i,isml,ijk ) = gc( i,isml,ijk )-frci*swgt
-          gc( j,ilrg,ijk ) = gc( j,ilrg,ijk )-frcj*swgt
-
-          if ( j /= k ) then
-           gc( j,ilrg,ijk ) = max( gc( j,ilrg,ijk ), 0.0_RP )
+          ! the pair stands for swgt pairs of bins: its losses are taken swgt times, or fewer times for both bins where
+          ! that would take more than the mass of one of them (also of the larger bin when the new particles fall into it,
+          ! j = k); pairs that would grow beyond the largest bin do not collide, as in collcoag
+          wpair = swgt
+          if ( frci*swgt > gc( i,isml,ijk ) ) wpair = gc( i,isml,ijk )/frci
+          if ( frcj*swgt > gc( j,ilrg,ijk ) ) wpair = min( wpair, gc( j,ilrg,ijk )/frcj )
+          if ( k < nbin ) then
+             gc( i,isml,ijk ) = max( gc( i,isml,ijk )-frci*wpair, 0.0_RP )
+             gc( j,ilrg,ijk ) = max( gc( j,ilrg,ijk )-frcj*wpair, 0.0_RP )
           endif
-           gc( i,isml,ijk ) = max( gc( i,isml,ijk ), 0.0_RP )
 
           frci = tmpi - gc( i,isml,ijk )
           frcj = tmpj - gc( j,ilrg,ijk )
