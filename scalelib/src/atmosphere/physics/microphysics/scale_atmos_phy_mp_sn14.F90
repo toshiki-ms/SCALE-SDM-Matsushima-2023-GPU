@@ -793,12 +793,6 @@ contains
           LOG_ERROR("ATMOS_PHY_MP_sn14_setup",*) 'the CUDA version needs double precision'
           call PRC_abort
        endif
-       if ( opt_collection_bin .or. so22_het .or. opt_nucleation_ice_hom ) then
-          LOG_ERROR("ATMOS_PHY_MP_sn14_setup",*) 'opt_collection_bin, so22_het and opt_nucleation_ice_hom have no CUDA version;', &
-                                                  ' set ATMOS_PHY_MP_SN14_use_cuda = .false. and', &
-                                                  ' ATMOS_PHY_MP_SN14_check_cuda = .false. to use them'
-          call PRC_abort
-       endif
     endif
 #else
     if ( ATMOS_PHY_MP_SN14_use_cuda .or. ATMOS_PHY_MP_SN14_check_cuda ) then
@@ -997,7 +991,9 @@ contains
        acc_get_cuda_stream, &
        acc_async_noval
     use scale_const, only: &
-       EPSvap => CONST_EPSvap
+       EPSvap => CONST_EPSvap, &
+       Pstd   => CONST_Pstd,   &
+       LHS00  => CONST_LHS00
     use scale_atmos_saturation, only: &
        ATMOS_SATURATION_get_psat_param
     use scale_atmos_hydrometeor, only: &
@@ -1021,8 +1017,8 @@ contains
     real(RP), intent(out) :: RHOQ_t(KA,IA,JA,QA_MP), RHOE_t(KA,IA,JA), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA)
     real(RP), intent(out) :: EVAPORATE(KA,IA,JA)
 
-    integer, parameter :: NIPAR = 19 + w_nmax
-    integer, parameter :: NRPAR = 1 + 15*HYDRO_MAX + 6*HYDRO_MAX*2 + 4*HYDRO_MAX*HYDRO_MAX + 14 + 10 + 11 + 7 + 20 + 7 + 5
+    integer, parameter :: NIPAR = 25 + w_nmax
+    integer, parameter :: NRPAR = 1 + 16*HYDRO_MAX + 6*HYDRO_MAX*2 + 4*HYDRO_MAX*HYDRO_MAX + 14 + 10 + 12 + 9 + 22 + 7 + 5
     integer  :: ipar(NIPAR)
     real(RP) :: rpar(NRPAR)
     real(RP) :: psat_par(7)
@@ -1050,19 +1046,22 @@ contains
     ipar = (/ KA, KS, KE, IA, IS, IE, JA, JS, JE,                                                       &
               merge(1, 0, MP_doautoconversion), merge(1, 0, MP_couple_aerosol), merge(1, 0, nucl_twomey), &
               merge(1, 0, inucl_w), merge(1, 0, opt_stick_KS96), merge(1, 0, opt_stick_CO86),            &
-              merge(1, 0, opt_fix_taucnd_c), exp_limit, i_iconv2g, i_sconv2g, hist(:)                    /)
+              merge(1, 0, opt_fix_taucnd_c), exp_limit, i_iconv2g, i_sconv2g,                            &
+              merge(1, 0, so22_het), merge(1, 0, opt_nucleation_ice_hom), merge(1, 0, opt_collection_bin), &
+              merge(1, 0, opt_stick_C12), merge(1, 0, opt_stick_rhH57), merge(1, 0, opt_stick_rhKS96),   &
+              hist(:)                                                                                   /)
     rpar = (/ dt,                                                                                       &
               a_m(:), b_m(:), coef_d(:), gamma_v(:), a_rea(:), b_rea(:), cap(:), coef_m2(:),            &
-              coef_lambda(:), mu(:), nu(:), delta_b0(:), delta_b1(:), theta_b0(:), theta_b1(:),         &
+              coef_lambda(:), mu(:), nu(:), delta_b0(:), delta_b1(:), theta_b0(:), theta_b1(:), coef_A(:), &
               log_alpha_v(:,:), beta_v(:,:), ah_vent0(:,:), ah_vent1(:,:), bh_vent0(:,:), bh_vent1(:,:), &
               delta_ab0(:,:), delta_ab1(:,:), theta_ab0(:,:), theta_ab1(:,:),                           &
               MP_ssw_lim, c_ccn, c_ccn_max, kappa, xc_ccn, xi_ccn, nm_M92, bm_M92, c_in, in_max, qke_min, &
               tem_ccn_low, coef_deplc, fac_cndc,                                                        &
               dc0, dc1, di0, ds0, dg0, sigma_c, sigma_r, sigma_i, sigma_s, sigma_g,                     &
-              E_im, E_sm, E_gm, E_ir, E_sr, E_gr, E_ii, E_si, E_ss, E_gs, E_gg,                         &
-              rho_g, cfill_i, cfill_s, di_cri, xc_cr, alpha, lgm,                                       &
+              E_im, E_sm, E_gm, E_ir, E_sr, E_gr, E_ii, E_si, E_ss, E_gs, E_gg, E_gi,                   &
+              rho_g, cfill_i, cfill_s, di_cri, xc_cr, alpha, lgm, tem_min_estick, temc_lim_diff,        &
               GRAV, PI, Rdry, Rvap, CPvap, CVvap, CL, CI, LHV00, LHF00, LHV0, LHF0, LHS0, PSAT0, EMELT,  &
-              DWATR, T00, P00, SMALL, EPSvap,                                                           &
+              DWATR, T00, P00, SMALL, EPSvap, Pstd, LHS00,                                              &
               CP_VAPOR, CP_WATER, CP_ICE, CV_VAPOR, CV_WATER, CV_ICE, ATMOS_HYDROMETEOR_get_emask(),    &
               psat_par(3:7)                                                                             /)
 
