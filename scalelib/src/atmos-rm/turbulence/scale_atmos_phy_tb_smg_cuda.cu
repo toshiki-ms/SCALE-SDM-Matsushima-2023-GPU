@@ -24,10 +24,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -41,7 +43,6 @@ namespace {
     }                                                                                    \
   } while (0)
 
-constexpr int kMaxTracers = 64;
 constexpr double OneOverThree = 1.0 / 3.0;
 constexpr double TwoOverThree = 2.0 / 3.0;
 
@@ -79,7 +80,7 @@ struct SmgArgs {
   double *MOMZ_t, *MOMX_t, *MOMY_t, *RHOT_t, *RHOQ_t;
   double *nu, *Ri, *Pr, *TKE;
   int nq;
-  int iq[kMaxTracers];  // advected tracers (Fortran indices)
+  const int* iq;  // advected tracers (Fortran indices, device array)
   // box of the launch (Fortran indices) and its extents
   int k0, i0, j0, nk, ni, nj;
 };
@@ -90,7 +91,7 @@ struct TendArgs {
   const double *qflx_momz, *qflx_momx, *qflx_momy, *qflx_rhot, *qflx_rhoq;
   double *MOMZ_t, *MOMX_t, *MOMY_t, *RHOT_t, *RHOQ_t;
   int nq;
-  int iq[kMaxTracers];
+  const int* iq;
   int k0, i0, j0, nk, ni, nj;
 };
 
@@ -471,19 +472,32 @@ void launch(void (*kernel)(const A), const A& a, cudaStream_t s) {
   TB_CUDA_CHECK(cudaGetLastError());
 }
 
-void set_tracers(int nq, const int* iq, int& dst_n, int* dst) {
-  if (nq > kMaxTracers) {
-    std::fprintf(stderr, "TB_SMG_CUDA: %d tracers exceed %d\n", nq, kMaxTracers);
-    std::abort();
+// The list of tracers (Fortran indices) on the device; it is uploaded at the first call and
+// again only if the list changes.
+struct TracerList {
+  std::vector<int> host;
+  int* dev = nullptr;
+  const int* get(int nq, const int* iq, cudaStream_t s) {
+    if (int(host.size()) != nq || !std::equal(iq, iq + nq, host.begin())) {
+      TB_CUDA_CHECK(cudaStreamSynchronize(s));  // kernels of earlier calls may read the old list
+      if (dev) TB_CUDA_CHECK(cudaFree(dev));
+      dev = nullptr;
+      host.assign(iq, iq + nq);
+      if (nq > 0) {
+        TB_CUDA_CHECK(cudaMalloc(&dev, sizeof(int) * nq));
+        TB_CUDA_CHECK(cudaMemcpy(dev, host.data(), sizeof(int) * nq, cudaMemcpyHostToDevice));
+      }
+    }
+    return dev;
   }
-  dst_n = nq;
-  for (int q = 0; q < nq; ++q) dst[q] = iq[q];
-}
+};
+
+TracerList g_iq_smg, g_iq_tend;
 
 }  // namespace
 
 // par(10): FmC, FhB, PrN, RiC, RRiC, PrNovRiC, NU_MAX, EPS, C1o, tke_fact.
-// iq(nq): the advected tracers. All arrays are device addresses.
+// iq(nq): the advected tracers (host array). All other arrays are device addresses.
 extern "C" void atmos_phy_tb_smg_cuda(
     int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS, int JE, int bnd_d,
     int bnd_u, int nq, const int* iq, const double* par, intptr_t stream, const double* MOMZ,
@@ -507,7 +521,8 @@ extern "C" void atmos_phy_tb_smg_cuda(
   a.qflx_rhot = qflx_rhot; a.qflx_rhoq = qflx_rhoq;
   a.MOMZ_t = MOMZ_t; a.MOMX_t = MOMX_t; a.MOMY_t = MOMY_t; a.RHOT_t = RHOT_t; a.RHOQ_t = RHOQ_t;
   a.nu = nu; a.Ri = Ri; a.Pr = Pr; a.TKE = TKE;
-  set_tracers(nq, iq, a.nq, a.iq);
+  a.nq = nq;
+  a.iq = g_iq_smg.get(nq, iq, s);
 
   set_box(a, KS - 2, KE + 2, IS - 2, IE + 2, JS - 2, JE + 2);
   launch(k_velocity, a, s);
@@ -517,7 +532,7 @@ extern "C" void atmos_phy_tb_smg_cuda(
 }
 
 // Adds the divergences of the SGS fluxes to the TB tendencies over the inner domain.
-// iq(nq): the tracers whose tendencies are computed.
+// iq(nq): the tracers whose tendencies are computed (host array).
 extern "C" void atmos_phy_tb_tend_cuda(
     int KA, int KS, int KE, int IA, int IS, int IE, int JA, int JS, int JE, int bnd_d,
     int bnd_u, int nq, const int* iq, intptr_t stream, const double* RCDZ, const double* RFDZ,
@@ -532,7 +547,8 @@ extern "C" void atmos_phy_tb_tend_cuda(
   a.qflx_momz = qflx_momz; a.qflx_momx = qflx_momx; a.qflx_momy = qflx_momy;
   a.qflx_rhot = qflx_rhot; a.qflx_rhoq = qflx_rhoq;
   a.MOMZ_t = MOMZ_t; a.MOMX_t = MOMX_t; a.MOMY_t = MOMY_t; a.RHOT_t = RHOT_t; a.RHOQ_t = RHOQ_t;
-  set_tracers(nq, iq, a.nq, a.iq);
+  a.nq = nq;
+  a.iq = g_iq_tend.get(nq, iq, s);
   set_box(a, KS, KE, IS, IE, JS, JE);
   launch(k_tend, a, s);
 }

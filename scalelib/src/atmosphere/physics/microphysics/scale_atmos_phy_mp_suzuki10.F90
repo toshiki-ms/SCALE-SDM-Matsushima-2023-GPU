@@ -89,7 +89,16 @@ module scale_atmos_phy_mp_suzuki10
   private :: r_collcoag
   private :: nucleat_point
   private :: liqphase_point
+  private :: icephase_point
+  private :: mixphase_point
+  private :: advect_bins
+  private :: ice_nucleat_point
+  private :: freezing_point
+  private :: freezing_nbound
+  private :: melting_point
+  private :: coll_species
   private :: collcoag_point
+  private :: r_collcoag_draw
   private :: r_collcoag_point
   private :: MP_suzuki10_tendency_host
   private :: MP_suzuki10_set_hyd_categ
@@ -310,14 +319,20 @@ module scale_atmos_phy_mp_suzuki10
   real(RP), allocatable, save :: NUM_end(:,:,:,:)
   real(RP), save :: Ecoal_GSI = 0.0_RP
 
-  ! device copies, for the routines that run on the GPU (liquid water; set at the end of the setup)
+  ! device copies, for the routines that run on the GPU (set at the end of the setup)
   !$acc declare create(nbin, nspc, num_hyd, nbnd, QA, dxmic, mbin, wgtbin, c_ccn, kappa, MP_couple_aerosol)
-  !$acc declare create(xctr, radc, cctr, cbnd, ck, vt, rcoll, flg_noninduct, expxctr, rexpxctr, rexpxbnd)
-  !$acc declare create(vterm, kindx, blrg, bsml, hyd_categ)
+  !$acc declare create(flg_icenucl, n0_icenucl)
+  !$acc declare create(xctr, xbnd, radc, cctr, cbnd, ck, vt, rcoll, flg_noninduct, expxctr, rexpxctr, rexpxbnd)
+  !$acc declare create(vterm, ifrsl, kindx, blrg, bsml, hyd_categ)
 #ifdef _OPENACC
   ! work arrays of the tendency on the GPU
-  integer, allocatable :: act(:,:,:) ! 0: no collision-coagulation, 1: collision-coagulation, 2: stochastic one with rnd
-  integer, allocatable :: rnd(:,:,:) ! the set of the pairs of bins of the stochastic collision-coagulation
+  integer, allocatable :: act(:,:,:)     ! collision-coagulation at the grid point (see ACT_COLL)
+  integer, allocatable :: rnd(:,:,:,:,:) ! the sets of the pairs of bins of the stochastic collision-coagulation,
+                                         ! rnd(large,small,k,i,j) for the pairs of species (r_collcoag_draw)
+  ! act: 0 without the collision-coagulation; otherwise ACT_COLL, plus ACT_COLD below tcrit (ibnd = 1 of
+  ! coll_species), plus the species that take part (iflg of coll_species, bits 0 to nspc-1)
+  integer, parameter :: ACT_COLL = 512
+  integer, parameter :: ACT_COLD = 256
 #endif
 
   ! MP_suzuki10_tendency_acc in CUDA C++ (scale_atmos_phy_mp_suzuki10_cuda.cu) on the GPU
@@ -335,6 +350,7 @@ module scale_atmos_phy_mp_suzuki10
      subroutine atmos_phy_mp_suzuki10_cuda_c( &
           phase, ipar, nipar, rpar, nrpar, stream,                                 &
           xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, blrg, bsml,    &
+          ifrsl,                                                                   &
           DENS, PRES, TEMP, QTRC, QDRY, CPtot, CVtot, CCN,                         &
           RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, act, rnd ) bind(C, name="atmos_phy_mp_suzuki10_cuda")
        use iso_c_binding, only: c_int, c_double, c_intptr_t
@@ -345,16 +361,16 @@ module scale_atmos_phy_mp_suzuki10
        integer(c_int),      value      :: nrpar
        integer(c_intptr_t), value      :: stream
        real(c_double),      intent(in) :: xctr(*), expxctr(*), rexpxctr(*), rexpxbnd(*), cctr(*), cbnd(*), ck(*)
-       integer(c_int),      intent(in) :: kindx(*), blrg(*), bsml(*)
+       integer(c_int),      intent(in) :: kindx(*), blrg(*), bsml(*), ifrsl(*)
        real(c_double),      intent(in) :: DENS(*), PRES(*), TEMP(*), QTRC(*), QDRY(*), CPtot(*), CVtot(*), CCN(*)
        real(c_double)                  :: RHOQ_t(*), RHOE_t(*), CPtot_t(*), CVtot_t(*), EVAPORATE(*)
        integer(c_int)                  :: act(*)
        integer(c_int),      intent(in) :: rnd(*)
      end subroutine atmos_phy_mp_suzuki10_cuda_c
 
-     function atmos_phy_mp_suzuki10_cuda_setup( nbin, coll ) result(ierr) bind(C, name="atmos_phy_mp_suzuki10_cuda_setup")
+     function atmos_phy_mp_suzuki10_cuda_setup( nbin, nspc, coll ) result(ierr) bind(C, name="atmos_phy_mp_suzuki10_cuda_setup")
        use iso_c_binding, only: c_int
-       integer(c_int), value :: nbin, coll
+       integer(c_int), value :: nbin, nspc, coll
        integer(c_int)        :: ierr
      end function atmos_phy_mp_suzuki10_cuda_setup
   end interface
@@ -634,10 +650,10 @@ contains
     end if
 
 #ifdef _OPENACC
-    ! the GPU version computes liquid water without aerosol tracers and without the lightning component
+    ! the GPU version computes the hydrometeors without aerosol tracers and without the lightning component
     ! (checked before micpara.dat is read or written), and without CCN from an aerosol scheme (none runs on the GPU)
-    if ( nspc /= 1 .OR. nccn /= 0 .OR. flg_lt_ .OR. MP_couple_aerosol ) then
-       LOG_ERROR("ATMOS_PHY_MP_suzuki10_setup",*) 'The GPU version supports ICEFLG = 0 and NCCN = 0 without the lightning ', &
+    if ( nccn /= 0 .OR. flg_lt_ .OR. MP_couple_aerosol ) then
+       LOG_ERROR("ATMOS_PHY_MP_suzuki10_setup",*) 'The GPU version supports NCCN = 0 without the lightning ', &
                                                    'component and without MP_couple_aerosol'
        call PRC_abort
     endif
@@ -650,7 +666,7 @@ contains
           LOG_ERROR("ATMOS_PHY_MP_suzuki10_setup",*) 'the CUDA version needs double precision'
           call PRC_abort
        endif
-       if ( atmos_phy_mp_suzuki10_cuda_setup( nbin, merge(1, 0, MP_doautoconversion) ) /= 0 ) then
+       if ( atmos_phy_mp_suzuki10_cuda_setup( nbin, nspc, merge(1, 0, MP_doautoconversion) ) /= 0 ) then
           LOG_ERROR("ATMOS_PHY_MP_suzuki10_setup",*) 'the shared memory of the GPU is too small for the CUDA version ', &
                                                       'with NBIN = ', nbin, '; set ATMOS_PHY_MP_SUZUKI10_use_cuda = .false. and ', &
                                                       'ATMOS_PHY_MP_SUZUKI10_check_cuda = .false. to use the OpenACC version'
@@ -1023,8 +1039,9 @@ contains
 
 #ifdef _OPENACC
     !$acc update device(nbin, nspc, num_hyd, nbnd, QA, dxmic, mbin, wgtbin, c_ccn, kappa, MP_couple_aerosol)
-    !$acc update device(xctr, radc, cctr, cbnd, ck, vt, rcoll, flg_noninduct, expxctr, rexpxctr, rexpxbnd)
-    !$acc update device(vterm, kindx, hyd_categ)
+    !$acc update device(flg_icenucl, n0_icenucl)
+    !$acc update device(xctr, xbnd, radc, cctr, cbnd, ck, vt, rcoll, flg_noninduct, expxctr, rexpxctr, rexpxbnd)
+    !$acc update device(vterm, ifrsl, kindx, hyd_categ)
     if ( flg_rndm ) then
        !$acc update device(blrg, bsml)
     endif
@@ -1159,16 +1176,25 @@ contains
     !---------------------------------------------------------------------------
 
 #ifdef _OPENACC
-    ! the setup has checked the configuration (liquid water, no aerosol tracers, no lightning component)
-    LOG_PROGRESS(*) 'atmosphere / physics / microphysics / SBM (Liquid water only)'
+    ! the setup has checked the configuration (no aerosol tracers, no lightning component)
+    if    ( nspc == 1 ) then
+       LOG_PROGRESS(*) 'atmosphere / physics / microphysics / SBM (Liquid water only)'
+    elseif( nspc >  1 ) then
+       LOG_PROGRESS(*) 'atmosphere / physics / microphysics / SBM (Mixed phase)'
+    endif
 
     call PROF_rapstart('MP_suzuki10', 3)
 
     if ( .not. allocated(act) ) then
-       allocate( act(KA,IA,JA), rnd(KA,IA,JA) )
-       ! a valid set of pairs at every grid point (also on the host, which copies all of rnd after the draws):
-       ! in check mode, the CUDA version may use the set of a grid point that the OpenACC version did not draw
-       rnd(:,:,:) = 1
+       allocate( act(KA,IA,JA) )
+       ! a valid set of pairs for every pair of species at every grid point (also on the host, which copies all
+       ! of rnd after the draws): in check mode, the CUDA version may use a set that the OpenACC version did not draw
+       if ( MP_doautoconversion .and. flg_rndm ) then
+          allocate( rnd(nspc,nspc,KA,IA,JA) )
+       else
+          allocate( rnd(1,1,1,1,1) ) ! not used
+       endif
+       rnd(:,:,:,:,:) = 1
        !$acc enter data create(act) copyin(rnd)
     end if
 
@@ -1242,11 +1268,12 @@ contains
 
 #ifdef _OPENACC
   !-----------------------------------------------------------------------------
-  !> Cloud Microphysics on the GPU: liquid water (nspc = 1) without aerosol tracers (nccn = 0) and without
-  !> the lightning component. The grid points and the processes are those of MP_suzuki10_tendency_host.
-  !> Nucleation and condensation / evaporation: one gang per grid point, vector loops over the bins.
-  !> Collision-coagulation: one thread per grid point, sequential over the pairs of bins. The random numbers
-  !> of the stochastic collision-coagulation are drawn on the host in the order of the host version.
+  !> Cloud Microphysics on the GPU: liquid water (nspc = 1) or mixed phase (nspc = 7), without aerosol tracers
+  !> (nccn = 0) and without the lightning component. The grid points and the processes are those of
+  !> MP_suzuki10_tendency_host. Nucleation, freezing, ice nucleation, melting and condensation / evaporation /
+  !> deposition / sublimation: one gang per grid point, vector loops over the bins.
+  !> Collision-coagulation: one thread per grid point, sequential over the pairs of species and of bins. The
+  !> random numbers of the stochastic collision-coagulation are drawn on the host in the order of the host version.
   subroutine MP_suzuki10_tendency_acc( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        dt,               &
@@ -1257,8 +1284,11 @@ contains
        RHOQ_t, RHOE_t,   &
        CPtot_t, CVtot_t, &
        EVAPORATE         )
+    use scale_const, only: &
+       TEM00 => CONST_TEM00
     use scale_atmos_saturation, only: &
-       ATMOS_SATURATION_pres2qsat_liq
+       ATMOS_SATURATION_pres2qsat_liq, &
+       ATMOS_SATURATION_pres2qsat_ice
     implicit none
 
     integer, intent(in) :: KA, KS, KE
@@ -1282,28 +1312,32 @@ contains
     real(RP), intent(out) :: EVAPORATE(KA,IA,JA)   !--- number of evaporated cloud [/m3]
 
     ! the numbers of gangs (they bound the memory of the private work arrays)
-    integer, parameter :: NG_POINT = 16384 ! nucleation and condensation: one grid point per gang
+    integer, parameter :: NG_POINT = 16384 ! nucleation, phase changes and condensation: one grid point per gang
     integer, parameter :: NG_COLL  = 2048  ! collision-coagulation: one grid point per thread (128 per gang)
 
-    real(RP), allocatable :: gc(:)    ! mass size distribution function of liquid water at a grid point
-    real(RP), allocatable :: wk(:,:)  ! work arrays of liqphase_point
-    integer,  allocatable :: iexst(:) ! work array of the collision-coagulation
-    real(RP) :: cldsum, qsat, ssliq, csum
+    real(RP), allocatable :: gc(:,:)    ! mass size distribution function of the hydrometeors at a grid point
+    real(RP), allocatable :: gcn(:,:)   ! work array of icephase_point and mixphase_point
+    real(RP), allocatable :: wk(:,:)    ! work arrays of liqphase_point, icephase_point and mixphase_point
+    integer,  allocatable :: iexst(:,:) ! work array of the collision-coagulation
+    real(RP) :: cldsum, qsat, ssliq, ssice
     real(RP) :: temp1, qvap1, cp1, cv1, evap
-    logical  :: coll, rndm_coll
+    logical  :: ice, coll, rndm_coll, icenucl
     real(RP) :: swgt
-    integer  :: k, i, j, n
+    integer  :: ibnd, iflg
+    integer  :: k, i, j, n, m
     !---------------------------------------------------------------------------
 
-    allocate( gc(nbin), wk(-1:nbin+2,5), iexst(nbin) )
+    allocate( gc(nbin,nspc), gcn(-1:nbin+2,nspc), wk(-1:nbin+2,5), iexst(nbin,nspc) )
 
+    ice       = nspc > 1
     coll      = MP_doautoconversion
     rndm_coll = MP_doautoconversion .and. flg_rndm
+    icenucl   = flg_icenucl
     swgt      = wgtbin
 
-    !--- nucleation and condensation / evaporation
+    !--- nucleation, phase changes and condensation / evaporation / deposition / sublimation
     !$acc parallel loop gang collapse(3) num_gangs(NG_POINT) vector_length(32) async default(present) &
-    !$acc private(gc, wk, cldsum, qsat, ssliq, csum, temp1, qvap1, cp1, cv1, evap)
+    !$acc private(gc, gcn, wk, cldsum, qsat, ssliq, ssice, temp1, qvap1, cp1, cv1, evap, ibnd, iflg)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1311,19 +1345,28 @@ contains
        ! calc total hydrometeors
        cldsum = 0.0_RP
        !$acc loop seq
-       do n = 1, nbin
+       do n = 1, nbin*nspc
           cldsum = cldsum + QTRC(k,i,j,I_QV+n) * DENS(k,i,j) / dxmic
        enddo
 
        call ATMOS_SATURATION_pres2qsat_liq( TEMP(k,i,j), PRES(k,i,j), QDRY(k,i,j), & ! [IN]
                                             qsat                                   ) ! [OUT]
        ssliq = QTRC(k,i,j,I_QV) / qsat - 1.0_RP
+       if ( ice ) then
+          call ATMOS_SATURATION_pres2qsat_ice( TEMP(k,i,j), PRES(k,i,j), QDRY(k,i,j), & ! [IN]
+                                               qsat                                   ) ! [OUT]
+          ssice = QTRC(k,i,j,I_QV) / qsat - 1.0_RP
+       else
+          ssice = 0.0_RP
+       endif
 
-       if ( cldsum > cldmin .OR. ssliq > 0.0_RP ) then
+       if ( cldsum > cldmin .OR. ssliq > 0.0_RP .OR. ssice > 0.0_RP ) then
 
-          !$acc loop vector
+          !$acc loop vector collapse(2)
+          do m = 1, nspc
           do n = 1, nbin
-             gc(n) = QTRC(k,i,j,I_QV+n) * DENS(k,i,j) / dxmic
+             gc(n,m) = QTRC(k,i,j,I_QV+nbin*(m-1)+n) * DENS(k,i,j) / dxmic
+          enddo
           enddo
           temp1 = TEMP (k,i,j)
           qvap1 = QTRC (k,i,j,I_QV)
@@ -1331,12 +1374,35 @@ contains
           cv1   = CVtot(k,i,j)
 
           call nucleat_point( DENS(k,i,j), PRES(k,i,j), QDRY(k,i,j), CCN(k,i,j), & ! [IN]
-                              temp1, qvap1, gc(:), cp1, cv1                      ) ! [INOUT]
+                              temp1, qvap1, gc(:,il), cp1, cv1                   ) ! [INOUT]
+
+          if ( ice ) then
+             if ( TEMP(k,i,j) < TEM00 ) then ! cold
+                call freezing_point( DENS(k,i,j), dt,               & ! [IN]
+                                     temp1, gc(:,:), cp1, cv1       ) ! [INOUT]
+                if ( icenucl ) then
+                   call ice_nucleat_point( DENS(k,i,j), PRES(k,i,j), QDRY(k,i,j), & ! [IN]
+                                           temp1, qvap1, gc(:,:), cp1, cv1        ) ! [INOUT]
+                endif
+             else ! warm
+                call melting_point( DENS(k,i,j),                  & ! [IN]
+                                    temp1, gc(:,:), cp1, cv1      ) ! [INOUT]
+             endif
+          endif
 
           call liqphase_point( DENS(k,i,j), PRES(k,i,j), QDRY(k,i,j), dt,         & ! [IN]
-                               temp1, qvap1, gc(:), cp1, cv1,                     & ! [INOUT]
+                               temp1, qvap1, gc(:,il), cp1, cv1,                  & ! [INOUT]
                                evap,                                              & ! [OUT]
                                wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5)        ) ! (work)
+
+          if ( ice ) then
+             call icephase_point( DENS(k,i,j), PRES(k,i,j), QDRY(k,i,j), dt,               & ! [IN]
+                                  temp1, qvap1, gc(:,:), cp1, cv1,                         & ! [INOUT]
+                                  gcn(:,:), wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5)    ) ! (work)
+             call mixphase_point( DENS(k,i,j), PRES(k,i,j), QDRY(k,i,j), dt,               & ! [IN]
+                                  temp1, qvap1, gc(:,:), cp1, cv1,                         & ! [INOUT]
+                                  gcn(:,:), wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5)    ) ! (work)
+          endif
 
           RHOE_t   (k,i,j) = ( temp1 * cv1 - TEMP(k,i,j) * CVtot(k,i,j) ) * DENS(k,i,j) / dt
           CPtot_t  (k,i,j) = ( cp1 - CPtot(k,i,j) ) / dt
@@ -1346,25 +1412,23 @@ contains
           RHOQ_t(k,i,j,I_QV) = ( qvap1 - QTRC(k,i,j,I_QV) ) * DENS(k,i,j) / dt
 
           if ( coll ) then
-             ! the size distribution goes to the collision-coagulation
-             !$acc loop vector
+             ! the size distributions go to the collision-coagulation
+             !$acc loop vector collapse(2)
+             do m = 1, nspc
              do n = 1, nbin
-                RHOQ_t(k,i,j,I_QV+n) = gc(n)
+                RHOQ_t(k,i,j,I_QV+nbin*(m-1)+n) = gc(n,m)
              enddo
-             act(k,i,j) = 1
-             if ( rndm_coll ) then
-                !--- judgement of particle existence
-                csum = 0.0_RP
-                !$acc loop seq
-                do n = 1, nbin
-                   csum = csum + gc(n)*dxmic
-                enddo
-                if ( csum > cldmin ) act(k,i,j) = 2
-             endif
+             enddo
+             call coll_species( temp1, gc(:,:), & ! [IN]
+                                ibnd, iflg      ) ! [OUT]
+             act(k,i,j) = ACT_COLL + iflg
+             if ( ibnd == 1 ) act(k,i,j) = act(k,i,j) + ACT_COLD
           else
-             !$acc loop vector
+             !$acc loop vector collapse(2)
+             do m = 1, nspc
              do n = 1, nbin
-                RHOQ_t(k,i,j,I_QV+n) = ( gc(n) * dxmic - QTRC(k,i,j,I_QV+n)*DENS(k,i,j) ) / dt
+                RHOQ_t(k,i,j,I_QV+nbin*(m-1)+n) = ( gc(n,m) * dxmic - QTRC(k,i,j,I_QV+nbin*(m-1)+n)*DENS(k,i,j) ) / dt
+             enddo
              enddo
              act(k,i,j) = 0
           endif
@@ -1396,31 +1460,41 @@ contains
 
        !--- collision-coagulation
        !$acc parallel loop gang vector collapse(3) num_gangs(NG_COLL) vector_length(128) async default(present) &
-       !$acc private(gc, iexst)
+       !$acc private(gc, iexst, ibnd, iflg)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
           if ( act(k,i,j) > 0 ) then
              !$acc loop seq
+             do m = 1, nspc
+             !$acc loop seq
              do n = 1, nbin
-                gc(n) = RHOQ_t(k,i,j,I_QV+n)
+                gc(n,m) = RHOQ_t(k,i,j,I_QV+nbin*(m-1)+n)
              enddo
+             enddo
+             iflg = iand( act(k,i,j), ACT_COLD-1 )
+             if ( iand( act(k,i,j), ACT_COLD ) /= 0 ) then
+                ibnd = 1
+             else
+                ibnd = 2
+             endif
 
              if ( rndm_coll ) then
-                if ( act(k,i,j) == 2 ) then
-                   call r_collcoag_point( dt, swgt, rnd(k,i,j), & ! [IN]
-                                          gc(:),                & ! [INOUT]
-                                          iexst(:)              ) ! (work)
-                endif
+                call r_collcoag_point( dt, swgt, ibnd, iflg, rnd(:,:,k,i,j), & ! [IN]
+                                       gc(:,:),                              & ! [INOUT]
+                                       iexst(:,:)                            ) ! (work)
              else
-                call collcoag_point( dt,       & ! [IN]
-                                     gc(:),    & ! [INOUT]
-                                     iexst(:)  ) ! (work)
+                call collcoag_point( dt, ibnd, iflg, & ! [IN]
+                                     gc(:,:),        & ! [INOUT]
+                                     iexst(:,:)      ) ! (work)
              endif
 
              !$acc loop seq
+             do m = 1, nspc
+             !$acc loop seq
              do n = 1, nbin
-                RHOQ_t(k,i,j,I_QV+n) = ( gc(n) * dxmic - QTRC(k,i,j,I_QV+n)*DENS(k,i,j) ) / dt
+                RHOQ_t(k,i,j,I_QV+nbin*(m-1)+n) = ( gc(n,m) * dxmic - QTRC(k,i,j,I_QV+nbin*(m-1)+n)*DENS(k,i,j) ) / dt
+             enddo
              enddo
           endif
        enddo
@@ -1429,39 +1503,42 @@ contains
 
     endif
 
-    deallocate( gc, wk, iexst )
+    deallocate( gc, gcn, wk, iexst )
 
     return
   end subroutine MP_suzuki10_tendency_acc
 
   !-----------------------------------------------------------------------------
-  !> the sets of the pairs of bins of the stochastic collision-coagulation at the grid points with act = 2,
-  !> drawn on the host in the order of the host version
+  !> the sets of the pairs of bins of the stochastic collision-coagulation at the grid points of the
+  !> collision-coagulation (act), drawn on the host in the order of the host version
   subroutine MP_suzuki10_draw_pairs( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE )
-    use scale_random, only: &
-       RANDOM_uniform
     implicit none
     integer, intent(in) :: KA, KS, KE
     integer, intent(in) :: IA, IS, IE
     integer, intent(in) :: JA, JS, JE
 
     integer :: k, i, j
+    logical :: drawn
     !---------------------------------------------------------------------------
 
     !$acc update host(act) async
     !$acc wait
+    drawn = .false.
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       if ( act(k,i,j) == 2 ) then
-          call RANDOM_uniform( rndm )
-          rnd(k,i,j) = int( rndm(1,1,1)*IA*JA*KA + 1 )
+       if ( act(k,i,j) > 0 ) then
+          call r_collcoag_draw( KA, IA, JA, iand( act(k,i,j), ACT_COLD-1 ), & ! [IN]
+                                rnd(:,:,k,i,j)                              ) ! [INOUT]
+          if ( iand( act(k,i,j), ACT_COLD-1 ) /= 0 ) drawn = .true. ! a species takes part: sets were drawn
        endif
     enddo
     enddo
     enddo
-    !$acc update device(rnd) async
+    if ( drawn ) then
+       !$acc update device(rnd) async
+    endif
 
     return
   end subroutine MP_suzuki10_draw_pairs
@@ -1491,14 +1568,18 @@ contains
        TMELT  => CONST_TMELT,  &
        TEM00  => CONST_TEM00,  &
        LHV0   => CONST_LHV0,   &
+       LHS0   => CONST_LHS0,   &
+       LHF0   => CONST_LHF0,   &
        EPSvap => CONST_EPSvap
     use scale_atmos_saturation, only: &
        ATMOS_SATURATION_get_psat_param
     use scale_atmos_hydrometeor, only: &
        CP_VAPOR, &
        CP_WATER, &
+       CP_ICE,   &
        CV_VAPOR, &
        CV_WATER, &
+       CV_ICE,   &
        ATMOS_HYDROMETEOR_get_emask
     implicit none
 
@@ -1523,8 +1604,8 @@ contains
     real(RP), intent(out) :: CVtot_t(KA,IA,JA)
     real(RP), intent(out) :: EVAPORATE(KA,IA,JA)   !--- number of evaporated cloud [/m3]
 
-    integer, parameter :: NIPAR = 16
-    integer, parameter :: NRPAR = 21
+    integer, parameter :: NIPAR = 19
+    integer, parameter :: NRPAR = 28
     integer  :: ipar(NIPAR)
     real(RP) :: rpar(NRPAR)
     real(RP) :: psat_par(7)
@@ -1539,12 +1620,14 @@ contains
     call ATMOS_SATURATION_get_psat_param( psat_par )
 
     ipar = (/ KA, KS, KE, IA, IS, IE, JA, JS, JE,                                        &
-              nbin, merge(1, 0, coll), merge(1, 0, rndm_coll), merge(1, 0, MP_couple_aerosol), &
-              mbin, mset, size(ck,1)*size(ck,2)                                          /)
-    rpar = (/ real(dt,RP), dxmic, c_ccn, kappa, wgtbin,                                  &
-              PI, EPS, PSAT0, Rvap, TMELT, TEM00, LHV0, EPSvap,                          &
-              CP_VAPOR, CP_WATER, CV_VAPOR, CV_WATER, ATMOS_HYDROMETEOR_get_emask(),     &
-              psat_par(3), psat_par(4), psat_par(6)                                      /) ! RTEM00, CPovR_liq, LovR_liq
+              nbin, nspc, merge(1, 0, coll), merge(1, 0, rndm_coll), merge(1, 0, MP_couple_aerosol), &
+              merge(1, 0, flg_icenucl), freezing_nbound(), mbin, mset, size(ck,1)        /)
+    rpar = (/ real(dt,RP), dxmic, c_ccn, kappa, wgtbin, n0_icenucl,                      &
+              PI, EPS, PSAT0, Rvap, TMELT, TEM00, LHV0, LHS0, LHF0, EPSvap,              &
+              CP_VAPOR, CP_WATER, CP_ICE, CV_VAPOR, CV_WATER, CV_ICE,                    &
+              ATMOS_HYDROMETEOR_get_emask(),                                             &
+              psat_par(3), psat_par(4), psat_par(5), psat_par(6), psat_par(7)            /)
+              ! RTEM00, CPovR_liq, CPovR_ice, LovR_liq, LovR_ice
 
     !--- nucleation and condensation / evaporation
     call MP_suzuki10_cuda_launch( 1, ipar, rpar, KA, IA, JA,                    &
@@ -1597,19 +1680,19 @@ contains
     !---------------------------------------------------------------------------
 
     if ( flg_rndm ) then
-       !$acc host_data use_device(xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, blrg, bsml, &
+       !$acc host_data use_device(xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, blrg, bsml, ifrsl, &
        !$acc     DENS, PRES, TEMP, QTRC, QDRY, CPtot, CVtot, CCN, RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, act, rnd)
        call atmos_phy_mp_suzuki10_cuda_c( phase, ipar, size(ipar), rpar, size(rpar), acc_get_cuda_stream(acc_async_noval), &
-                                          xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, blrg, bsml,            &
+                                          xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, blrg, bsml, ifrsl,     &
                                           DENS, PRES, TEMP, QTRC, QDRY, CPtot, CVtot, CCN,                                 &
                                           RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, act, rnd                            )
        !$acc end host_data
     else
        ! without the stochastic collision-coagulation, kindx stands for the pairs of bins, which are not used
-       !$acc host_data use_device(xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, &
+       !$acc host_data use_device(xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, ifrsl, &
        !$acc     DENS, PRES, TEMP, QTRC, QDRY, CPtot, CVtot, CCN, RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, act, rnd)
        call atmos_phy_mp_suzuki10_cuda_c( phase, ipar, size(ipar), rpar, size(rpar), acc_get_cuda_stream(acc_async_noval), &
-                                          xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, kindx, kindx,          &
+                                          xctr, expxctr, rexpxctr, rexpxbnd, cctr, cbnd, ck, kindx, kindx, kindx, ifrsl,   &
                                           DENS, PRES, TEMP, QTRC, QDRY, CPtot, CVtot, CCN,                                 &
                                           RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, act, rnd                            )
        !$acc end host_data
@@ -2019,10 +2102,10 @@ contains
     call PROF_rapend  ('_SBM_Mixphase',   3)
 !    call PROF_rapstart('_SBM_AdvLiq',     3) ! the advection of liquid water is part of _SBM_Liqphase (liqphase_point)
 !    call PROF_rapend  ('_SBM_AdvLiq',     3)
-    call PROF_rapstart('_SBM_AdvIce',     3)
-    call PROF_rapend  ('_SBM_AdvIce',     3)
-    call PROF_rapstart('_SBM_AdvMix',     3)
-    call PROF_rapend  ('_SBM_AdvMix',     3)
+!    call PROF_rapstart('_SBM_AdvIce',     3) ! the advection of ice is part of _SBM_Icephase (icephase_point)
+!    call PROF_rapend  ('_SBM_AdvIce',     3)
+!    call PROF_rapstart('_SBM_AdvMix',     3) ! the advection of the mixed phase is part of _SBM_Mixphase (mixphase_point)
+!    call PROF_rapend  ('_SBM_AdvMix',     3)
 !    call PROF_rapstart('_SBM_FAero',      3)
 !    call PROF_rapend  ('_SBM_FAero',      3)
     call PROF_rapstart('_SBM_Freezing',   3)
@@ -2347,7 +2430,7 @@ contains
 
     real(RP), parameter :: um2cm = 100.0_RP
 
-    real(RP) :: sum0(nspc), sum2, sum3, re_tmp(nspc)
+    real(RP) :: sum0(nspc_mk), sum2, sum3, re_tmp(nspc_mk)
     integer  :: i, j, k, iq, ihydro
     !---------------------------------------------------------------------------
 
@@ -2412,13 +2495,16 @@ contains
 
     ! other hydrometeors
     if ( nspc > 1 ) then
+       !$acc parallel loop collapse(3) async default(present) if(dev) private(sum0, re_tmp)
        do k = KS, KE
        do j = JS, JE
        do i = IS, IE
+          !$acc loop seq
           do ihydro = 2, nspc
              sum0(ihydro) = 0.0_RP
              sum2 = 0.0_RP
              sum3 = 0.0_RP
+             !$acc loop seq
              do iq = nbin*(ihydro-1)+1, nbin*ihydro
                 sum0(ihydro) = sum0(ihydro) &
                      + ( QTRC0(k,i,j,iq) * DENS0(k,i,j) ) !--- [kg/kg] -> [kg/m3]
@@ -4065,6 +4151,70 @@ contains
        cp,     &
        cv,     &
        dtime   )
+    implicit none
+
+    integer,  intent(in)    :: ijkmax
+    real(RP), intent(in)    :: dens(ijkmax)           ! Density            [kg/m3]
+    real(RP), intent(in)    :: pres(ijkmax)           ! Pressure           [Pa]
+    real(RP), intent(in)    :: qdry(ijkmax)           ! dry air mass ratio [kg/kg]
+    real(RP), intent(inout) :: temp(ijkmax)           ! Temperature        [K]
+    real(RP), intent(inout) :: qvap(ijkmax)           ! Specific humidity  [kg/kg]
+    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: gcrg(nbin,nspc,ijkmax)
+    real(RP), intent(inout) :: cp(ijkmax)             ! specific heat
+    real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
+    real(DP), intent(in)    :: dtime                  ! Time step interval
+
+    real(RP) :: gcn  (-1:nbin+2,nspc) ! work arrays of icephase_point
+    real(RP) :: gcrgn(-1:nbin+2,nspc)
+    real(RP) :: wk(-1:nbin+2,10)
+    integer  :: ijk
+    !---------------------------------------------------------------------------
+
+    call PROF_rapstart('_SBM_Icephase', 3)
+
+    ! the charge distribution of the lightning component is advected as well (it is zero without the component)
+    do ijk = 1, ijkmax
+       call icephase_point( dens(ijk), pres(ijk), qdry(ijk), dtime,               & ! [IN]
+                            temp(ijk), qvap(ijk), gc(:,:,ijk), cp(ijk), cv(ijk),  & ! [INOUT]
+                            gcn(:,:), wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), & ! (work)
+                            gcrg(:,:,ijk),                                         & ! [INOUT:optional]
+                            gcrgn(:,:), wk(:,6), wk(:,7), wk(:,8), wk(:,9)         ) ! (work:optional)
+    enddo
+
+    call PROF_rapend  ('_SBM_Icephase', 3)
+
+    return
+  end subroutine icephase
+
+  !-----------------------------------------------------------------------------
+  !> deposition / sublimation of the ice species at a grid point: advection of their size distributions
+  !> (eqs. (A.17)-(A.19) of Suzuki (2004) with the supersaturation over ice) in substeps that satisfy the
+  !> CFL condition. On the GPU, one gang computes a grid point with vector loops over the bins.
+  !> The charge distribution of the lightning component (gcrg) and its work arrays are optional.
+  subroutine icephase_point( &
+       dens,  &
+       pres,  &
+       qdry,  &
+       dtime, &
+       temp,  &
+       qvap,  &
+       gc,    &
+       cp,    &
+       cv,    &
+       gcn,   &
+       crn,   &
+       aip,   &
+       aim,   &
+       ai,    &
+       flq,   &
+       gcrg,  &
+       gcrgn, &
+       aip_c, &
+       aim_c, &
+       ai_c,  &
+       flq_c  )
+    !$acc routine vector
     use scale_const, only: &
        PI    => CONST_PI,    &
        EPS   => CONST_EPS,   &
@@ -4082,399 +4232,341 @@ contains
        ATMOS_SATURATION_pres2qsat_ice
     implicit none
 
-    integer,  intent(in)    :: ijkmax
-    real(RP), intent(in)    :: dens(ijkmax)           ! Density            [kg/m3]
-    real(RP), intent(in)    :: pres(ijkmax)           ! Pressure           [Pa]
-    real(RP), intent(in)    :: qdry(ijkmax)           ! dry air mass ratio [kg/kg]
-    real(RP), intent(inout) :: temp(ijkmax)           ! Temperature        [K]
-    real(RP), intent(inout) :: qvap(ijkmax)           ! Specific humidity  [kg/kg]
-    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
-    real(RP), intent(inout) :: gcrg(nbin,nspc,ijkmax)
-    real(RP), intent(inout) :: cp(ijkmax)             ! specific heat
-    real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
-    real(DP), intent(in)    :: dtime                  ! Time step interval
+    real(RP), intent(in)    :: dens          ! Density            [kg/m3]
+    real(RP), intent(in)    :: pres          ! Pressure           [Pa]
+    real(RP), intent(in)    :: qdry          ! dry air mass ratio [kg/kg]
+    real(DP), intent(in)    :: dtime         ! Time step interval
+    real(RP), intent(inout) :: temp          ! Temperature        [K]
+    real(RP), intent(inout) :: qvap          ! Specific humidity  [kg/kg]
+    real(RP), intent(inout) :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: cp            ! specific heat
+    real(RP), intent(inout) :: cv            ! specific heat
+    ! work arrays
+    real(RP), intent(out)   :: gcn( -1:nbin+2,nspc ) ! size distribution function (hydrometeor): number
+    real(RP), intent(out)   :: crn( -1:nbin+2 ) ! Courant numbers at the bin boundaries (0:nbin+2 are used)
+    real(RP), intent(out)   :: aip( -1:nbin+2 ) ! work arrays of advect_bins
+    real(RP), intent(out)   :: aim( -1:nbin+2 )
+    real(RP), intent(out)   :: ai ( -1:nbin+2 )
+    real(RP), intent(out)   :: flq( -1:nbin+2 )
+    ! lightning component
+    real(RP), intent(inout), optional :: gcrg( nbin,nspc )
+    real(RP), intent(out),   optional :: gcrgn( -1:nbin+2,nspc )
+    real(RP), intent(out),   optional :: aip_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: aim_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: ai_c ( -1:nbin+2 )
+    real(RP), intent(out),   optional :: flq_c( -1:nbin+2 )
 
-    integer :: myu, n, ncount
-    integer :: nloop(ijkmax)                         !number of fractional step for condensation
-    real(RP) :: gciold(ijkmax), gcinew(ijkmax)
-    real(RP) :: dtcnd(ijkmax)                        ! dt for condensation with considering CFL condition
-    real(RP) :: sblmss
-    real(RP) :: gtice(ijkmax), umax(ijkmax)
-    real(RP) :: qlsbl(ijkmax)
-    real(RP) :: cefice, d, uval, sicetnd
-    real(RP) :: sumice(ijkmax)
-    real(RP) :: ssice
-    real(RP) :: gcn( -1:nbin+2,nspc,ijkmax )     ! size distribution function (Hydrometeor): number
-    real(RP), parameter :: cflfct = 0.50_RP
-    real(RP) :: dumm_regene(ijkmax)
-    integer :: iflg( nspc,ijkmax )
-    real(RP) :: csum( nspc,ijkmax )
-    real(RP) :: f1, f2, emu, cefd, cefk, festi
-    real(RP) :: qsati(ijkmax)
+    real(RP), parameter :: cflfct = 0.50_RP      ! CFL limiter
     real(RP), parameter :: afmyu = 1.72E-05_RP, bfmyu = 3.93E+2_RP
     real(RP), parameter :: cfmyu = 1.2E+02_RP, fct = 1.4E+3_RP
-    integer :: ijk, mm, nn, loopflg(ijkmax)
+
+    logical  :: lt                    ! with the charge distribution
+    integer  :: myu, n, ncount
+    integer  :: nloop                 ! number of fractional step for deposition
+    integer  :: iflg                  ! bit myu-1: species myu is computed
+    real(RP) :: csum
+    real(RP) :: gciold, gcinew
+    real(RP) :: sblmss
+    real(RP) :: dtcnd                 ! dt for deposition with considering CFL condition
+    real(RP) :: gtice                 ! G of eq. (A.17) of Suzuki (2004)
+    real(RP) :: qlsbl                 ! LH
+    real(RP) :: cefice, d, uval, sicetnd
+    real(RP) :: sumice, umax
+    real(RP) :: ssice                 ! super saturation
+    real(RP) :: f1, f2, emu, cefd, cefk, festi
+    real(RP) :: qsati
     real(RP) :: zerosw, qvtmp
     real(RP) :: dqv
-
-    !--- local for advection
-!    real(RP) :: qadv( -1:nbin+2 ), uadv( 0:nbin+2 )
-    real(RP) :: uadv ( 0:nbin+2,nspc,ijkmax )
-    real(RP) :: flq  ( 1:nbin+1,nspc,ijkmax )
-    real(RP) :: acoef( 0:2,0:nbin+1,nspc,ijkmax )
-    real(RP) :: crn  ( 0:nbin+2,nspc,ijkmax )
-    real(RP) :: aip  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: aim  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: ai   ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: cmins, cplus
-    integer :: nloopmax
-
-    !--- for lithgning component (if not use lightning component, arrays shown below work dummy array)
-    real(RP) :: gcrgn( -1:nbin+2,nspc,ijkmax )
-    real(RP) :: flq_c( 1:nbin+1,nspc,ijkmax )
-    real(RP) :: acoef_c( 0:2,0:nbin+1,nspc,ijkmax )
-    real(RP) :: aip_c  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: aim_c  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: ai_c   ( 0:nbin+1,nspc,ijkmax )
     !---------------------------------------------------------------------------
 
-    call PROF_rapstart('_SBM_Icephase', 3)
+    lt = present( gcrg )
 
-    iflg(:,:) = 0
-    csum( :,: ) = 0.0_RP
-    do ijk = 1, ijkmax
-
-       do myu = 2, nspc
+    iflg = 0
+    !$acc loop seq
+    do myu = 2, nspc
+       csum = 0.0_RP
+       !$acc loop vector reduction(+:csum)
        do n = 1, nbin
-          csum( myu,ijk ) = csum( myu,ijk ) + gc( n,myu,ijk )*dxmic
+          csum = csum + gc( n,myu )*dxmic
        enddo
-       enddo
-
-       do myu = 2, nspc
-          if ( csum( myu,ijk ) > cldmin ) iflg( myu,ijk ) = 1
-       enddo
-
+       if ( csum > cldmin ) iflg = ibset( iflg, myu-1 )
     enddo
 
     ! lhs
-    call ATMOS_HYDROMETEOR_LHS( ijkmax, 1, ijkmax, temp(:), qlsbl(:) )
+    call ATMOS_HYDROMETEOR_LHS( temp, qlsbl )
 
-    call ATMOS_SATURATION_pres2qsat_ice( ijkmax, 1, ijkmax, &
-                                         temp(:), pres(:), qdry(:), & ! [IN]
-                                         qsati(:)                   ) ! [OUT]
+    call ATMOS_SATURATION_pres2qsat_ice( temp, pres, qdry, & ! [IN]
+                                         qsati             ) ! [OUT]
 
-    gciold(:) = 0.0_RP
-    nloop(:) = 0
-    do ijk = 1, ijkmax
-
-       !----- old mass
-       do myu = 2, nspc
+    !----- old mass
+    gciold = 0.0_RP
+    !$acc loop seq
+    do myu = 2, nspc
+       !$acc loop vector reduction(+:gciold)
        do n = 1, nbin
-          gciold(ijk) = gciold(ijk) + gc( n,myu,ijk )*dxmic
+          gciold = gciold + gc( n,myu )*dxmic
        enddo
-       enddo
-
-       !----- mass -> number
-       do myu = 2, nspc
-          do n = 1, nbin
-             gcn( n,myu,ijk ) = gc( n,myu,ijk ) * rexpxctr( n )
-             gcrgn( n,myu,ijk ) = gcrg( n,myu,ijk )
-          enddo
-          gcn( -1,myu,ijk ) = 0.0_RP
-          gcn(  0,myu,ijk ) = 0.0_RP
-          gcn( nbin+1,myu,ijk ) = 0.0_RP
-          gcn( nbin+2,myu,ijk ) = 0.0_RP
-          gcrgn( -1,myu,ijk ) = 0.0_RP
-          gcrgn(  0,myu,ijk ) = 0.0_RP
-          gcrgn( nbin+1,myu,ijk ) = 0.0_RP
-          gcrgn( nbin+2,myu,ijk ) = 0.0_RP
-       enddo
-
-       !--- supersaturation
-       ssice = qvap(ijk)/qsati(ijk) - 1.0_RP
-
-       emu = afmyu*( bfmyu/( temp(ijk)+cfmyu ) )*( temp(ijk)/tmlt )**1.50_RP
-       cefd = emu/dens(ijk)
-       cefk = fct*emu
-       festi = esat0*exp( qlsbl(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-       f1 = rvap*temp(ijk)/festi/cefd
-       f2 = qlsbl(ijk)/cefk/temp(ijk)*( qlsbl(ijk)/rvap/temp(ijk) - 1.0_RP )
-       gtice(ijk) = 4.0_RP*pi/( f1+f2 )
-       !----- CFL condition
-       umax(ijk) = 0.0_RP
-       do myu = 2, nspc
-          uval = cbnd( 1,myu )*rexpxbnd( 1 )*gtice(ijk)*abs( ssice )
-          umax(ijk) = max( umax(ijk),uval )
-       enddo
-
-       dtcnd(ijk) = cflfct*dxmic/umax(ijk)
-       nloop(ijk) = int( dtime/dtcnd(ijk) ) + 1
-       dtcnd(ijk) = dtime/nloop(ijk)
-
-       nloop(ijk) = nloop(ijk) * maxval( iflg( 2:nspc,ijk ) ) !--- for determing trivial loop
-
     enddo
-    nloopmax = maxval(nloop,1)
 
-!OCL LOOP_NOFISSION
-!OCL LOOP_NOINTERCHANGE
-    do ncount = 1, nloopmax
-
-       do ijk = 1, ijkmax
-          loopflg(ijk) = min( 1, int(nloop(ijk)/ncount) )   ! 0 or 1
+    !----- mass -> number
+    !$acc loop seq
+    do myu = 2, nspc
+       !$acc loop vector
+       do n = 1, nbin
+          gcn( n,myu ) = gc( n,myu ) * rexpxctr( n )
        enddo
+       gcn( -1,myu ) = 0.0_RP
+       gcn(  0,myu ) = 0.0_RP
+       gcn( nbin+1,myu ) = 0.0_RP
+       gcn( nbin+2,myu ) = 0.0_RP
+       if ( lt ) then
+          !$acc loop vector
+          do n = 1, nbin
+             gcrgn( n,myu ) = gcrg( n,myu )
+          enddo
+          gcrgn( -1,myu ) = 0.0_RP
+          gcrgn(  0,myu ) = 0.0_RP
+          gcrgn( nbin+1,myu ) = 0.0_RP
+          gcrgn( nbin+2,myu ) = 0.0_RP
+       endif
+    enddo
+
+    !--- supersaturation
+    ssice = qvap/qsati - 1.0_RP
+
+    emu = afmyu*( bfmyu/( temp+cfmyu ) )*( temp/tmlt )**1.50_RP
+    cefd = emu/dens
+    cefk = fct*emu
+    festi = esat0*exp( qlsbl/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+    f1 = rvap*temp/festi/cefd
+    f2 = qlsbl/cefk/temp*( qlsbl/rvap/temp - 1.0_RP )
+    gtice = 4.0_RP*pi/( f1+f2 )
+
+    !----- CFL condition
+    umax = 0.0_RP
+    !$acc loop seq
+    do myu = 2, nspc
+       uval = cbnd( 1,myu )*rexpxbnd( 1 )*gtice*abs( ssice )
+       umax = max( umax,uval )
+    enddo
+
+    dtcnd = cflfct*dxmic/umax
+    nloop = int( dtime/dtcnd ) + 1
+    dtcnd = dtime/nloop
+
+    if ( iflg == 0 ) nloop = 0 !--- for determing trivial loop
+
+    do ncount = 1, nloop
 
        ! lhs
-       call ATMOS_HYDROMETEOR_LHS( ijkmax, 1, ijkmax, temp(:), qlsbl(:) )
+       call ATMOS_HYDROMETEOR_LHS( temp, qlsbl )
 
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-          emu = afmyu*( bfmyu/( temp(ijk)+cfmyu ) )*( temp(ijk)/tmlt )**1.50_RP
-          cefd = emu/dens(ijk)
-          cefk = fct*emu
-          festi = esat0*exp( qlsbl(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-          f1 = rvap*temp(ijk)/festi/cefd
-          f2 = qlsbl(ijk)/cefk/temp(ijk)*( qlsbl(ijk)/rvap/temp(ijk) - 1.0_RP )
-          gtice(ijk) = 4.0_RP*pi/( f1+f2 )   ! G of (A.17) of Suzuki (2004)
+       emu = afmyu*( bfmyu/( temp+cfmyu ) )*( temp/tmlt )**1.50_RP
+       cefd = emu/dens
+       cefk = fct*emu
+       festi = esat0*exp( qlsbl/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+       f1 = rvap*temp/festi/cefd
+       f2 = qlsbl/cefk/temp*( qlsbl/rvap/temp - 1.0_RP )
+       gtice = 4.0_RP*pi/( f1+f2 )   ! G of (A.17) of Suzuki (2004)
 
-          sumice(ijk) = 0.0_RP
-          do myu = 2, nspc
-             do n = 1, nbin
-                sumice(ijk) = sumice(ijk) + gcn( n,myu,ijk )*cctr( n,myu )*dxmic
-             enddo
-          enddo
-
-       enddo
-       enddo
-
-
-       call ATMOS_SATURATION_pres2qsat_ice( ijkmax, 1, ijkmax, &
-                                            temp(:), pres(:), qdry(:), & ! [IN]
-                                            qsati(:)                   ) ! [OUT]
-
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-
-          !--- supersaturation
-          ssice = qvap(ijk)/qsati(ijk) - 1.0_RP
-
-          !----- supersaturation tendency
-          zerosw = 0.5_RP + sign( 0.5_RP,qvap(ijk)-EPS )  !--- zerosw = 1 (qv>0), zerosw=0 (qv=0)
-          qvtmp = qvap(ijk) * zerosw + ( qvap(ijk)+EPS ) * ( 1.0_RP-zerosw )
-
-          cefice = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl(ijk)*qlsbl(ijk)/cv(ijk)/rvap/temp(ijk)/temp(ijk) )
-          d = - cefice*sumice(ijk)*gtice(ijk)/dens(ijk)  ! d of (A.19) of Suzuki (2004)
-          d = d + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
-
-          sicetnd = zerosw * &
-               ( ssice * ( exp( d*dtcnd(ijk) )-1.0_RP )/( d*dtcnd(ijk) ) &
-               * ( 0.5_RP + sign( 0.5_RP,abs(d*dtcnd(ijk)-0.1_RP) ) ) &
-               + ssice &
-               * ( 0.5_RP - sign( 0.5_RP,abs(d*dtcnd(ijk)-0.1_RP) ) ) &
-               ) &
-               + ssice * ( 1.0_RP - zerosw )
-          !
-          !----- change of SDF
-          do myu = 2, nspc
-          do mm = 1, iflg( myu,ijk )
-             !--- advection speed
-             do n = 1, nbin+1
-                uadv( n,myu,ijk ) = cbnd( n,myu )*rexpxbnd( n )*gtice(ijk)*sicetnd  ! U of eq. (A.18) of Suzuki (2004)
-             enddo
-             uadv( 0,     myu,ijk ) = 0.0_RP
-             uadv( nbin+2,myu,ijk ) = 0.0_RP
-          enddo
-          enddo
-
-       enddo
-       enddo
-
-       call PROF_rapstart('_SBM_AdvIce', 3)
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
+       sumice = 0.0_RP
+       !$acc loop seq
        do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+2
-             crn( n,myu,ijk ) = uadv( n,myu,ijk )*dtcnd(ijk)/dxmic
+          !$acc loop vector reduction(+:sumice)
+          do n = 1, nbin
+             sumice = sumice + gcn( n,myu )*cctr( n,myu )*dxmic
           enddo
        enddo
-       enddo
-       enddo
-       enddo
 
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
+       call ATMOS_SATURATION_pres2qsat_ice( temp, pres, qdry, & ! [IN]
+                                            qsati             ) ! [OUT]
+
+       !--- supersaturation
+       ssice = qvap/qsati - 1.0_RP
+
+       !----- supersaturation tendency
+       zerosw = 0.5_RP + sign( 0.5_RP,qvap-EPS )  !--- zerosw = 1 (qv>0), zerosw=0 (qv=0)
+       qvtmp = qvap * zerosw + ( qvap+EPS ) * ( 1.0_RP-zerosw )
+
+       cefice = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl*qlsbl/cv/rvap/temp/temp )
+       d = - cefice*sumice*gtice/dens  ! d of (A.19) of Suzuki (2004)
+       d = d + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
+
+       sicetnd = zerosw * &
+            ( ssice * ( exp( d*dtcnd )-1.0_RP )/( d*dtcnd ) &
+            * ( 0.5_RP + sign( 0.5_RP,abs(d*dtcnd-0.1_RP) ) ) &
+            + ssice &
+            * ( 0.5_RP - sign( 0.5_RP,abs(d*dtcnd-0.1_RP) ) ) &
+            ) &
+            + ssice * ( 1.0_RP - zerosw )
+
+       !----- change of SDF
+       !$acc loop seq
        do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             acoef(0,n,myu,ijk) = - ( gcn( n+1,myu,ijk )-26.0_RP*gcn( n,myu,ijk )+gcn( n-1,myu,ijk ) ) / 48.0_RP
-             acoef(1,n,myu,ijk) =   ( gcn( n+1,myu,ijk )                         -gcn( n-1,myu,ijk ) ) / 16.0_RP
-             acoef(2,n,myu,ijk) =   ( gcn( n+1,myu,ijk )- 2.0_RP*gcn( n,myu,ijk )+gcn( n-1,myu,ijk ) ) / 48.0_RP
-             acoef_c(0,n,myu,ijk) = - ( gcrgn( n+1,myu,ijk )-26.0_RP*gcrgn( n,myu,ijk )+gcrgn( n-1,myu,ijk ) ) / 48.0_RP
-             acoef_c(1,n,myu,ijk) =   ( gcrgn( n+1,myu,ijk )                           -gcrgn( n-1,myu,ijk ) ) / 16.0_RP
-             acoef_c(2,n,myu,ijk) =   ( gcrgn( n+1,myu,ijk )- 2.0_RP*gcrgn( n,myu,ijk )+gcrgn( n-1,myu,ijk ) ) / 48.0_RP
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             cplus = 1.0_RP - ( crn(n+1,myu,ijk) + abs(crn(n+1,myu,ijk)) )
-
-             aip(n,myu,ijk) = acoef(0,n,myu,ijk) * ( 1.0_RP-cplus**1 ) &
-                            + acoef(1,n,myu,ijk) * ( 1.0_RP-cplus**2 ) &
-                            + acoef(2,n,myu,ijk) * ( 1.0_RP-cplus**3 )
-
-             aip(n,myu,ijk) = max( aip(n,myu,ijk), 0.0_RP )
-
-             aip_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * ( 1.0_RP-cplus**1 ) &
-                              + acoef_c(1,n,myu,ijk) * ( 1.0_RP-cplus**2 ) &
-                              + acoef_c(2,n,myu,ijk) * ( 1.0_RP-cplus**3 )
-
-             aip_c(n,myu,ijk) = max( aip_c(n,myu,ijk), 0.0_RP )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             cmins = 1.0_RP - ( abs(crn(n,myu,ijk)) - crn(n,myu,ijk) )
-
-             aim(n,myu,ijk) = acoef(0,n,myu,ijk) * ( 1.0_RP-cmins**1 ) &
-                            - acoef(1,n,myu,ijk) * ( 1.0_RP-cmins**2 ) &
-                            + acoef(2,n,myu,ijk) * ( 1.0_RP-cmins**3 )
-
-             aim(n,myu,ijk) = max( aim(n,myu,ijk), 0.0_RP )
-
-             aim_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * ( 1.0_RP-cmins**1 ) &
-                              - acoef_c(1,n,myu,ijk) * ( 1.0_RP-cmins**2 ) &
-                              + acoef_c(2,n,myu,ijk) * ( 1.0_RP-cmins**3 )
-
-             aim_c(n,myu,ijk) = max( aim_c(n,myu,ijk), 0.0_RP )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             ai(n,myu,ijk) = acoef(0,n,myu,ijk) * 2.0_RP &
-                           + acoef(2,n,myu,ijk) * 2.0_RP
-
-             ai(n,myu,ijk) = max( ai(n,myu,ijk), aip(n,myu,ijk)+aim(n,myu,ijk)+cldmin )
-
-             ai_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * 2.0_RP &
-                             + acoef_c(2,n,myu,ijk) * 2.0_RP
-
-             ai_c(n,myu,ijk) = max( ai_c(n,myu,ijk), aip_c(n,myu,ijk)+aim_c(n,myu,ijk)+cldmin )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
+          if ( .not. btest( iflg, myu-1 ) ) cycle
+          ! the advection speed at the bin boundary n is U of eq. (A.18) of Suzuki (2004),
+          ! cbnd( n,myu )*rexpxbnd( n )*gtice*sicetnd (n = 1, ..., nbin+1; zero at n = 0 and nbin+2)
+          !$acc loop vector
           do n = 1, nbin+1
-             flq(n,myu,ijk) = ( aip(n-1,myu,ijk)/ai(n-1,myu,ijk)*gcn( n-1,myu,ijk ) &
-                              - aim(n  ,myu,ijk)/ai(n  ,myu,ijk)*gcn( n  ,myu,ijk ) )*dxmic/dtcnd(ijk)
-
-             flq_c(n,myu,ijk) = ( aip_c(n-1,myu,ijk)/ai_c(n-1,myu,ijk)*gcrgn( n-1,myu,ijk ) &
-                                - aim_c(n  ,myu,ijk)/ai_c(n  ,myu,ijk)*gcrgn( n  ,myu,ijk ) )/dtcnd(ijk)
+             crn( n ) = cbnd( n,myu )*rexpxbnd( n )*gtice*sicetnd*dtcnd/dxmic
           enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-           dumm_regene(ijk) = dumm_regene(ijk)+( -flq(1,myu,ijk)*dtcnd(ijk)/dxmic ) &
-                            * min( uadv(1,myu,ijk),0.0_RP )/( uadv(1,myu,ijk) + EPS )
-       enddo
-       enddo
-       enddo
+          crn( 0 ) = 0.0_RP
+          crn( nbin+2 ) = 0.0_RP
+          if ( lt ) then
+             call advect_bins( dtcnd, crn(:), gcn(:,myu), aip(:), aim(:), ai(:), flq(:), & ! [IN], [INOUT], (work)
+                               gcrgn(:,myu), aip_c(:), aim_c(:), ai_c(:), flq_c(:)       ) ! [INOUT:optional], (work)
+          else
+             call advect_bins( dtcnd, crn(:), gcn(:,myu), aip(:), aim(:), ai(:), flq(:) ) ! [IN], [INOUT], (work)
+          endif
        enddo
 
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 2, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 1, nbin
-             gcn( n,myu,ijk ) = gcn( n,myu,ijk ) - ( flq(n+1,myu,ijk)-flq(n,myu,ijk) )*dtcnd(ijk)/dxmic
-             gcrgn( n,myu,ijk ) = gcrgn( n,myu,ijk ) - ( flq_c(n+1,myu,ijk)-flq_c(n,myu,ijk) )*dtcnd(ijk)
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       call PROF_rapend  ('_SBM_AdvIce', 3)
-
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-
-          !----- new mass
-          gcinew(ijk) = 0.0_RP
-          do n = 1, nbin
+       !----- new mass
+       gcinew = 0.0_RP
+       !$acc loop vector reduction(+:gcinew)
+       do n = 1, nbin
+          !$acc loop seq
           do myu = 2, nspc
-             gcinew(ijk) = gcinew(ijk) + gcn( n,myu,ijk )*expxctr( n )*dxmic
+             gcinew = gcinew + gcn( n,myu )*expxctr( n )*dxmic
           enddo
-          enddo
-          !
-          !----- change of humidity and temperature
-          sblmss = gcinew(ijk) - gciold(ijk)
-          dqv = sblmss/dens(ijk)
-          qvap(ijk) = qvap(ijk) - dqv
-          temp(ijk) = temp(ijk) + dqv*qlsbl(ijk)/cv(ijk)
-          cp(ijk) = cp(ijk) + ( CP_ICE - CP_VAPOR ) * dqv
-          cv(ijk) = cv(ijk) + ( CV_ICE - CV_VAPOR ) * dqv
+       enddo
 
-          gciold(ijk) = gcinew(ijk)
-          !
-          !----- continue / end
-       enddo
-       enddo
+       !----- change of humidity and temperature
+       sblmss = gcinew - gciold
+       dqv = sblmss/dens
+       qvap = qvap - dqv
+       temp = temp + dqv*qlsbl/cv
+       cp = cp + ( CP_ICE - CP_VAPOR ) * dqv
+       cv = cv + ( CV_ICE - CV_VAPOR ) * dqv
+
+       gciold = gcinew
 
     enddo ! nloop
-    !
-!OCL NORECURRENCE(gc)
-    do ijk = 1, ijkmax
-       !------- number -> mass
-       do myu = 2, nspc
+
+    !------- number -> mass
+    !$acc loop seq
+    do myu = 2, nspc
+       !$acc loop vector
        do n = 1, nbin
-          gc( n,myu,ijk ) = gcn( n,myu,ijk )*expxctr( n )
-          gcrg( n,myu,ijk ) = gcrgn( n,myu,ijk )
+          gc( n,myu ) = gcn( n,myu )*expxctr( n )
        enddo
-       enddo
+       if ( lt ) then
+          !$acc loop vector
+          do n = 1, nbin
+             gcrg( n,myu ) = gcrgn( n,myu )
+          enddo
+       endif
     enddo
 
-    call PROF_rapend  ('_SBM_Icephase', 3)
+    return
+  end subroutine icephase_point
+
+  !-----------------------------------------------------------------------------
+  !> advection of the number size distribution gcn of one species over a substep dtcnd, with the Courant
+  !> numbers crn at the bin boundaries (crn( n ): lower boundary of bin n; zero at 0 and nbin+2)
+  !> (eqs. (A.17)-(A.19) of Suzuki (2004)); the charge distribution gcrgn of the lightning component with
+  !> its work arrays is optional
+  subroutine advect_bins( &
+       dtcnd, &
+       crn,   &
+       gcn,   &
+       aip,   &
+       aim,   &
+       ai,    &
+       flq,   &
+       gcrgn, &
+       aip_c, &
+       aim_c, &
+       ai_c,  &
+       flq_c  )
+    !$acc routine vector
+    implicit none
+
+    real(RP), intent(in)    :: dtcnd             ! substep
+    real(RP), intent(in)    :: crn( -1:nbin+2 )  ! Courant numbers (0:nbin+2 are used)
+    real(RP), intent(inout) :: gcn( -1:nbin+2 )  ! size distribution function: number
+    ! work arrays
+    real(RP), intent(out)   :: aip( -1:nbin+2 )  ! (0:nbin+1 are used)
+    real(RP), intent(out)   :: aim( -1:nbin+2 )  ! (0:nbin+1 are used)
+    real(RP), intent(out)   :: ai ( -1:nbin+2 )  ! (0:nbin+1 are used)
+    real(RP), intent(out)   :: flq( -1:nbin+2 )  ! (1:nbin+1 are used)
+    ! lightning component
+    real(RP), intent(inout), optional :: gcrgn( -1:nbin+2 )
+    real(RP), intent(out),   optional :: aip_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: aim_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: ai_c ( -1:nbin+2 )
+    real(RP), intent(out),   optional :: flq_c( -1:nbin+2 )
+
+    logical  :: lt
+    real(RP) :: acoef0, acoef1, acoef2
+    real(RP) :: cmins, cplus
+    integer  :: n
+    !---------------------------------------------------------------------------
+
+    lt = present( gcrgn )
+
+    !$acc loop vector
+    do n = 0, nbin+1
+       acoef0 = - ( gcn( n+1 )-26.0_RP*gcn( n )+gcn( n-1 ) ) / 48.0_RP
+       acoef1 =   ( gcn( n+1 )                 -gcn( n-1 ) ) / 16.0_RP
+       acoef2 =   ( gcn( n+1 )- 2.0_RP*gcn( n )+gcn( n-1 ) ) / 48.0_RP
+
+       cplus = 1.0_RP - ( crn( n+1 ) + abs(crn( n+1 )) )
+       aip( n ) = acoef0 * ( 1.0_RP-cplus**1 ) &
+                + acoef1 * ( 1.0_RP-cplus**2 ) &
+                + acoef2 * ( 1.0_RP-cplus**3 )
+       aip( n ) = max( aip( n ), 0.0_RP )
+
+       cmins = 1.0_RP - ( abs(crn( n )) - crn( n ) )
+       aim( n ) = acoef0 * ( 1.0_RP-cmins**1 ) &
+                - acoef1 * ( 1.0_RP-cmins**2 ) &
+                + acoef2 * ( 1.0_RP-cmins**3 )
+       aim( n ) = max( aim( n ), 0.0_RP )
+
+       ai( n ) = acoef0 * 2.0_RP &
+               + acoef2 * 2.0_RP
+       ai( n ) = max( ai( n ), aip( n )+aim( n )+cldmin )
+
+       if ( lt ) then
+          acoef0 = - ( gcrgn( n+1 )-26.0_RP*gcrgn( n )+gcrgn( n-1 ) ) / 48.0_RP
+          acoef1 =   ( gcrgn( n+1 )                   -gcrgn( n-1 ) ) / 16.0_RP
+          acoef2 =   ( gcrgn( n+1 )- 2.0_RP*gcrgn( n )+gcrgn( n-1 ) ) / 48.0_RP
+
+          aip_c( n ) = acoef0 * ( 1.0_RP-cplus**1 ) &
+                     + acoef1 * ( 1.0_RP-cplus**2 ) &
+                     + acoef2 * ( 1.0_RP-cplus**3 )
+          aip_c( n ) = max( aip_c( n ), 0.0_RP )
+
+          aim_c( n ) = acoef0 * ( 1.0_RP-cmins**1 ) &
+                     - acoef1 * ( 1.0_RP-cmins**2 ) &
+                     + acoef2 * ( 1.0_RP-cmins**3 )
+          aim_c( n ) = max( aim_c( n ), 0.0_RP )
+
+          ai_c( n ) = acoef0 * 2.0_RP &
+                    + acoef2 * 2.0_RP
+          ai_c( n ) = max( ai_c( n ), aip_c( n )+aim_c( n )+cldmin )
+       endif
+    enddo
+
+    !$acc loop vector
+    do n = 1, nbin+1
+       flq( n ) = ( aip( n-1 )/ai( n-1 )*gcn( n-1 ) &
+                  - aim( n   )/ai( n   )*gcn( n   ) )*dxmic/dtcnd
+       if ( lt ) then
+          flq_c( n ) = ( aip_c( n-1 )/ai_c( n-1 )*gcrgn( n-1 ) &
+                       - aim_c( n   )/ai_c( n   )*gcrgn( n   ) )/dtcnd
+       endif
+    enddo
+
+    !$acc loop vector
+    do n = 1, nbin
+       gcn( n ) = gcn( n ) - ( flq( n+1 )-flq( n ) )*dtcnd/dxmic
+       if ( lt ) then
+          gcrgn( n ) = gcrgn( n ) - ( flq_c( n+1 )-flq_c( n ) )*dtcnd
+       endif
+    enddo
 
     return
-  end subroutine icephase
+  end subroutine advect_bins
 
   !-----------------------------------------------------------------------------
   subroutine mixphase( &
@@ -4489,6 +4581,70 @@ contains
        cp,     &
        cv,     &
        dtime   )
+    implicit none
+
+    integer,  intent(in)    :: ijkmax
+    real(RP), intent(in)    :: dens(ijkmax)           ! Density            [kg/m3]
+    real(RP), intent(in)    :: pres(ijkmax)           ! Pressure           [Pa]
+    real(RP), intent(in)    :: qdry(ijkmax)           ! dry air mass ratio [kg/kg]
+    real(RP), intent(inout) :: temp(ijkmax)           ! Temperature        [K]
+    real(RP), intent(inout) :: qvap(ijkmax)           ! Specific humidity  [kg/kg]
+    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: gcrg(nbin,nspc,ijkmax)
+    real(RP), intent(inout) :: cp(ijkmax)             ! specific heat
+    real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
+    real(DP), intent(in)    :: dtime                  ! Time step interval
+
+    real(RP) :: gcn  (-1:nbin+2,nspc) ! work arrays of mixphase_point
+    real(RP) :: gcrgn(-1:nbin+2,nspc)
+    real(RP) :: wk(-1:nbin+2,10)
+    integer  :: ijk
+    !---------------------------------------------------------------------------
+
+    call PROF_rapstart('_SBM_Mixphase', 3)
+
+    ! the charge distribution of the lightning component is advected as well (it is zero without the component)
+    do ijk = 1, ijkmax
+       call mixphase_point( dens(ijk), pres(ijk), qdry(ijk), dtime,               & ! [IN]
+                            temp(ijk), qvap(ijk), gc(:,:,ijk), cp(ijk), cv(ijk),  & ! [INOUT]
+                            gcn(:,:), wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), & ! (work)
+                            gcrg(:,:,ijk),                                         & ! [INOUT:optional]
+                            gcrgn(:,:), wk(:,6), wk(:,7), wk(:,8), wk(:,9)         ) ! (work:optional)
+    enddo
+
+    call PROF_rapend  ('_SBM_Mixphase', 3)
+
+    return
+  end subroutine mixphase
+
+  !-----------------------------------------------------------------------------
+  !> condensation / evaporation of liquid water and deposition / sublimation of the ice species together at a
+  !> grid point (the coupled supersaturations over water and ice of eq. (A.19) and page 116 of Suzuki (2004)),
+  !> in substeps that satisfy the CFL condition. On the GPU, one gang computes a grid point with vector loops
+  !> over the bins. The charge distribution of the lightning component (gcrg) and its work arrays are optional.
+  subroutine mixphase_point( &
+       dens,  &
+       pres,  &
+       qdry,  &
+       dtime, &
+       temp,  &
+       qvap,  &
+       gc,    &
+       cp,    &
+       cv,    &
+       gcn,   &
+       crn,   &
+       aip,   &
+       aim,   &
+       ai,    &
+       flq,   &
+       gcrg,  &
+       gcrgn, &
+       aip_c, &
+       aim_c, &
+       ai_c,  &
+       flq_c  )
+    !$acc routine vector
     use scale_const, only: &
        PI    => CONST_PI,    &
        EPS   => CONST_EPS,   &
@@ -4510,472 +4666,306 @@ contains
        ATMOS_SATURATION_pres2qsat_ice
     implicit none
 
-    integer,  intent(in)    :: ijkmax
-    real(RP), intent(in)    :: dens(ijkmax)           ! Density            [kg/m3]
-    real(RP), intent(in)    :: pres(ijkmax)           ! Pressure           [Pa]
-    real(RP), intent(in)    :: qdry(ijkmax)           ! dry air mass ratio [kg/kg]
-    real(RP), intent(inout) :: temp(ijkmax)           ! Temperature        [K]
-    real(RP), intent(inout) :: qvap(ijkmax)           ! Specific humidity  [kg/kg]
-    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
-    real(RP), intent(inout) :: gcrg(nbin,nspc,ijkmax)
-    real(RP), intent(inout) :: cp(ijkmax)             ! specific heat
-    real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
-    real(DP), intent(in)    :: dtime                  ! Time step interval
+    real(RP), intent(in)    :: dens          ! Density            [kg/m3]
+    real(RP), intent(in)    :: pres          ! Pressure           [Pa]
+    real(RP), intent(in)    :: qdry          ! dry air mass ratio [kg/kg]
+    real(DP), intent(in)    :: dtime         ! Time step interval
+    real(RP), intent(inout) :: temp          ! Temperature        [K]
+    real(RP), intent(inout) :: qvap          ! Specific humidity  [kg/kg]
+    real(RP), intent(inout) :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: cp            ! specific heat
+    real(RP), intent(inout) :: cv            ! specific heat
+    ! work arrays
+    real(RP), intent(out)   :: gcn( -1:nbin+2,nspc ) ! size distribution function (hydrometeor): number
+    real(RP), intent(out)   :: crn( -1:nbin+2 ) ! Courant numbers at the bin boundaries (0:nbin+2 are used)
+    real(RP), intent(out)   :: aip( -1:nbin+2 ) ! work arrays of advect_bins
+    real(RP), intent(out)   :: aim( -1:nbin+2 )
+    real(RP), intent(out)   :: ai ( -1:nbin+2 )
+    real(RP), intent(out)   :: flq( -1:nbin+2 )
+    ! lightning component
+    real(RP), intent(inout), optional :: gcrg( nbin,nspc )
+    real(RP), intent(out),   optional :: gcrgn( -1:nbin+2,nspc )
+    real(RP), intent(out),   optional :: aip_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: aim_c( -1:nbin+2 )
+    real(RP), intent(out),   optional :: ai_c ( -1:nbin+2 )
+    real(RP), intent(out),   optional :: flq_c( -1:nbin+2 )
 
-    integer :: n, myu, mm, ncount
-    integer :: nloop(ijkmax)
-    real(RP) :: gclold(ijkmax), gclnew(ijkmax)
-    real(RP) :: gciold(ijkmax), gcinew(ijkmax)
+    real(RP), parameter :: cflfct = 0.50_RP      ! CFL limiter
+    real(RP), parameter :: afmyu = 1.72E-05_RP, bfmyu = 3.93E+2_RP
+    real(RP), parameter :: cfmyu = 1.2E+02_RP, fct = 1.4E+3_RP
+
+    logical  :: lt                    ! with the charge distribution
+    integer  :: myu, n, ncount
+    integer  :: nloop                 ! number of fractional step
+    integer  :: iflg                  ! bit myu-1: species myu is computed
+    real(RP) :: csum
+    real(RP) :: gclold, gclnew
+    real(RP) :: gciold, gcinew
     real(RP) :: cndmss, sblmss
-    real(RP) :: gtliq(ijkmax), gtice(ijkmax)
-    real(RP) :: umax(ijkmax), uval, dtcnd(ijkmax)
-    real(RP) :: qlevp(ijkmax), qlsbl(ijkmax)
+    real(RP) :: gtliq, gtice
+    real(RP) :: umax, uval, uadv, dtcnd
+    real(RP) :: qlevp, qlsbl
     real(RP) :: cef1, cef2, cef3, cef4, a, b, c, d
     real(RP) :: rmdplus, rmdmins, ssplus, ssmins, tplus, tmins
     real(RP) :: sliqtnd, sicetnd
     real(RP) :: ssliq, ssice
-    real(RP) :: sumliq(ijkmax), sumice(ijkmax)
-    real(RP) :: gcn( -1:nbin+2,nspc,ijkmax )
-    real(RP), parameter :: cflfct = 0.50_RP
-    real(RP) :: dumm_regene(ijkmax)
-    real(RP) :: csum( nspc,ijkmax )
-    integer :: iflg( nspc,ijkmax )
+    real(RP) :: sumliq, sumice
     real(RP) :: f1, f2, emu, cefd, cefk, festl, festi
-    real(RP) :: qsatl(ijkmax), qsati(ijkmax)
-    real(RP), parameter :: afmyu = 1.72E-05_RP, bfmyu = 3.93E+2_RP
-    real(RP), parameter :: cfmyu = 1.2E+02_RP, fct = 1.4E+3_RP
+    real(RP) :: qsatl, qsati
     real(RP) :: qvtmp, zerosw
-    integer :: ijk, nn, loopflg(ijkmax)
+    !---------------------------------------------------------------------------
 
-    !--- local for advection
-!    real(RP) :: qadv( -1:nbin+2 ), uadv( 0:nbin+2 )
-    real(RP) :: uadv ( 0:nbin+2,nspc,ijkmax )
-    real(RP) :: flq  ( 1:nbin+1,nspc,ijkmax )
-    real(RP) :: acoef( 0:2,0:nbin+1,nspc,ijkmax )
-    real(RP) :: crn  ( 0:nbin+2,nspc,ijkmax )
-    real(RP) :: aip  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: aim  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: ai   ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: cmins, cplus
-    integer :: nloopmax
+    lt = present( gcrg )
 
-    !--- for lithgning component (if not use lightning component, arrays shown below work dummy array)
-    real(RP) :: gcrgn( -1:nbin+2,nspc,ijkmax )
-    real(RP) :: flq_c( 1:nbin+1,nspc,ijkmax )
-    real(RP) :: acoef_c( 0:2,0:nbin+1,nspc,ijkmax )
-    real(RP) :: aip_c  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: aim_c  ( 0:nbin+1,nspc,ijkmax )
-    real(RP) :: ai_c   ( 0:nbin+1,nspc,ijkmax )
-
-    call PROF_rapstart('_SBM_Mixphase', 3)
-
-    dumm_regene( : ) = 0.0_RP
-    iflg( :,: ) = 0
-    csum( :,: ) = 0.0_RP
-    do ijk = 1, ijkmax
-
-       do myu = 1, nspc
+    iflg = 0
+    !$acc loop seq
+    do myu = 1, nspc
+       csum = 0.0_RP
+       !$acc loop vector reduction(+:csum)
        do n = 1, nbin
-          csum( myu,ijk ) = csum( myu,ijk )+gc( n,myu,ijk )*dxmic
+          csum = csum + gc( n,myu )*dxmic
        enddo
-       enddo
-
-       do myu = 1, nspc
-          if ( csum( myu,ijk ) > cldmin ) iflg( myu,ijk ) = 1
-       enddo
-
+       if ( csum > cldmin ) iflg = ibset( iflg, myu-1 )
     enddo
 
     ! lhv
-    call ATMOS_HYDROMETEOR_LHV( ijkmax, 1, ijkmax, temp(:), qlevp(:) )
+    call ATMOS_HYDROMETEOR_LHV( temp, qlevp )
     ! lhs
-    call ATMOS_HYDROMETEOR_LHS( ijkmax, 1, ijkmax, temp(:), qlsbl(:) )
+    call ATMOS_HYDROMETEOR_LHS( temp, qlsbl )
 
-    call ATMOS_SATURATION_pres2qsat_liq( ijkmax, 1, ijkmax, &
-                                         temp(:), pres(:), qdry(:), & ! [IN]
-                                         qsatl(:)                   ) ! [OUT]
-    call ATMOS_SATURATION_pres2qsat_ice( ijkmax, 1, ijkmax, &
-                                         temp(:), pres(:), qdry(:), & ! [IN]
-                                         qsati(:)                   ) ! [OUT]
+    call ATMOS_SATURATION_pres2qsat_liq( temp, pres, qdry, & ! [IN]
+                                         qsatl             ) ! [OUT]
+    call ATMOS_SATURATION_pres2qsat_ice( temp, pres, qdry, & ! [IN]
+                                         qsati             ) ! [OUT]
 
-    gclold(:) = 0.0_RP
-    gciold(:) = 0.0_RP
-    nloop(:) = 0
-    do ijk = 1, ijkmax
-       !----- old mass
+    !----- old mass
+    gclold = 0.0_RP
+    !$acc loop vector reduction(+:gclold)
+    do n = 1, nbin
+       gclold = gclold + gc( n,il )*dxmic
+    enddo
+    gciold = 0.0_RP
+    !$acc loop seq
+    do myu = 2, nspc
+       !$acc loop vector reduction(+:gciold)
        do n = 1, nbin
-          gclold(ijk) = gclold(ijk) + gc( n,il,ijk )*dxmic
+          gciold = gciold + gc( n,myu )*dxmic
        enddo
+    enddo
 
-       do myu = 2, nspc
+    !----- mass -> number
+    !$acc loop seq
+    do myu = 1, nspc
+       !$acc loop vector
        do n = 1, nbin
-          gciold(ijk) = gciold(ijk) + gc( n,myu,ijk )*dxmic
+          gcn( n,myu ) = gc( n,myu ) * rexpxctr( n )
        enddo
-       enddo
-
-       !----- mass -> number
-       do myu = 1, nspc
+       gcn( -1,myu ) = 0.0_RP
+       gcn(  0,myu ) = 0.0_RP
+       gcn( nbin+1,myu ) = 0.0_RP
+       gcn( nbin+2,myu ) = 0.0_RP
+       if ( lt ) then
+          !$acc loop vector
           do n = 1, nbin
-             gcn( n,myu,ijk ) = gc( n,myu,ijk ) * rexpxctr( n )
-             gcrgn( n,myu,ijk ) = gcrg( n,myu,ijk )
+             gcrgn( n,myu ) = gcrg( n,myu )
           enddo
-          gcn( -1,myu,ijk ) = 0.0_RP
-          gcn(  0,myu,ijk ) = 0.0_RP
-          gcn( nbin+1,myu,ijk ) = 0.0_RP
-          gcn( nbin+2,myu,ijk ) = 0.0_RP
-          gcrgn( -1,myu,ijk ) = 0.0_RP
-          gcrgn(  0,myu,ijk ) = 0.0_RP
-          gcrgn( nbin+1,myu,ijk ) = 0.0_RP
-          gcrgn( nbin+2,myu,ijk ) = 0.0_RP
-       enddo
+          gcrgn( -1,myu ) = 0.0_RP
+          gcrgn(  0,myu ) = 0.0_RP
+          gcrgn( nbin+1,myu ) = 0.0_RP
+          gcrgn( nbin+2,myu ) = 0.0_RP
+       endif
+    enddo
 
-       !-- supersaturation
-       ssliq = qvap(ijk)/qsatl(ijk) - 1.0_RP
-       ssice = qvap(ijk)/qsati(ijk) - 1.0_RP
+    !-- supersaturation
+    ssliq = qvap/qsatl - 1.0_RP
+    ssice = qvap/qsati - 1.0_RP
 
-       emu = afmyu*( bfmyu/( temp(ijk)+cfmyu ) )*( temp(ijk)/tmlt )**1.50_RP
-       cefd = emu/dens(ijk)
+    emu = afmyu*( bfmyu/( temp+cfmyu ) )*( temp/tmlt )**1.50_RP
+    cefd = emu/dens
+    cefk = fct*emu
+
+    festl = esat0*exp( qlevp/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+    f1 = rvap*temp/festl/cefd
+    f2 = qlevp/cefk/temp*( qlevp/rvap/temp - 1.0_RP )
+    gtliq = 4.0_RP*pi/( f1+f2 )
+
+    festi = esat0*exp( qlsbl/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+    f1 = rvap*temp/festi/cefd
+    f2 = qlsbl/cefk/temp*( qlsbl/rvap/temp - 1.0_RP )
+    gtice = 4.0_RP*pi/( f1+f2 )
+
+    !----- CFL condition
+    umax = cbnd( 1,il )*rexpxbnd( 1 )*gtliq*abs( ssliq )
+    !$acc loop seq
+    do myu = 2, nspc
+       uval = cbnd( 1,myu )*rexpxbnd( 1 )*gtice*abs( ssice )
+       umax = max( umax,uval )
+    enddo
+
+    dtcnd = cflfct*dxmic/umax
+    nloop = int( dtime/dtcnd ) + 1
+    dtcnd = dtime/nloop
+
+    !--- for determing trivial loop: liquid water and an ice species are needed
+    if ( .not. btest( iflg, il-1 ) ) nloop = 0
+    if ( ibclr( iflg, il-1 ) == 0 ) nloop = 0
+
+    do ncount = 1, nloop
+
+       ! lhv
+       call ATMOS_HYDROMETEOR_LHV( temp, qlevp )
+       ! lhs
+       call ATMOS_HYDROMETEOR_LHS( temp, qlsbl )
+
+       !-- matrix for supersaturation tendency
+       emu = afmyu*( bfmyu/( temp+cfmyu ) )*( temp/tmlt )**1.50_RP
+       cefd = emu/dens
        cefk = fct*emu
 
-       festl = esat0*exp( qlevp(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-       f1 = rvap*temp(ijk)/festl/cefd
-       f2 = qlevp(ijk)/cefk/temp(ijk)*( qlevp(ijk)/rvap/temp(ijk) - 1.0_RP )
-       gtliq(ijk) = 4.0_RP*pi/( f1+f2 )
+       festl = esat0*exp( qlevp/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+       f1 = rvap*temp/festl/cefd
+       f2 = qlevp/cefk/temp*( qlevp/rvap/temp - 1.0_RP )
+       gtliq = 4.0_RP*pi/( f1+f2 )
 
-       festi = esat0*exp( qlsbl(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-       f1 = rvap*temp(ijk)/festi/cefd
-       f2 = qlsbl(ijk)/cefk/temp(ijk)*( qlsbl(ijk)/rvap/temp(ijk) - 1.0_RP )
-       gtice(ijk) = 4.0_RP*pi/( f1+f2 )
+       festi = esat0*exp( qlsbl/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp ) )
+       f1 = rvap*temp/festi/cefd
+       f2 = qlsbl/cefk/temp*( qlsbl/rvap/temp - 1.0_RP )
+       gtice = 4.0_RP*pi/( f1+f2 )
 
-       !----- CFL condition
-       umax(ijk) = cbnd( 1,il )*rexpxbnd( 1 )*gtliq(ijk)*abs( ssliq )
-       do myu = 2, nspc
-          uval = cbnd( 1,myu )*rexpxbnd( 1 )*gtice(ijk)*abs( ssice )
-          umax(ijk) = max( umax(ijk),uval )
-       enddo
-
-       dtcnd(ijk) = cflfct*dxmic/umax(ijk)
-       nloop(ijk) = int( dtime/dtcnd(ijk) ) + 1
-       dtcnd(ijk) = dtime/nloop(ijk)
-
-       nloop(ijk) = nloop(ijk) * iflg( il,ijk ) !--- for determing trivial loop
-       nloop(ijk) = nloop(ijk) * maxval( iflg( 2:nspc,ijk ) ) !--- for determing trivial loop
-!       nloop(ijk) = nloop(ijk) * maxval( iflg( 1:nspc,ijk ) ) !--- for determing trivial loop
-    enddo
-    nloopmax = maxval(nloop,1)
-
-
-!OCL LOOP_NOFISSION
-!OCL LOOP_NOINTERCHANGE
-    do ncount = 1, nloopmax
-
-       do ijk = 1, ijkmax
-          loopflg(ijk) = min( 1, int(nloop(ijk)/ncount) )   ! 0 or 1
-       enddo
-
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-
-          ! lhv
-          call ATMOS_HYDROMETEOR_LHV( ijkmax, 1, ijkmax, temp(:), qlevp(:) )
-          ! lhs
-          call ATMOS_HYDROMETEOR_LHS( ijkmax, 1, ijkmax, temp(:), qlsbl(:) )
-
-          !-- matrix for supersaturation tendency
-          emu = afmyu*( bfmyu/( temp(ijk)+cfmyu ) )*( temp(ijk)/tmlt )**1.50_RP
-          cefd = emu/dens(ijk)
-          cefk = fct*emu
-          festl = esat0*exp( qlevp(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-          f1 = rvap*temp(ijk)/festl/cefd
-          f2 = qlevp(ijk)/cefk/temp(ijk)*( qlevp(ijk)/rvap/temp(ijk) - 1.0_RP )
-          gtliq(ijk) = 4.0_RP*pi/( f1+f2 )
-          festi = esat0*exp( qlsbl(ijk)/rvap*( 1.0_RP/TEM00 - 1.0_RP/temp(ijk) ) )
-          f1 = rvap*temp(ijk)/festi/cefd
-          f2 = qlsbl(ijk)/cefk/temp(ijk)*( qlsbl(ijk)/rvap/temp(ijk) - 1.0_RP )
-          gtice(ijk) = 4.0_RP*pi/( f1+f2 )
-
-          sumliq(ijk) = 0.0_RP
-          do n = 1, nbin
-             sumliq(ijk) = sumliq(ijk) + gcn( n,il,ijk )*cctr( n,il )*dxmic
-          enddo
-
-          sumice(ijk) = 0.0_RP
-          do myu = 2, nspc
-          do n = 1, nbin
-             sumice(ijk) = sumice(ijk) + gcn( n,myu,ijk )*cctr( n,myu )*dxmic
-          enddo
-          enddo
-       enddo
-       enddo
-
-
-       call ATMOS_SATURATION_pres2qsat_liq( ijkmax, 1, ijkmax, &
-                                            temp(:), pres(:), qdry(:), & ! [IN]
-                                            qsatl(:)                   ) ! [OUT]
-       call ATMOS_SATURATION_pres2qsat_ice( ijkmax, 1, ijkmax, &
-                                            temp(:), pres(:), qdry(:), & ! [IN]
-                                            qsati(:)                   ) ! [OUT]
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-
-          !-- supersaturation
-          ssliq = qvap(ijk)/qsatl(ijk) - 1.0_RP
-          ssice = qvap(ijk)/qsati(ijk) - 1.0_RP
-
-          zerosw = 0.5_RP + sign( 0.5_RP,qvap(ijk)-EPS )  !--- zerosw = 1 (qv>0), zerosw=0 (qv=0)
-          qvtmp = qvap(ijk) * zerosw + ( qvap(ijk)+EPS ) * ( 1.0_RP-zerosw )
-          cef1 = ( ssliq+1.0_RP )*( 1.0_RP/qvtmp + qlevp(ijk)/rvap/temp(ijk)/temp(ijk)*qlevp(ijk)/cv(ijk) )
-          cef2 = ( ssliq+1.0_RP )*( 1.0_RP/qvtmp + qlevp(ijk)/rvap/temp(ijk)/temp(ijk)*qlsbl(ijk)/cv(ijk) )
-          cef3 = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl(ijk)/rvap/temp(ijk)/temp(ijk)*qlevp(ijk)/cv(ijk) )
-          cef4 = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl(ijk)/rvap/temp(ijk)/temp(ijk)*qlsbl(ijk)/cv(ijk) )
-
-          a = - cef1*sumliq(ijk)*gtliq(ijk)/dens(ijk)  ! a of (A.19) of Suzuki (2004)
-          b = - cef2*sumice(ijk)*gtice(ijk)/dens(ijk)  ! b of (A.19) of Suzuki (2004)
-          c = - cef3*sumliq(ijk)*gtliq(ijk)/dens(ijk)  ! c of (A.19) of Suzuki (2004)
-          d = - cef4*sumice(ijk)*gtice(ijk)/dens(ijk)  ! d of (A.19) of Suzuki (2004)
-
-          b = b + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
-          !--- eigenvalues
-          rmdplus = ( ( a+d ) + sqrt( ( a-d )**2 + 4.0_RP*b*c ) ) * 0.50_RP
-          rmdmins = ( ( a+d ) - sqrt( ( a-d )**2 + 4.0_RP*b*c ) ) * 0.50_RP
-
-          rmdplus = rmdplus + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
-          rmdmins = rmdmins + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
-
-          !--- supersaturation tendency
-          ssplus = ( ( rmdmins-a )*ssliq - b*ssice )/b/( rmdmins-rmdplus + EPS * ( 1.0_RP - zerosw ) )
-          ssmins = ( ( a-rmdplus )*ssliq + b*ssice )/b/( rmdmins-rmdplus + EPS * ( 1.0_RP - zerosw ) )
-
-          tplus = ( exp( rmdplus*dtcnd(ijk) )-1.0_RP )/( rmdplus*dtcnd(ijk) ) &
-               * ( 0.5_RP + sign( 0.5_RP,abs(rmdplus*dtcnd(ijk)-0.1_RP) ) ) &
-               + 1.0_RP &
-               * ( 0.5_RP - sign( 0.5_RP,abs(rmdplus*dtcnd(ijk)-0.1_RP) ) )
-          tmins = ( exp( rmdmins*dtcnd(ijk) )-1.0_RP )/( rmdmins*dtcnd(ijk) ) &
-               * ( 0.5_RP + sign( 0.5_RP,abs(rmdmins*dtcnd(ijk)-0.1_RP) ) ) &
-               + 1.0_RP  &
-               * ( 0.5_RP - sign( 0.5_RP,abs(rmdmins*dtcnd(ijk)-0.1_RP) ) )
-
-          sliqtnd = ssliq * ( 1.0_RP - zerosw ) &
-               + zerosw * &
-               ( b*tplus*ssplus + b*tmins*ssmins ) ! sliwtnd in page 116 of Suzuki (2004)
-          sicetnd = ssice * ( 1.0_RP - zerosw ) &
-               + zerosw * &
-               ( ( rmdplus-a )*tplus*ssplus  &   ! sicetnd in page 116 of Suzuki (2004)
-               + ( rmdmins-a )*tmins*ssmins  )
-
-          !--- change of SDF
-          do myu = 1, nspc
-          do mm = 1, iflg( myu,ijk )
-             !--- advection speed
-             do n = 1, nbin+1
-                !--- myu = 1 -> ssliq, myu > 1 -> ssice
-                uadv( n,myu,ijk ) = cbnd( n,myu )*rexpxbnd( n )*gtliq(ijk)*sliqtnd   & ! U of eq. (A.18) of Suzuki (2004)
-                     * ( 0.5_RP - sign( 0.5_RP,real(myu)-1.5_RP) ) &
-                     + cbnd( n,myu )*rexpxbnd( n )*gtice(ijk)*sicetnd   & ! U of eq. (A.18) of Suzuki (2004)
-                     * ( 0.5_RP + sign( 0.5_RP,real(myu)-1.5_RP) )
-             enddo
-             uadv( 0,     myu,ijk ) = 0.0_RP
-             uadv( nbin+2,myu,ijk ) = 0.0_RP
-          enddo
-          enddo
-       enddo
-       enddo
-
-       call PROF_rapstart('_SBM_AdvMix', 3)
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+2
-             crn( n,myu,ijk ) = uadv( n,myu,ijk )*dtcnd(ijk)/dxmic
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             acoef(0,n,myu,ijk) = - ( gcn( n+1,myu,ijk )-26.0_RP*gcn( n,myu,ijk )+gcn( n-1,myu,ijk ) ) / 48.0_RP
-             acoef(1,n,myu,ijk) =   ( gcn( n+1,myu,ijk )                         -gcn( n-1,myu,ijk ) ) / 16.0_RP
-             acoef(2,n,myu,ijk) =   ( gcn( n+1,myu,ijk )- 2.0_RP*gcn( n,myu,ijk )+gcn( n-1,myu,ijk ) ) / 48.0_RP
-
-             acoef_c(0,n,myu,ijk) = - ( gcrgn( n+1,myu,ijk )-26.0_RP*gcrgn( n,myu,ijk )+gcrgn( n-1,myu,ijk ) ) / 48.0_RP
-             acoef_c(1,n,myu,ijk) =   ( gcrgn( n+1,myu,ijk )                           -gcrgn( n-1,myu,ijk ) ) / 16.0_RP
-             acoef_c(2,n,myu,ijk) =   ( gcrgn( n+1,myu,ijk )- 2.0_RP*gcrgn( n,myu,ijk )+gcrgn( n-1,myu,ijk ) ) / 48.0_RP
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             cplus = 1.0_RP - ( crn(n+1,myu,ijk) + abs(crn(n+1,myu,ijk)) )
-
-             aip(n,myu,ijk) = acoef(0,n,myu,ijk) * ( 1.0_RP-cplus**1 ) &
-                            + acoef(1,n,myu,ijk) * ( 1.0_RP-cplus**2 ) &
-                            + acoef(2,n,myu,ijk) * ( 1.0_RP-cplus**3 )
-
-             aip(n,myu,ijk) = max( aip(n,myu,ijk), 0.0_RP )
-
-             aip_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * ( 1.0_RP-cplus**1 ) &
-                              + acoef_c(1,n,myu,ijk) * ( 1.0_RP-cplus**2 ) &
-                              + acoef_c(2,n,myu,ijk) * ( 1.0_RP-cplus**3 )
-
-             aip_c(n,myu,ijk) = max( aip_c(n,myu,ijk), 0.0_RP )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             cmins = 1.0_RP - ( abs(crn(n,myu,ijk)) - crn(n,myu,ijk) )
-
-             aim(n,myu,ijk) = acoef(0,n,myu,ijk) * ( 1.0_RP-cmins**1 ) &
-                            - acoef(1,n,myu,ijk) * ( 1.0_RP-cmins**2 ) &
-                            + acoef(2,n,myu,ijk) * ( 1.0_RP-cmins**3 )
-
-             aim(n,myu,ijk) = max( aim(n,myu,ijk), 0.0_RP )
-
-             aim_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * ( 1.0_RP-cmins**1 ) &
-                              - acoef_c(1,n,myu,ijk) * ( 1.0_RP-cmins**2 ) &
-                              + acoef_c(2,n,myu,ijk) * ( 1.0_RP-cmins**3 )
-
-             aim_c(n,myu,ijk) = max( aim_c(n,myu,ijk), 0.0_RP )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 0, nbin+1
-             ai(n,myu,ijk) = acoef(0,n,myu,ijk) * 2.0_RP &
-                           + acoef(2,n,myu,ijk) * 2.0_RP
-
-             ai(n,myu,ijk) = max( ai(n,myu,ijk), aip(n,myu,ijk)+aim(n,myu,ijk)+cldmin )
-
-             ai_c(n,myu,ijk) = acoef_c(0,n,myu,ijk) * 2.0_RP &
-                             + acoef_c(2,n,myu,ijk) * 2.0_RP
-
-             ai_c(n,myu,ijk) = max( ai_c(n,myu,ijk), aip_c(n,myu,ijk)+aim_c(n,myu,ijk)+cldmin )
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 1, nbin+1
-             flq(n,myu,ijk) = ( aip(n-1,myu,ijk)/ai(n-1,myu,ijk)*gcn( n-1,myu,ijk ) &
-                              - aim(n  ,myu,ijk)/ai(n  ,myu,ijk)*gcn( n  ,myu,ijk ) )*dxmic/dtcnd(ijk)
-
-             flq_c(n,myu,ijk) = ( aip_c(n-1,myu,ijk)/ai_c(n-1,myu,ijk)*gcrgn( n-1,myu,ijk ) &
-                                - aim_c(n  ,myu,ijk)/ai_c(n  ,myu,ijk)*gcrgn( n  ,myu,ijk ) )/dtcnd(ijk)
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-           dumm_regene(ijk) = dumm_regene(ijk)+( -flq(1,myu,ijk)*dtcnd(ijk)/dxmic ) &
-                            * min( uadv(1,myu,ijk),0.0_RP )/( uadv(1,myu,ijk)+EPS )
-       enddo
-       enddo
-       enddo
-       enddo
-
-       do ijk = 1, ijkmax
-       do nn  = 1, loopflg(ijk)
-       do myu = 1, nspc
-       do mm  = 1, iflg( myu,ijk )
-          do n = 1, nbin
-             gcn( n,myu,ijk ) = gcn( n,myu,ijk ) - ( flq(n+1,myu,ijk)-flq(n,myu,ijk) )*dtcnd(ijk)/dxmic
-             gcrgn( n,myu,ijk ) = gcrgn( n,myu,ijk ) - ( flq_c(n+1,myu,ijk)-flq_c(n,myu,ijk) )*dtcnd(ijk)
-          enddo
-       enddo
-       enddo
-       enddo
-       enddo
-
-       call PROF_rapend  ('_SBM_AdvMix', 3)
-
-!OCL LOOP_NOFUSION
-       do ijk = 1, ijkmax
-       do nn = 1, loopflg(ijk)
-          !--- new mass
-          gclnew(ijk) = 0.0_RP
-          do n = 1, nbin
-             gclnew(ijk) = gclnew(ijk) + gcn( n,il,ijk )*expxctr( n )*dxmic
-          enddo
-
-          gcinew(ijk) = 0.0_RP
-          do myu = 2, nspc
-          do n = 1, nbin
-             gcinew(ijk) = gcinew(ijk) + gcn( n,myu,ijk )*expxctr( n )*dxmic
-          enddo
-          enddo
-
-          !--- change of humidity and temperature
-          cndmss = gclnew(ijk) - gclold(ijk)
-          sblmss = gcinew(ijk) - gciold(ijk)
-
-          qvap(ijk) = qvap(ijk) - ( cndmss + sblmss ) / dens(ijk)
-          temp(ijk) = temp(ijk) + ( cndmss*qlevp(ijk)+sblmss*qlsbl(ijk) ) / dens(ijk) / cv(ijk)
-          cp(ijk) = cp(ijk) + ( ( CP_WATER - CP_VAPOR ) * cndmss + ( CP_ICE - CP_VAPOR ) * sblmss ) / dens(ijk)
-          cv(ijk) = cv(ijk) + ( ( CV_WATER - CV_VAPOR ) * cndmss + ( CV_ICE - CV_VAPOR ) * sblmss ) / dens(ijk)
-
-          gclold(ijk) = gclnew(ijk)
-          gciold(ijk) = gcinew(ijk)
-       enddo
-       enddo
-
-    enddo   ! ncount
-
-!OCL NORECURRENCE(gc)
-    do ijk = 1, ijkmax
-       !----- number -> mass
-       do myu = 1, nspc
+       sumliq = 0.0_RP
+       !$acc loop vector reduction(+:sumliq)
        do n = 1, nbin
-          gc( n,myu,ijk ) = gcn( n,myu,ijk )*expxctr( n )
-          gcrg( n,myu,ijk ) = gcrgn( n,myu,ijk )
+          sumliq = sumliq + gcn( n,il )*cctr( n,il )*dxmic
        enddo
+       sumice = 0.0_RP
+       !$acc loop seq
+       do myu = 2, nspc
+          !$acc loop vector reduction(+:sumice)
+          do n = 1, nbin
+             sumice = sumice + gcn( n,myu )*cctr( n,myu )*dxmic
+          enddo
        enddo
+
+       call ATMOS_SATURATION_pres2qsat_liq( temp, pres, qdry, & ! [IN]
+                                            qsatl             ) ! [OUT]
+       call ATMOS_SATURATION_pres2qsat_ice( temp, pres, qdry, & ! [IN]
+                                            qsati             ) ! [OUT]
+
+       !-- supersaturation
+       ssliq = qvap/qsatl - 1.0_RP
+       ssice = qvap/qsati - 1.0_RP
+
+       zerosw = 0.5_RP + sign( 0.5_RP,qvap-EPS )  !--- zerosw = 1 (qv>0), zerosw=0 (qv=0)
+       qvtmp = qvap * zerosw + ( qvap+EPS ) * ( 1.0_RP-zerosw )
+
+       cef1 = ( ssliq+1.0_RP )*( 1.0_RP/qvtmp + qlevp/rvap/temp/temp*qlevp/cv )
+       cef2 = ( ssliq+1.0_RP )*( 1.0_RP/qvtmp + qlevp/rvap/temp/temp*qlsbl/cv )
+       cef3 = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl/rvap/temp/temp*qlevp/cv )
+       cef4 = ( ssice+1.0_RP )*( 1.0_RP/qvtmp + qlsbl/rvap/temp/temp*qlsbl/cv )
+
+       a = - cef1*sumliq*gtliq/dens  ! a of (A.19) of Suzuki (2004)
+       b = - cef2*sumice*gtice/dens  ! b of (A.19) of Suzuki (2004)
+       c = - cef3*sumliq*gtliq/dens  ! c of (A.19) of Suzuki (2004)
+       d = - cef4*sumice*gtice/dens  ! d of (A.19) of Suzuki (2004)
+       b = b + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
+
+       !--- eigenvalues
+       rmdplus = ( ( a+d ) + sqrt( ( a-d )**2 + 4.0_RP*b*c ) ) * 0.50_RP
+       rmdmins = ( ( a+d ) - sqrt( ( a-d )**2 + 4.0_RP*b*c ) ) * 0.50_RP
+       rmdplus = rmdplus + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
+       rmdmins = rmdmins + EPS * ( 1.0_RP - zerosw )  !--- avoiding division by zero when qv = 0
+
+       !--- supersaturation tendency
+       ssplus = ( ( rmdmins-a )*ssliq - b*ssice )/b/( rmdmins-rmdplus + EPS * ( 1.0_RP - zerosw ) )
+       ssmins = ( ( a-rmdplus )*ssliq + b*ssice )/b/( rmdmins-rmdplus + EPS * ( 1.0_RP - zerosw ) )
+
+       tplus = ( exp( rmdplus*dtcnd )-1.0_RP )/( rmdplus*dtcnd ) &
+            * ( 0.5_RP + sign( 0.5_RP,abs(rmdplus*dtcnd-0.1_RP) ) ) &
+            + 1.0_RP &
+            * ( 0.5_RP - sign( 0.5_RP,abs(rmdplus*dtcnd-0.1_RP) ) )
+       tmins = ( exp( rmdmins*dtcnd )-1.0_RP )/( rmdmins*dtcnd ) &
+            * ( 0.5_RP + sign( 0.5_RP,abs(rmdmins*dtcnd-0.1_RP) ) ) &
+            + 1.0_RP  &
+            * ( 0.5_RP - sign( 0.5_RP,abs(rmdmins*dtcnd-0.1_RP) ) )
+
+       sliqtnd = ssliq * ( 1.0_RP - zerosw ) &
+            + zerosw * &
+            ( b*tplus*ssplus + b*tmins*ssmins ) ! sliwtnd in page 116 of Suzuki (2004)
+
+       sicetnd = ssice * ( 1.0_RP - zerosw ) &
+            + zerosw * &
+            ( ( rmdplus-a )*tplus*ssplus  &   ! sicetnd in page 116 of Suzuki (2004)
+            + ( rmdmins-a )*tmins*ssmins  )
+
+       !--- change of SDF
+       !$acc loop seq
+       do myu = 1, nspc
+          if ( .not. btest( iflg, myu-1 ) ) cycle
+          !--- advection speed U of eq. (A.18) of Suzuki (2004) at the bin boundaries (zero at 0 and nbin+2)
+          !$acc loop vector private(uadv)
+          do n = 1, nbin+1
+             !--- myu = 1 -> ssliq, myu > 1 -> ssice
+             uadv = cbnd( n,myu )*rexpxbnd( n )*gtliq*sliqtnd   &
+                  * ( 0.5_RP - sign( 0.5_RP,real(myu)-1.5_RP) ) &
+                  + cbnd( n,myu )*rexpxbnd( n )*gtice*sicetnd   &
+                  * ( 0.5_RP + sign( 0.5_RP,real(myu)-1.5_RP) )
+             crn( n ) = uadv*dtcnd/dxmic
+          enddo
+          crn( 0 ) = 0.0_RP
+          crn( nbin+2 ) = 0.0_RP
+          if ( lt ) then
+             call advect_bins( dtcnd, crn(:), gcn(:,myu), aip(:), aim(:), ai(:), flq(:), & ! [IN], [INOUT], (work)
+                               gcrgn(:,myu), aip_c(:), aim_c(:), ai_c(:), flq_c(:)       ) ! [INOUT:optional], (work)
+          else
+             call advect_bins( dtcnd, crn(:), gcn(:,myu), aip(:), aim(:), ai(:), flq(:) ) ! [IN], [INOUT], (work)
+          endif
+       enddo
+
+       !--- new mass
+       gclnew = 0.0_RP
+       !$acc loop vector reduction(+:gclnew)
+       do n = 1, nbin
+          gclnew = gclnew + gcn( n,il )*expxctr( n )*dxmic
+       enddo
+       gcinew = 0.0_RP
+       !$acc loop seq
+       do myu = 2, nspc
+          !$acc loop vector reduction(+:gcinew)
+          do n = 1, nbin
+             gcinew = gcinew + gcn( n,myu )*expxctr( n )*dxmic
+          enddo
+       enddo
+
+       !--- change of humidity and temperature
+       cndmss = gclnew - gclold
+       sblmss = gcinew - gciold
+       qvap = qvap - ( cndmss + sblmss ) / dens
+       temp = temp + ( cndmss*qlevp+sblmss*qlsbl ) / dens / cv
+       cp = cp + ( ( CP_WATER - CP_VAPOR ) * cndmss + ( CP_ICE - CP_VAPOR ) * sblmss ) / dens
+       cv = cv + ( ( CV_WATER - CV_VAPOR ) * cndmss + ( CV_ICE - CV_VAPOR ) * sblmss ) / dens
+
+       gclold = gclnew
+       gciold = gcinew
+
+    enddo ! nloop
+
+    !----- number -> mass
+    !$acc loop seq
+    do myu = 1, nspc
+       !$acc loop vector
+       do n = 1, nbin
+          gc( n,myu ) = gcn( n,myu )*expxctr( n )
+       enddo
+       if ( lt ) then
+          !$acc loop vector
+          do n = 1, nbin
+             gcrg( n,myu ) = gcrgn( n,myu )
+          enddo
+       endif
     enddo
-
-    if ( .NOT. flg_regeneration ) then
-       dumm_regene(:) = 0.0_RP
-    endif
-
-    call PROF_rapend  ('_SBM_Mixphase', 3)
 
     return
-  end subroutine mixphase
+  end subroutine mixphase_point
 
   !-----------------------------------------------------------------------------
   subroutine ice_nucleat( &
@@ -4991,16 +4981,6 @@ contains
        cp,         &
        cv,         &
        dtime       )
-    use scale_const, only: &
-       QLMLT => CONST_EMELT
-    use scale_atmos_saturation, only: &
-       ATMOS_SATURATION_pres2qsat_ice
-    use scale_atmos_hydrometeor, only: &
-       ATMOS_HYDROMETEOR_LHS, &
-       CP_VAPOR, &
-       CP_ICE,   &
-       CV_VAPOR, &
-       CV_ICE
     implicit none
 
     integer,  intent(in)    :: ijkmax
@@ -5016,6 +4996,54 @@ contains
     real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
     real(DP), intent(in)    :: dtime                  ! Time step interval
 
+    integer :: ijk, indirect
+    !---------------------------------------------------------------------------
+
+    call PROF_rapstart('_SBM_IceNucleat', 3)
+
+    do indirect = 1, num_cold
+       ijk = index_cold(indirect)
+       call ice_nucleat_point( dens(ijk), pres(ijk), qdry(ijk),              & ! [IN]
+                               temp(ijk), qvap(ijk), gc(:,:,ijk), cp(ijk), cv(ijk) ) ! [INOUT]
+    enddo
+
+    call PROF_rapend  ('_SBM_IceNucleat', 3)
+
+    return
+  end subroutine ice_nucleat
+
+  !-----------------------------------------------------------------------------
+  !> ice nucleation at a grid point (Meyers et al. (1992), page 112 of Suzuki (2004)): the new ice particles
+  !> go to the first bin of the column, plate or dendrite species, by the temperature (page 113)
+  subroutine ice_nucleat_point( &
+       dens, &
+       pres, &
+       qdry, &
+       temp, &
+       qvap, &
+       gc,   &
+       cp,   &
+       cv    )
+    !$acc routine vector
+    use scale_atmos_saturation, only: &
+       ATMOS_SATURATION_pres2qsat_ice
+    use scale_atmos_hydrometeor, only: &
+       ATMOS_HYDROMETEOR_LHS, &
+       CP_VAPOR, &
+       CP_ICE,   &
+       CV_VAPOR, &
+       CV_ICE
+    implicit none
+
+    real(RP), intent(in)    :: dens          ! Density            [kg/m3]
+    real(RP), intent(in)    :: pres          ! Pressure           [Pa]
+    real(RP), intent(in)    :: qdry          ! dry air mass ratio [kg/kg]
+    real(RP), intent(inout) :: temp          ! Temperature        [K]
+    real(RP), intent(inout) :: qvap          ! Specific humidity  [kg/kg]
+    real(RP), intent(inout) :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: cp            ! specific heat
+    real(RP), intent(inout) :: cv            ! specific heat
+
     real(RP) :: ssice
     real(RP) :: numin, tdel, qdel
 !    real(RP), parameter :: n0 = 1.E+3_RP                       ! N_{IN0} in page 112 of Suzuki (2004)
@@ -5025,67 +5053,62 @@ contains
     real(RP), parameter :: tdendu = 257.0_RP, tdendl = 255.0_RP! -14[degC], -18[degC]
     real(RP), parameter :: tplatu = 250.6_RP                   ! -22.4[degC]
     !
-    real(RP) :: qsati(ijkmax), qlsbl(ijkmax)
-    integer :: ijk, indirect
+    real(RP) :: qsati, qlsbl
     real(RP) :: numice
-    integer :: myu, n
-    integer :: ispc
+    integer  :: myu, n
+    integer  :: ispc
+    !---------------------------------------------------------------------------
 
-    call PROF_rapstart('_SBM_IceNucleat', 3)
+    call ATMOS_SATURATION_pres2qsat_ice( temp, pres, qdry, & ! [IN]
+                                         qsati             ) ! [OUT]
 
-    call ATMOS_SATURATION_pres2qsat_ice( ijkmax, 1, ijkmax, &
-                                         temp(:), pres(:), qdry(:), & ! [IN]
-                                         qsati(:)                   ) ! [OUT]
     ! lhs
-    call ATMOS_HYDROMETEOR_LHS( ijkmax, 1, ijkmax, temp(:), qlsbl(:) )
+    call ATMOS_HYDROMETEOR_LHS( temp, qlsbl )
 
-    do indirect = 1, num_cold
-       ijk = index_cold(indirect)
+    !--- supersaturation
+    ssice = qvap/qsati - 1.0_RP
 
-       !--- supersaturation
-       ssice = qvap(ijk)/qsati(ijk) - 1.0_RP
-
-       if( ssice <= 0.0_RP ) cycle
+    if ( ssice > 0.0_RP ) then
 
        numice = 0.0_RP
+       !$acc loop seq
        do myu = ic, ih
-         do n = 1, nbin
-           numice = numice + gc( n,myu,ijk )*rexpxctr( n )*dxmic
-         enddo
+          !$acc loop vector reduction(+:numice)
+          do n = 1, nbin
+             numice = numice + gc( n,myu )*rexpxctr( n )*dxmic
+          enddo
        enddo
 
        numin = n0_icenucl * exp( acoef + bcoef * ssice * 1.E+2_RP )
-       if( numin > numice ) then
-         !--- -4 [deg] > T >= -8 [deg] and T < -22.4 [deg] -> column
-         if ( temp(ijk) <= tplatu .OR. ( temp(ijk) >= tcolml .AND. temp(ijk) < tcolmu ) ) then
-            ispc = ic
-            !--- -14 [deg] > T >= -18 [deg] -> dendrite
-         elseif( temp(ijk) <= tdendu .AND. temp(ijk) >= tdendl ) then
-            ispc = id
-            !--- else -> plate
-         else
-            ispc = ip
-         endif
 
-         numin = (numin-numice) * expxctr( 1 )
-         numin = min( numin,qvap(ijk)*dens(ijk) )
-         gc( 1,ispc,ijk ) = gc( 1,ispc,ijk ) + numin / dxmic
+       if ( numin > numice ) then
+          !--- -4 [deg] > T >= -8 [deg] and T < -22.4 [deg] -> column
+          if ( temp <= tplatu .OR. ( temp >= tcolml .AND. temp < tcolmu ) ) then
+             ispc = ic
+          !--- -14 [deg] > T >= -18 [deg] -> dendrite
+          elseif( temp <= tdendu .AND. temp >= tdendl ) then
+             ispc = id
+          !--- else -> plate
+          else
+             ispc = ip
+          endif
 
-         tdel = numin/dens(ijk)*qlsbl(ijk)/cv(ijk)
-         temp(ijk) = temp(ijk) + tdel
-         qdel = numin/dens(ijk)
-         qvap(ijk) = qvap(ijk) - qdel
-         cp(ijk) = cp(ijk) + ( CP_ICE - CP_VAPOR ) * qdel
-         cv(ijk) = cv(ijk) + ( CV_ICE - CV_VAPOR ) * qdel
+          numin = (numin-numice) * expxctr( 1 )
+          numin = min( numin,qvap*dens )
+          gc( 1,ispc ) = gc( 1,ispc ) + numin / dxmic
+
+          tdel = numin/dens*qlsbl/cv
+          temp = temp + tdel
+          qdel = numin/dens
+          qvap = qvap - qdel
+          cp = cp + ( CP_ICE - CP_VAPOR ) * qdel
+          cv = cv + ( CV_ICE - CV_VAPOR ) * qdel
        endif
 
-    enddo
-
-
-    call PROF_rapend  ('_SBM_IceNucleat', 3)
+    endif
 
     return
-  end subroutine ice_nucleat
+  end subroutine ice_nucleat_point
 
   !-----------------------------------------------------------------------------
   subroutine freezing( &
@@ -5100,17 +5123,6 @@ contains
        cp,         &
        cv,         &
        dtime       )
-    use scale_const, only: &
-       EPS   => CONST_EPS,   &
-       PI    => CONST_PI,    &
-       TMLT  => CONST_TMELT, &
-       RHOW  => CONST_DWATR
-    use scale_atmos_hydrometeor, only: &
-       ATMOS_HYDROMETEOR_LHF, &
-       CP_WATER, &
-       CP_ICE,   &
-       CV_WATER, &
-       CV_ICE
     implicit none
 
     integer,  intent(in)    :: ijkmax
@@ -5125,114 +5137,128 @@ contains
     real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
     real(DP), intent(in)    :: dtime                  ! Time step interval
 
-    integer :: nbound, n
-    real(RP) :: xbound, tc, rate, dmp, frz, sumfrz, tdel
-    real(RP), parameter :: coefa = 1.0E-01_RP   ! a_{fr} of eq.(3.19) of Suzuki (2004)
-    real(RP), parameter :: coefb = 0.66_RP      ! b_{fr} of eq.(3.19) of Suzuki (2004)
-    real(RP), parameter :: rbound = 2.0E-04_RP  ! 200 um
-!    real(RP), parameter :: tthreth = 235.0_RP   ! -38 [degC] threshold for using Bigg's parameterization
-!    real(RP), parameter :: ncoefim = 1.0E+7_RP  ! N_{im0} of eq.(3.18) of Suzuki (2004)
-!    real(RP), parameter :: gamm = 3.3_RP        ! gamma of eq.(3.18) of Suzuki (2004)
     integer :: ijk, indirect
-    real(RP) :: qlmlt(ijkmax)
-    real(RP) :: dcrg
+    !---------------------------------------------------------------------------
 
     call PROF_rapstart('_SBM_Freezing', 3)
 
-    call ATMOS_HYDROMETEOR_LHF( ijkmax, 1, ijkmax, temp(:), qlmlt(:) )
-
-    xbound = log( rhow * 4.0_RP*pi/3.0_RP * rbound**3 )
-    nbound = int( ( xbound-xbnd( 1 ) )/dxmic ) + 1
-
     do indirect = 1, num_cold
        ijk = index_cold(indirect)
-
-!       if ( temp(ijk) <= tthreth ) then !--- Bigg (1975)
-
-         tc = temp(ijk)-tmlt
-         rate = coefa*exp( -coefb*tc )
-
-         dcrg = 0.0_RP
-         sumfrz = 0.0_RP
-         do n = 1, nbound-1
-            dmp = rate*expxctr( n )
-            frz = gc( n,il,ijk )*( 1.0_RP-exp( -dmp*dtime ) )
-            frz = min( frz, gc( n,il,ijk ) )
-
-            if ( flg_lt ) then
-               dcrg = frz / ( gc(n,il,ijk)+EPS ) * gcrg( n,il,ijk )
-               gcrg( n,il,ijk ) = gcrg( n,il,ijk ) - dcrg
-               gcrg( n,ip,ijk ) = gcrg( n,ip,ijk ) + dcrg
-            end if
-
-            gc( n,il,ijk ) = gc( n,il,ijk ) - frz
-            gc( n,ip,ijk ) = gc( n,ip,ijk ) + frz
-
-            sumfrz = sumfrz + frz
-         enddo
-         do n = nbound, nbin
-            dmp = rate*expxctr( n )
-            frz = gc( n,il,ijk )*( 1.0_RP-exp( -dmp*dtime ) )
-            frz = min( frz, gc( n,il,ijk ) )
-
-            if ( flg_lt ) then
-               dcrg = frz / ( gc(n,il,ijk)+EPS ) * gcrg( n,il,ijk )
-               gcrg( n,il,ijk ) = gcrg( n,il,ijk ) - dcrg
-               gcrg( n,ih,ijk ) = gcrg( n,ih,ijk ) + dcrg
-            end if
-
-            gc( n,il,ijk ) = gc( n,il,ijk ) - frz
-            gc( n,ih,ijk ) = gc( n,ih,ijk ) + frz
-
-            sumfrz = sumfrz + frz
-         enddo
-
-!       elseif( temp(ijk) > tthreth ) then !--- Vali (1975)
-!
-!         tc = temp(ijk)-tmlt
-!         dmp = ncoefim * ( 0.1_RP * ( -tc )**gamm )
-!         sumfrz = 0.0_RP
-!         do n = 1, nbound-1
-!           frz = gc( n,il,ijk )*expxctr( n )/rhow*dmp
-!           frz = min( frz,gc( n,il,ijk ) )
-!           gc( n,il,ijk ) = gc( n,il,ijk ) - frz
-!           gc( n,ip,ijk ) = gc( n,ip,ijk ) + frz
-!
-!           if ( flg_lt ) then
-!             dcrg = frz / ( gc(n,il,ijk)+EPS ) * gcrg( n,il,ijk )
-!             gcrg( n,il,ijk ) = gcrg( n,il,ijk ) - dcrg
-!             gcrg( n,ip,ijk ) = gcrg( n,ip,ijk ) + dcrg
-!           endif
-!
-!           sumfrz = sumfrz + frz
-!         enddo
-!         do n = nbound, nbin
-!           frz = gc( n,il,ijk )*dmp*expxctr( n )/rhow
-!           frz = min( frz,gc( n,il,ijk ) )
-!           gc( n,il,ijk ) = gc( n,il,ijk ) - frz
-!           gc( n,ih,ijk ) = gc( n,ih,ijk ) + frz
-!
-!           if ( flg_lt ) then
-!             dcrg = frz / ( gc(n,il,ijk)+EPS ) * gcrg( n,il,ijk )
-!             gcrg( n,il,ijk ) = gcrg( n,il,ijk ) - dcrg
-!             gcrg( n,ih,ijk ) = gcrg( n,ih,ijk ) + dcrg
-!           endif
-!
-!           sumfrz = sumfrz + frz
-!         enddo
-!       endif
-       sumfrz = sumfrz*dxmic
-
-       tdel = sumfrz/dens(ijk)*qlmlt(ijk)/cv(ijk)
-       temp(ijk) = temp(ijk) + tdel
-       cp(ijk) = cp(ijk) + ( CP_ICE - CP_WATER ) * sumfrz/dens(ijk)
-       cv(ijk) = cv(ijk) + ( CV_ICE - CV_WATER ) * sumfrz/dens(ijk)
+       if ( flg_lt ) then
+          call freezing_point( dens(ijk), dtime,                       & ! [IN]
+                               temp(ijk), gc(:,:,ijk), cp(ijk), cv(ijk), & ! [INOUT]
+                               gcrg(:,:,ijk)                           ) ! [INOUT:optional]
+       else
+          call freezing_point( dens(ijk), dtime,                       & ! [IN]
+                               temp(ijk), gc(:,:,ijk), cp(ijk), cv(ijk)  ) ! [INOUT]
+       endif
     enddo
 
     call PROF_rapend  ('_SBM_Freezing', 3)
 
     return
   end subroutine freezing
+
+  !-----------------------------------------------------------------------------
+  !> freezing of liquid water at a grid point (Bigg (1953), eq. (3.19) of Suzuki (2004)): the frozen drops
+  !> go to the plate species below 200 um and to hail above. The charge of the lightning component is optional.
+  subroutine freezing_point( &
+       dens,  &
+       dtime, &
+       temp,  &
+       gc,    &
+       cp,    &
+       cv,    &
+       gcrg   )
+    !$acc routine vector
+    use scale_const, only: &
+       EPS   => CONST_EPS,   &
+       TMLT  => CONST_TMELT
+    use scale_atmos_hydrometeor, only: &
+       ATMOS_HYDROMETEOR_LHF, &
+       CP_WATER, &
+       CP_ICE,   &
+       CV_WATER, &
+       CV_ICE
+    implicit none
+
+    real(RP), intent(in)    :: dens          ! Density           [kg/m3]
+    real(DP), intent(in)    :: dtime         ! Time step interval
+    real(RP), intent(inout) :: temp          ! Temperature       [K]
+    real(RP), intent(inout) :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: cp            ! specific heat
+    real(RP), intent(inout) :: cv            ! specific heat
+    real(RP), intent(inout), optional :: gcrg(nbin,nspc) ! charge distribution of the lightning component
+
+    real(RP), parameter :: coefa = 1.0E-01_RP   ! a_{fr} of eq.(3.19) of Suzuki (2004)
+    real(RP), parameter :: coefb = 0.66_RP      ! b_{fr} of eq.(3.19) of Suzuki (2004)
+
+    logical  :: lt
+    integer  :: nbound, n, m
+    real(RP) :: tc, rate, dmp, frz, sumfrz, tdel
+    real(RP) :: qlmlt
+    real(RP) :: dcrg
+    !---------------------------------------------------------------------------
+
+    lt = present( gcrg )
+
+    call ATMOS_HYDROMETEOR_LHF( temp, qlmlt )
+
+    nbound = freezing_nbound()
+
+    tc = temp-tmlt
+    rate = coefa*exp( -coefb*tc )
+
+    sumfrz = 0.0_RP
+    !$acc loop vector reduction(+:sumfrz) private(m, dmp, frz, dcrg)
+    do n = 1, nbin
+       ! drops smaller than rbound (bins up to nbound-1) freeze to plates, the larger ones to hail
+       if ( n < nbound ) then
+          m = ip
+       else
+          m = ih
+       endif
+       dmp = rate*expxctr( n )
+       frz = gc( n,il )*( 1.0_RP-exp( -dmp*dtime ) )
+       frz = min( frz, gc( n,il ) )
+       if ( lt ) then
+          dcrg = frz / ( gc(n,il)+EPS ) * gcrg( n,il )
+          gcrg( n,il ) = gcrg( n,il ) - dcrg
+          gcrg( n,m  ) = gcrg( n,m  ) + dcrg
+       end if
+       gc( n,il ) = gc( n,il ) - frz
+       gc( n,m  ) = gc( n,m  ) + frz
+       sumfrz = sumfrz + frz
+    enddo
+
+    sumfrz = sumfrz*dxmic
+    tdel = sumfrz/dens*qlmlt/cv
+    temp = temp + tdel
+    cp = cp + ( CP_ICE - CP_WATER ) * sumfrz/dens
+    cv = cv + ( CV_ICE - CV_WATER ) * sumfrz/dens
+
+    return
+  end subroutine freezing_point
+
+  !-----------------------------------------------------------------------------
+  !> the first bin of the drops that freeze to hail in freezing_point (radius of 200 um)
+  function freezing_nbound() result(nbound)
+    !$acc routine seq
+    use scale_const, only: &
+       PI    => CONST_PI,    &
+       RHOW  => CONST_DWATR
+    implicit none
+    integer :: nbound
+
+    real(RP), parameter :: rbound = 2.0E-04_RP  ! 200 um
+    real(RP) :: xbound
+    !---------------------------------------------------------------------------
+
+    xbound = log( rhow * 4.0_RP*pi/3.0_RP * rbound**3 )
+    nbound = int( ( xbound-xbnd( 1 ) )/dxmic ) + 1
+
+    return
+  end function freezing_nbound
 
   !-----------------------------------------------------------------------------
   subroutine melting( &
@@ -5247,12 +5273,6 @@ contains
        cp,         &
        cv,         &
        dtime       )
-    use scale_atmos_hydrometeor, only: &
-       ATMOS_HYDROMETEOR_LHF, &
-       CP_WATER, &
-       CP_ICE,   &
-       CV_WATER, &
-       CV_ICE
     implicit none
 
     integer,  intent(in)    :: ijkmax
@@ -5267,50 +5287,95 @@ contains
     real(RP), intent(inout) :: cv(ijkmax)             ! specific heat
     real(DP), intent(in)    :: dtime                  ! Time step interval
 
-    integer :: n, m
-    real(RP) :: summlt, sumice, tdel
     integer :: ijk, indirect
-    real(RP) :: qlmlt(ijkmax)
-    real(RP) :: dcrg
+    !---------------------------------------------------------------------------
 
     call PROF_rapstart('_SBM_Melting', 3)
 
-    call ATMOS_HYDROMETEOR_LHF( ijkmax, 1, ijkmax, temp(:), qlmlt(:) )
-
     do indirect = 1, num_warm
        ijk = index_warm(indirect)
-
-       summlt = 0.0_RP
-       do n = 1, nbin
-          sumice = 0.0_RP
-          do m = ic, ih
-             sumice = sumice + gc( n,m,ijk )
-             gc( n,m,ijk ) = 0.0_RP
-          enddo
-          gc( n,il,ijk ) = gc( n,il,ijk ) + sumice
-          if ( flg_lt ) then
-             dcrg = 0.0_RP
-             do m = ic, ih
-                dcrg = dcrg + gcrg( n,m,ijk )
-                gcrg( n,m,ijk ) = 0.0_RP
-             end do
-             gcrg( n,il,ijk ) = gcrg( n,il,ijk ) + dcrg
-          end if
-          summlt = summlt + sumice  !--- All freezed particle melt instantaneously
-       enddo
-       summlt = summlt*dxmic
-
-       tdel = - summlt/dens(ijk)*qlmlt(ijk)/cv(ijk)
-       temp(ijk) = temp(ijk) + tdel
-       cp(ijk) = cp(ijk) + ( CP_WATER - CP_ICE ) * summlt/dens(ijk)
-       cv(ijk) = cv(ijk) + ( CV_WATER - CV_ICE ) * summlt/dens(ijk)
-       !
+       if ( flg_lt ) then
+          call melting_point( dens(ijk),                               & ! [IN]
+                              temp(ijk), gc(:,:,ijk), cp(ijk), cv(ijk), & ! [INOUT]
+                              gcrg(:,:,ijk)                            ) ! [INOUT:optional]
+       else
+          call melting_point( dens(ijk),                               & ! [IN]
+                              temp(ijk), gc(:,:,ijk), cp(ijk), cv(ijk)   ) ! [INOUT]
+       endif
     enddo
 
     call PROF_rapend  ('_SBM_Melting', 3)
 
-  return
+    return
   end subroutine melting
+
+  !-----------------------------------------------------------------------------
+  !> melting at a grid point: all the ice particles melt into the liquid bins of the same mass at once.
+  !> The charge of the lightning component is optional.
+  subroutine melting_point( &
+       dens, &
+       temp, &
+       gc,   &
+       cp,   &
+       cv,   &
+       gcrg  )
+    !$acc routine vector
+    use scale_atmos_hydrometeor, only: &
+       ATMOS_HYDROMETEOR_LHF, &
+       CP_WATER, &
+       CP_ICE,   &
+       CV_WATER, &
+       CV_ICE
+    implicit none
+
+    real(RP), intent(in)    :: dens          ! Density           [kg/m3]
+    real(RP), intent(inout) :: temp          ! Temperature       [K]
+    real(RP), intent(inout) :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    real(RP), intent(inout) :: cp            ! specific heat
+    real(RP), intent(inout) :: cv            ! specific heat
+    real(RP), intent(inout), optional :: gcrg(nbin,nspc) ! charge distribution of the lightning component
+
+    logical  :: lt
+    integer  :: n, m
+    real(RP) :: summlt, sumice, tdel
+    real(RP) :: qlmlt
+    real(RP) :: dcrg
+    !---------------------------------------------------------------------------
+
+    lt = present( gcrg )
+
+    call ATMOS_HYDROMETEOR_LHF( temp, qlmlt )
+
+    summlt = 0.0_RP
+    !$acc loop vector reduction(+:summlt) private(sumice, dcrg)
+    do n = 1, nbin
+       sumice = 0.0_RP
+       !$acc loop seq
+       do m = ic, ih
+          sumice = sumice + gc( n,m )
+          gc( n,m ) = 0.0_RP
+       enddo
+       gc( n,il ) = gc( n,il ) + sumice
+       if ( lt ) then
+          dcrg = 0.0_RP
+          !$acc loop seq
+          do m = ic, ih
+             dcrg = dcrg + gcrg( n,m )
+             gcrg( n,m ) = 0.0_RP
+          end do
+          gcrg( n,il ) = gcrg( n,il ) + dcrg
+       end if
+       summlt = summlt + sumice  !--- All freezed particle melt instantaneously
+    enddo
+
+    summlt = summlt*dxmic
+    tdel = - summlt/dens*qlmlt/cv
+    temp = temp + tdel
+    cp = cp + ( CP_WATER - CP_ICE ) * summlt/dens
+    cv = cv + ( CV_WATER - CV_ICE ) * summlt/dens
+
+    return
+  end subroutine melting_point
 
   !-----------------------------------------------------------------------------
   subroutine collmain( &
@@ -5345,14 +5410,14 @@ contains
     !---------------------------------------------------------------------------
 
     if ( flg_rndm ) then ! stochastic method
-       call r_collcoag_warm( KA, IA, JA,  & ! [IN]
+       call r_collcoag( KA, IA, JA,  & ! [IN]
                              ijkmax,      & ! [IN]
                              wgtbin,      & ! [IN]
                              temp(:),     & ! [IN]
                              ghyd(:,:,:), & ! [INOUT]
                              dt           ) ! [IN]
     else  ! default
-       call collcoag_warm( ijkmax,      & ! [IN]
+       call collcoag( ijkmax,      & ! [IN]
                            flg_lt,      & ! [IN]
                            d0_crg,      & ! [IN]
                            v0_crg,      & ! [IN]
@@ -5452,210 +5517,8 @@ contains
     real(RP), intent(out)   :: crg_sep(nspc,ijkmax)
     real(DP), intent(in)    :: dtime                  ! Time step interval
 
-    integer :: i, j, k, l
-    real(RP) :: xi, xj, xnew, dmpi, dmpj, frci, frcj
-    real(RP) :: gprime, gprimk, wgt, crn, sum, flux
-    integer, parameter :: ldeg = 2
-    real(RP) :: acoef( 0:ldeg )
-    real(RP), parameter :: dmpmin = 1.E-01_RP
-    real(RP) :: suri, surj
-
-    integer :: myu, n, irsl, ilrg, isml
-    integer :: ibnd( ijkmax )
-    integer :: iflg( nspc,ijkmax )
-    integer :: iexst( nbin,nspc,ijkmax )
-    real(RP) :: csum( nspc,ijkmax )
-    integer :: ijk, nn, mm, pp, qq
-
-    !--- for non-inducting charge separation
-    real(RP) :: drhoi, drhoj, drhok, alpha, dgenei, dgenej
-    integer :: ispc
-    !---------------------------------------------------------------------------
-
-    call PROF_rapstart('_SBM_CollCoag', 3)
-
-    iflg( :,: ) = 0
-    iexst( :,:,: ) = 0
-    csum( :,: ) = 0.0_RP
-    crg_sep( :,: ) = 0.0_RP
-    do ijk = 1, ijkmax
-       !--- judgement of particle existence
-       do myu = 1, nspc
-       do n = 1, nbin
-          csum( myu,ijk ) = csum( myu,ijk ) + gc( n,myu,ijk )*dxmic
-       enddo
-       enddo
-       do myu = 1, nspc
-          if ( csum( myu,ijk ) > cldmin ) iflg( myu,ijk ) = 1
-       enddo
-
-       if ( temp(ijk) < tcrit ) then
-          ibnd(ijk) = 1
-       else
-          ibnd(ijk) = 2
-       endif
-
-       do myu = 1, nspc
-       do n = 1, nbin
-          if ( gc( n,myu,ijk ) > cldmin ) then
-             iexst( n,myu,ijk ) = 1
-          endif
-       enddo
-       enddo
-
-    enddo
-
-!OCL PARALLEL
-    do ijk = 1, ijkmax
-       do isml = 1, nspc
-       do nn = 1, iflg( isml,ijk )
-
-       do ilrg = 1, nspc
-       do mm = 1, iflg( ilrg,ijk )
-          !--- rule of interaction
-          irsl = ifrsl( ibnd(ijk),isml,ilrg )
-
-          if ( isml /= ilrg ) then
-           ispc = 0
-          else if ( isml == ilrg ) then
-           ispc = 1
-          endif
-
-          do i = 1, nbin-1  ! small
-          do pp  = 1, iexst( i,isml,ijk )
-
-          do j = i+1, nbin  ! large
-          do qq  = 1, iexst( j,ilrg,ijk )
-
-             k = kindx( i,j )
-             xi = expxctr( i )
-             xj = expxctr( j )
-             xnew = log( xi+xj )
-
-             dmpi = ck( isml,ilrg,i,j )*gc( j,ilrg,ijk )/xj*dxmic*dtime   ! dg_{i}/dt*dt in page 119 of Suzuki (2004)
-             dmpj = ck( ilrg,isml,i,j )*gc( i,isml,ijk )/xi*dxmic*dtime   ! dg_{j}/dt*dt in page 119 of Suzuki (2004)
-
-             if ( dmpi <= dmpmin ) then
-                frci = gc( i,isml,ijk )*dmpi                               ! Dg_{i} in page 119 of Suzuki (2004)
-             else
-                frci = gc( i,isml,ijk )*( 1.0_RP-exp( -dmpi ) )            ! Dg_{i} in page 119 of Suzuki (2004)
-             endif
-
-             if ( dmpj <= dmpmin ) then
-                frcj = gc( j,ilrg,ijk )*dmpj                               ! Dg_{j} in page 119 of Suzuki (2004)
-             else
-                frcj = gc( j,ilrg,ijk )*( 1.0_RP-exp( -dmpj ) )            ! Dg_{j} in page 119 of Suzuki (2004)
-             endif
-
-             gprime = frci+frcj
-!             if ( gprime <= 0.0_RP ) cycle large
-             if ( gprime > 0.0_RP .AND. k < nbin ) then
-
-                suri = gc( i,isml,ijk )
-                surj = gc( j,ilrg,ijk )
-                gc( i,isml,ijk ) = max( gc( i,isml,ijk )-frci, 0.0_RP )
-                gc( j,ilrg,ijk ) = max( gc( j,ilrg,ijk )-frcj, 0.0_RP )
-                frci = suri - gc( i,isml,ijk )
-                frcj = surj - gc( j,ilrg,ijk )
-                gprime = frci+frcj                                       ! g' in page 119 of Suzuki (2004)
-
-                if ( flg_lt ) then
-                   !--- charge transfer from two particles to generated large particle
-                   drhoi = frci/suri*gcrg( i,isml,ijk )
-                   drhoj = frcj/surj*gcrg( j,ilrg,ijk )
-                   drhok = drhoi + drhoj
-
-                   !--- charge density generated by non-inductive charging
-                   alpha = 5.0_RP * ( 2.0_RP*radc( i )/d0_crg )**2 &
-                                  * abs( vt(ilrg,j)-vt(isml,i) )/v0_crg  ! alpha in eq. (12) of Mansell et al. (2005)
-                   alpha = min( 10.0_RP, alpha )
-
-                   dgenei = frci / xi * rcoll( isml,ilrg,i,j ) * ( -dq( ijk ) ) &
-                          * alpha * beta( ijk ) * flg_noninduct( isml,ilrg )           ! eq. (8) of Mansell et al. (2005)
-                   dgenej = - dgenei
-                   gcrg( i,isml,ijk ) = gcrg( i,isml,ijk ) + ( dgenei-drhoi )
-                   gcrg( j,ilrg,ijk ) = gcrg( j,ilrg,ijk ) + ( dgenej-drhoj )
-                   crg_sep( isml,ijk ) = crg_sep( isml,ijk ) + dgenei
-                   crg_sep( ilrg,ijk ) = crg_sep( ilrg,ijk ) + dgenej
-                end if
-
-                gprimk = gc( k,irsl,ijk ) + gprime                       ! g'_{k} in page 119 of Suzuki (2004)
-                wgt = gprime / gprimk                                    ! w in page 119 of Suzuki (2004)
-                crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )       ! c_{k} in page 119 of Suzuki (2004)
-
-                acoef( 0 ) = -( gc( k+1,irsl,ijk )-26.0_RP*gprimk+gc( k-1,irsl,ijk ) )/24.0_RP ! a_{k,0} in page 119 of Suzuki (2004)
-                acoef( 1 ) =  ( gc( k+1,irsl,ijk )-gc( k-1,irsl,ijk ) ) *0.50_RP ! a_{k,1} in page 119 of Suzuki (2004)
-                acoef( 2 ) =  ( gc( k+1,irsl,ijk )-2.0_RP*gprimk+gc( k-1,irsl,ijk ) ) *0.50_RP ! a_{k,2} in page 119 of Suzuki (2004)
-
-                sum = 0.0_RP
-                do l = 0, ldeg
-                   sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
-                        *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
-                enddo
-
-                flux = wgt*sum                                           ! f_{k+1/2} in page 119 of Suzuki (2004)
-                flux = min( max( flux,0.0_RP ),gprime )
-
-                gc( k,irsl,ijk ) = gprimk - flux                         ! tilda{g_{k}} in page 119 of Suzuki (2004)
-                gc( k+1,irsl,ijk ) = gc( k+1,irsl,ijk ) + flux           ! tilda{g_{k+1}} in page 119 of Suzuki (2004)
-
-                if ( flg_lt ) then
-                   !--- charge transfer from two particles to generated large particle
-                   if( gprime /= 0.0_RP ) then
-                      gcrg( k,irsl,ijk )   = gcrg( k,irsl,ijk ) + drhok * ( gprime-flux )/gprime
-                      gcrg( k+1,irsl,ijk ) = gcrg( k+1,irsl,ijk ) + drhok * flux/gprime
-                   endif
-                end if
-
-             endif
-
-          enddo
-          enddo !large
-          enddo
-          enddo !small
-          !
-       enddo
-       enddo
-
-    enddo
-    enddo
-
-  enddo
-
-    call PROF_rapend  ('_SBM_CollCoag', 3)
-
-    return
-  end subroutine collcoag
-
-  !-----------------------------------------------------------------------------
-  !> collision-coagulation of liquid water only (nspc = 1, collmain), one grid point at a time; the same
-  !> operations as collcoag, which treats all the species (collmainf)
-  subroutine collcoag_warm( &
-       ijkmax, &
-       flg_lt, &
-       d0_crg, &
-       v0_crg, &
-       dq,     &
-       beta,   &
-       temp,   &
-       gc,     &
-       gcrg,   &
-       crg_sep,&
-       dtime   )
-    implicit none
-
-    integer,  intent(in)    :: ijkmax
-    logical,  intent(in)    :: flg_lt
-    real(RP), intent(in)    :: d0_crg, v0_crg
-    real(RP), intent(in)    :: dq(ijkmax)
-    real(RP), intent(in)    :: beta(ijkmax)
-    real(RP), intent(in)    :: temp(ijkmax)           ! Temperature       [K]
-    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
-    real(RP), intent(inout) :: gcrg(nbin,nspc,ijkmax)
-    real(RP), intent(out)   :: crg_sep(nspc,ijkmax)
-    real(DP), intent(in)    :: dtime                  ! Time step interval
-
-    integer :: iexst( nbin ) ! work array of collcoag_point
+    integer :: iexst( nbin,nspc ) ! work array of collcoag_point
+    integer :: ibnd, iflg
     integer :: ijk
     !---------------------------------------------------------------------------
 
@@ -5663,33 +5526,77 @@ contains
 
     crg_sep( :,: ) = 0.0_RP
 
-    ! liquid water only (collmain, for the warm rain)
     do ijk = 1, ijkmax
+       call coll_species( temp(ijk), gc(:,:,ijk), & ! [IN]
+                          ibnd, iflg              ) ! [OUT]
        if ( flg_lt ) then
-          call collcoag_point( dtime,                     & ! [IN]
-                               gc(:,il,ijk),              & ! [INOUT]
-                               iexst(:),                  & ! (work)
-                               d0_crg, v0_crg,            & ! [IN:optional]
-                               dq(ijk), beta(ijk),        & ! [IN:optional]
-                               gcrg(:,il,ijk),            & ! [INOUT:optional]
-                               crg_sep(il,ijk)            ) ! [INOUT:optional]
+          call collcoag_point( dtime, ibnd, iflg,          & ! [IN]
+                               gc(:,:,ijk),                & ! [INOUT]
+                               iexst(:,:),                 & ! (work)
+                               d0_crg, v0_crg,             & ! [IN:optional]
+                               dq(ijk), beta(ijk),         & ! [IN:optional]
+                               gcrg(:,:,ijk),              & ! [INOUT:optional]
+                               crg_sep(:,ijk)              ) ! [INOUT:optional]
        else
-          call collcoag_point( dtime,        & ! [IN]
-                               gc(:,il,ijk), & ! [INOUT]
-                               iexst(:)      ) ! (work)
+          call collcoag_point( dtime, ibnd, iflg, & ! [IN]
+                               gc(:,:,ijk),       & ! [INOUT]
+                               iexst(:,:)         ) ! (work)
        endif
     enddo
 
     call PROF_rapend  ('_SBM_CollCoag', 3)
 
     return
-  end subroutine collcoag_warm
+  end subroutine collcoag
 
   !-----------------------------------------------------------------------------
-  !> collision-coagulation of liquid water at a grid point (flux method of Bott (1998), page 119 of
-  !> Suzuki (2004)), sequential over the pairs of bins. The charge of the lightning component is optional.
+  !> the species that take part in the collision-coagulation at a grid point (bit myu-1 of iflg: the total mass
+  !> of species myu exceeds cldmin) and the column of the table of the species after a collision (ifrsl): 1 below
+  !> tcrit, otherwise 2
+  subroutine coll_species( &
+       temp, &
+       gc,   &
+       ibnd, &
+       iflg  )
+    !$acc routine seq
+    implicit none
+
+    real(RP), intent(in)  :: temp          ! Temperature       [K]
+    real(RP), intent(in)  :: gc(nbin,nspc) ! Mass size distribution function of hydrometeor
+    integer,  intent(out) :: ibnd
+    integer,  intent(out) :: iflg
+
+    real(RP) :: csum
+    integer  :: myu, n
+    !---------------------------------------------------------------------------
+
+    !--- judgement of particle existence
+    iflg = 0
+    do myu = 1, nspc
+       csum = 0.0_RP
+       do n = 1, nbin
+          csum = csum + gc( n,myu )*dxmic
+       enddo
+       if ( csum > cldmin ) iflg = ibset( iflg, myu-1 )
+    enddo
+
+    if ( temp < tcrit ) then
+       ibnd = 1
+    else
+       ibnd = 2
+    endif
+
+    return
+  end subroutine coll_species
+
+  !-----------------------------------------------------------------------------
+  !> collision-coagulation at a grid point (flux method of Bott (1998), page 119 of Suzuki (2004)), sequential
+  !> over the pairs of the species of iflg and the pairs of their bins; the new particles go to the species
+  !> ifrsl( ibnd,small,large ) (see coll_species). The charge of the lightning component is optional.
   subroutine collcoag_point( &
        dtime,  &
+       ibnd,   &
+       iflg,   &
        gc,     &
        iexst,  &
        d0_crg, &
@@ -5701,15 +5608,17 @@ contains
     !$acc routine seq
     implicit none
 
-    real(DP), intent(in)    :: dtime       ! Time step interval
-    real(RP), intent(inout) :: gc(nbin)    ! Mass size distribution function of liquid water
-    integer,  intent(out)   :: iexst(nbin) ! (work)
+    real(DP), intent(in)    :: dtime            ! Time step interval
+    integer,  intent(in)    :: ibnd             ! the column of ifrsl
+    integer,  intent(in)    :: iflg             ! bit myu-1: species myu takes part
+    real(RP), intent(inout) :: gc(nbin,nspc)    ! Mass size distribution function of hydrometeor
+    integer,  intent(out)   :: iexst(nbin,nspc) ! (work)
     ! lightning component
     real(RP), intent(in),    optional :: d0_crg, v0_crg
     real(RP), intent(in),    optional :: dq
     real(RP), intent(in),    optional :: beta
-    real(RP), intent(inout), optional :: gcrg(nbin)
-    real(RP), intent(inout), optional :: crg_sep
+    real(RP), intent(inout), optional :: gcrg(nbin,nspc)
+    real(RP), intent(inout), optional :: crg_sep(nspc)
 
     integer :: i, j, k, l
     real(RP) :: xi, xj, xnew, dmpi, dmpj, frci, frcj
@@ -5718,111 +5627,120 @@ contains
     real(RP) :: acoef( 0:ldeg )
     real(RP), parameter :: dmpmin = 1.E-01_RP
     real(RP) :: suri, surj
-    real(RP) :: csum
     logical  :: lt
-    integer  :: n
-
+    integer  :: myu, n, irsl, ilrg, isml
     !--- for non-inducting charge separation
     real(RP) :: drhoi, drhoj, drhok, alpha, dgenei, dgenej
     !---------------------------------------------------------------------------
 
     lt = present( gcrg )
 
-    !--- judgement of particle existence
-    csum = 0.0_RP
+    do myu = 1, nspc
     do n = 1, nbin
-       csum = csum + gc( n )*dxmic
-    enddo
-    if ( .not. ( csum > cldmin ) ) return
-
-    do n = 1, nbin
-       if ( gc( n ) > cldmin ) then
-          iexst( n ) = 1
+       if ( gc( n,myu ) > cldmin ) then
+          iexst( n,myu ) = 1
        else
-          iexst( n ) = 0
+          iexst( n,myu ) = 0
        endif
     enddo
+    enddo
 
-    do i = 1, nbin-1  ! small
-       if ( iexst( i ) == 0 ) cycle
-       do j = i+1, nbin  ! large
-          if ( iexst( j ) == 0 ) cycle
-          k = kindx( i,j )
-          xi = expxctr( i )
-          xj = expxctr( j )
-          xnew = log( xi+xj )
-          dmpi = ck( il,il,i,j )*gc( j )/xj*dxmic*dtime   ! dg_{i}/dt*dt in page 119 of Suzuki (2004)
-          dmpj = ck( il,il,i,j )*gc( i )/xi*dxmic*dtime   ! dg_{j}/dt*dt in page 119 of Suzuki (2004)
-          if ( dmpi <= dmpmin ) then
-             frci = gc( i )*dmpi                               ! Dg_{i} in page 119 of Suzuki (2004)
-          else
-             frci = gc( i )*( 1.0_RP-exp( -dmpi ) )            ! Dg_{i} in page 119 of Suzuki (2004)
-          endif
-          if ( dmpj <= dmpmin ) then
-             frcj = gc( j )*dmpj                               ! Dg_{j} in page 119 of Suzuki (2004)
-          else
-             frcj = gc( j )*( 1.0_RP-exp( -dmpj ) )            ! Dg_{j} in page 119 of Suzuki (2004)
-          endif
-          gprime = frci+frcj
-          if ( gprime > 0.0_RP .AND. k < nbin ) then
-             suri = gc( i )
-             surj = gc( j )
-             gc( i ) = max( gc( i )-frci, 0.0_RP )
-             gc( j ) = max( gc( j )-frcj, 0.0_RP )
-             frci = suri - gc( i )
-             frcj = surj - gc( j )
-             gprime = frci+frcj                                       ! g' in page 119 of Suzuki (2004)
+    do isml = 1, nspc
+       if ( .not. btest( iflg, isml-1 ) ) cycle
+       do ilrg = 1, nspc
+          if ( .not. btest( iflg, ilrg-1 ) ) cycle
+          !--- rule of interaction
+          irsl = ifrsl( ibnd,isml,ilrg )
 
-             if ( lt ) then
-                !--- charge transfer from two particles to generated large particle
-                drhoi = frci/suri*gcrg( i )
-                drhoj = frcj/surj*gcrg( j )
-                drhok = drhoi + drhoj
+          do i = 1, nbin-1  ! small
+             if ( iexst( i,isml ) == 0 ) cycle
+             do j = i+1, nbin  ! large
+                if ( iexst( j,ilrg ) == 0 ) cycle
 
-                !--- charge density generated by non-inductive charging
-                alpha = 5.0_RP * ( 2.0_RP*radc( i )/d0_crg )**2 &
-                               * abs( vt(il,j)-vt(il,i) )/v0_crg  ! alpha in eq. (12) of Mansell et al. (2005)
-                alpha = min( 10.0_RP, alpha )
-                dgenei = frci / xi * rcoll( il,il,i,j ) * ( -dq ) &
-                       * alpha * beta * flg_noninduct( il,il )           ! eq. (8) of Mansell et al. (2005)
-                dgenej = - dgenei
+                k = kindx( i,j )
+                xi = expxctr( i )
+                xj = expxctr( j )
+                xnew = log( xi+xj )
+                dmpi = ck( isml,ilrg,i,j )*gc( j,ilrg )/xj*dxmic*dtime   ! dg_{i}/dt*dt in page 119 of Suzuki (2004)
+                dmpj = ck( ilrg,isml,i,j )*gc( i,isml )/xi*dxmic*dtime   ! dg_{j}/dt*dt in page 119 of Suzuki (2004)
 
-                gcrg( i ) = gcrg( i ) + ( dgenei-drhoi )
-                gcrg( j ) = gcrg( j ) + ( dgenej-drhoj )
-                crg_sep = crg_sep + dgenei
-                crg_sep = crg_sep + dgenej
-             end if
-
-             gprimk = gc( k ) + gprime                                ! g'_{k} in page 119 of Suzuki (2004)
-             wgt = gprime / gprimk                                    ! w in page 119 of Suzuki (2004)
-             crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )       ! c_{k} in page 119 of Suzuki (2004)
-
-             acoef( 0 ) = -( gc( k+1 )-26.0_RP*gprimk+gc( k-1 ) )/24.0_RP ! a_{k,0} in page 119 of Suzuki (2004)
-             acoef( 1 ) =  ( gc( k+1 )-gc( k-1 ) ) *0.50_RP ! a_{k,1} in page 119 of Suzuki (2004)
-             acoef( 2 ) =  ( gc( k+1 )-2.0_RP*gprimk+gc( k-1 ) ) *0.50_RP ! a_{k,2} in page 119 of Suzuki (2004)
-
-             sum = 0.0_RP
-             do l = 0, ldeg
-                sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
-                     *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
-             enddo
-
-             flux = wgt*sum                                           ! f_{k+1/2} in page 119 of Suzuki (2004)
-             flux = min( max( flux,0.0_RP ),gprime )
-
-             gc( k ) = gprimk - flux                                  ! tilda{g_{k}} in page 119 of Suzuki (2004)
-             gc( k+1 ) = gc( k+1 ) + flux                             ! tilda{g_{k+1}} in page 119 of Suzuki (2004)
-
-             if ( lt ) then
-                !--- charge transfer from two particles to generated large particle
-                if( gprime /= 0.0_RP ) then
-                   gcrg( k )   = gcrg( k ) + drhok * ( gprime-flux )/gprime
-                   gcrg( k+1 ) = gcrg( k+1 ) + drhok * flux/gprime
+                if ( dmpi <= dmpmin ) then
+                   frci = gc( i,isml )*dmpi                               ! Dg_{i} in page 119 of Suzuki (2004)
+                else
+                   frci = gc( i,isml )*( 1.0_RP-exp( -dmpi ) )            ! Dg_{i} in page 119 of Suzuki (2004)
                 endif
-             end if
-          endif
-       enddo !large
-    enddo !small
+
+                if ( dmpj <= dmpmin ) then
+                   frcj = gc( j,ilrg )*dmpj                               ! Dg_{j} in page 119 of Suzuki (2004)
+                else
+                   frcj = gc( j,ilrg )*( 1.0_RP-exp( -dmpj ) )            ! Dg_{j} in page 119 of Suzuki (2004)
+                endif
+
+                gprime = frci+frcj
+
+                ! the losses are taken at most to zero (also from the larger bin when the new particles fall into it,
+                ! j = k); pairs that would grow beyond the largest bin do not collide
+                if ( gprime > 0.0_RP .AND. k < nbin ) then
+                   suri = gc( i,isml )
+                   surj = gc( j,ilrg )
+                   gc( i,isml ) = max( gc( i,isml )-frci, 0.0_RP )
+                   gc( j,ilrg ) = max( gc( j,ilrg )-frcj, 0.0_RP )
+                   frci = suri - gc( i,isml )
+                   frcj = surj - gc( j,ilrg )
+                   gprime = frci+frcj                                       ! g' in page 119 of Suzuki (2004)
+
+                   if ( lt ) then
+                      !--- charge transfer from two particles to generated large particle
+                      drhoi = frci/suri*gcrg( i,isml )
+                      drhoj = frcj/surj*gcrg( j,ilrg )
+                      drhok = drhoi + drhoj
+                      !--- charge density generated by non-inductive charging
+                      alpha = 5.0_RP * ( 2.0_RP*radc( i )/d0_crg )**2 &
+                                     * abs( vt(ilrg,j)-vt(isml,i) )/v0_crg  ! alpha in eq. (12) of Mansell et al. (2005)
+                      alpha = min( 10.0_RP, alpha )
+                      dgenei = frci / xi * rcoll( isml,ilrg,i,j ) * ( -dq ) &
+                             * alpha * beta * flg_noninduct( isml,ilrg )           ! eq. (8) of Mansell et al. (2005)
+                      dgenej = - dgenei
+                      gcrg( i,isml ) = gcrg( i,isml ) + ( dgenei-drhoi )
+                      gcrg( j,ilrg ) = gcrg( j,ilrg ) + ( dgenej-drhoj )
+                      crg_sep( isml ) = crg_sep( isml ) + dgenei
+                      crg_sep( ilrg ) = crg_sep( ilrg ) + dgenej
+                   end if
+
+                   gprimk = gc( k,irsl ) + gprime                           ! g'_{k} in page 119 of Suzuki (2004)
+                   wgt = gprime / gprimk                                    ! w in page 119 of Suzuki (2004)
+                   crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )       ! c_{k} in page 119 of Suzuki (2004)
+
+                   acoef( 0 ) = -( gc( k+1,irsl )-26.0_RP*gprimk+gc( k-1,irsl ) )/24.0_RP ! a_{k,0} in page 119 of Suzuki (2004)
+                   acoef( 1 ) =  ( gc( k+1,irsl )-gc( k-1,irsl ) ) *0.50_RP ! a_{k,1} in page 119 of Suzuki (2004)
+                   acoef( 2 ) =  ( gc( k+1,irsl )-2.0_RP*gprimk+gc( k-1,irsl ) ) *0.50_RP ! a_{k,2} in page 119 of Suzuki (2004)
+
+                   sum = 0.0_RP
+                   do l = 0, ldeg
+                      sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
+                           *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
+                   enddo
+
+                   flux = wgt*sum                                           ! f_{k+1/2} in page 119 of Suzuki (2004)
+                   flux = min( max( flux,0.0_RP ),gprime )
+
+                   gc( k,irsl ) = gprimk - flux                             ! tilda{g_{k}} in page 119 of Suzuki (2004)
+                   gc( k+1,irsl ) = gc( k+1,irsl ) + flux                   ! tilda{g_{k+1}} in page 119 of Suzuki (2004)
+
+                   if ( lt ) then
+                      !--- charge transfer from two particles to generated large particle
+                      if( gprime /= 0.0_RP ) then
+                         gcrg( k,irsl )   = gcrg( k,irsl ) + drhok * ( gprime-flux )/gprime
+                         gcrg( k+1,irsl ) = gcrg( k+1,irsl ) + drhok * flux/gprime
+                      endif
+                   end if
+                endif
+
+             enddo !large
+          enddo !small
+
+       enddo
+    enddo
 
     return
   end subroutine collcoag_point
@@ -6098,192 +6016,34 @@ contains
        temp,   &
        gc,     &
        dtime   )
-    use scale_random, only: &
-         RANDOM_uniform
     implicit none
 
     integer,  intent(in)    :: KA
     integer,  intent(in)    :: IA
     integer,  intent(in)    :: JA
-
     integer,  intent(in)    :: ijkmax
     real(RP), intent(in)    :: swgt
     real(RP), intent(in)    :: temp(ijkmax)           ! Temperature       [K]
     real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
     real(DP), intent(in)    :: dtime                  ! Time step interval
 
-    integer :: i, j, k, l
-    real(RP) :: xi, xj, xnew, dmpi, dmpj, frci, frcj
-    real(RP) :: gprime, gprimk, wgt, crn, sum, flux
-    integer, parameter :: ldeg = 2
-    real(RP), parameter :: dmpmin = 1.E-01_RP, cmin = 1.E-10_RP
-    real(RP) :: acoef( 0:ldeg )
-    !
-    !--- Y.sato added to use code6
-    integer :: nums( mbin ), numl( mbin )
-    real(RP), parameter :: gt = 1.0_RP
-    integer :: s, det
-    real(RP) :: nbinr, mbinr        ! use to weight
-!    real(RP) :: beta
-    real(RP) :: tmpi, tmpj, wpair
-
-    integer :: ibnd( ijkmax )
-    integer :: iflg( nspc,ijkmax )
-    integer :: iexst( nbin,nspc,ijkmax )
-    real(RP) :: csum( nspc,ijkmax )
-    integer :: ijk, nn, mm, pp, qq, myu, n, isml, ilrg, irsl
+    integer :: det  ( nspc,nspc ) ! the sets of the pairs of bins for the pairs of species
+    integer :: iexst( nbin,nspc ) ! work array of r_collcoag_point
+    integer :: ibnd, iflg
+    integer :: ijk
     !---------------------------------------------------------------------------
 
     call PROF_rapstart('_SBM_CollCoagR', 3)
 
-  iflg( :,: ) = 0
-  iexst( :,:,: ) = 0
-  csum( :,: ) = 0.0_RP
-  do ijk = 1, ijkmax
-     !--- judgement of particle existence
-     do n = 1, nbin
-       do isml = 1, nspc
-          csum( isml,ijk ) = csum( isml,ijk ) + gc( n,isml,ijk )*dxmic
-       enddo
-     enddo
-     do isml = 1, nspc
-        if ( csum( isml,ijk ) > cldmin ) iflg( isml,ijk ) = 1
-     enddo
-
-     if ( temp(ijk) < tcrit ) then
-        ibnd(ijk) = 1
-     else
-        ibnd(ijk) = 2
-     endif
-
-     do myu = 1, nspc
-     do n = 1, nbin
-       if ( gc( n,myu,ijk ) > cldmin ) then
-         iexst( n,myu,ijk ) = 1
-       endif
-     enddo
-     enddo
-
-  enddo
-
-!OCL PARALLEL
-  do ijk = 1, ijkmax
-    do isml = 1, nspc
-    do nn = 1, iflg( isml,ijk )
-
-    do ilrg = 1, nspc
-    do mm = 1, iflg( ilrg,ijk )
-      !--- rule of interaction
-      irsl = ifrsl( ibnd(ijk),isml,ilrg )
-
-      call RANDOM_uniform( rndm )
-      det = int( rndm(1,1,1)*IA*JA*KA + 1 )
-      nbinr = real( nbin )
-      mbinr = real( mbin )
-      nums( 1:mbin ) = bsml( det,1:mbin )
-      numl( 1:mbin ) = blrg( det,1:mbin )
-
-      do s = 1, mbin
-       i = nums( s )
-       j = numl( s )
-
-       do pp  = 1, iexst( i,isml,ijk )
-       do qq  = 1, iexst( j,ilrg,ijk )
-
-          k = kindx( i,j )
-          xi = expxctr( i )
-          xj = expxctr( j )
-          xnew = log( xi+xj )
-
-          dmpi = ck( isml,ilrg,i,j )*gc( j,ilrg,ijk )/xj*dxmic*dtime
-          dmpj = ck( ilrg,isml,i,j )*gc( i,isml,ijk )/xi*dxmic*dtime
-
-          if ( dmpi <= dmpmin ) then
-            frci = gc( i,isml,ijk )*dmpi
-          else
-            frci = gc( i,isml,ijk )*( 1.0_RP-exp( -dmpi ) )
-          endif
-
-          if ( dmpj <= dmpmin ) then
-            frcj = gc( j,ilrg,ijk )*dmpj
-          else
-            frcj = gc( j,ilrg,ijk )*( 1.0_RP-exp( -dmpj ) )
-          endif
-          tmpi = gc( i,isml,ijk )
-          tmpj = gc( j,ilrg,ijk )
-
-          ! the pair stands for swgt pairs of bins: its losses are taken swgt times, or fewer times for both bins where
-          ! that would take more than the mass of one of them (also of the larger bin when the new particles fall into it,
-          ! j = k); pairs that would grow beyond the largest bin do not collide, as in collcoag
-          wpair = swgt
-          if ( frci*swgt > gc( i,isml,ijk ) ) wpair = gc( i,isml,ijk )/frci
-          if ( frcj*swgt > gc( j,ilrg,ijk ) ) wpair = min( wpair, gc( j,ilrg,ijk )/frcj )
-          if ( k < nbin ) then
-             gc( i,isml,ijk ) = max( gc( i,isml,ijk )-frci*wpair, 0.0_RP )
-             gc( j,ilrg,ijk ) = max( gc( j,ilrg,ijk )-frcj*wpair, 0.0_RP )
-          endif
-
-          frci = tmpi - gc( i,isml,ijk )
-          frcj = tmpj - gc( j,ilrg,ijk )
-
-          gprime = frci+frcj
-
-          !-----------------------------------------------
-          !--- Exponential Flux Method (Bott, 2000, JAS)
-          !-----------------------------------------------
-      !    if ( gprime <= 0.0_RP ) cycle !large
-      !    if ( gprime > 0.0_RP .AND. k < nbin ) then
-      !    gprimk = gc( (irsl-1)*nbin+k ) + gprime
-      !
-      !    beta = log( gc( (irsl-1)*nbin+k+1 )/gprimk+1.E-60_RP )
-      !    crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
-      !
-      !    flux = ( gprime/beta )*( exp( beta*0.50_RP ) -exp( beta*( 0.50_RP-crn ) ) )
-      !    flux = min( gprimk ,gprime )
-      !
-      !    gc( (irsl-1)*nbin+k ) = gprimk - flux
-      !    gc( (irsl-1)*nbin+k+1 ) = gc( (irsl-1)*nbin+k+1 ) + flux
-      !    endif
-
-          !-----------------------------------------------
-          !--- Flux Method (Bott, 1998, JAS)
-          !-----------------------------------------------
-!          if ( gprime <= 0.0_RP ) cycle !large
-          if ( gprime > 0.0_RP .AND. k < nbin ) then
-
-            gprimk = gc( k,irsl,ijk ) + gprime
-            wgt = gprime / gprimk
-            crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
-
-            acoef( 0 ) = -( gc( k+1,irsl,ijk )-26.0_RP*gprimk+gc( k-1,irsl,ijk ) )/24.0_RP
-            acoef( 1 ) =  ( gc( k+1,irsl,ijk )-gc( k-1,irsl,ijk ) ) *0.5_RP
-            acoef( 2 ) =  ( gc( k+1,irsl,ijk )-2.0_RP*gprimk+gc( k-1,irsl,ijk ) ) *0.50_RP
-
-            sum = 0.0_RP
-            do l = 0, ldeg
-              sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
-                        *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
-            enddo
-
-            flux = wgt*sum
-            flux = min( max( flux,0.0_RP ),gprime )
-
-            gc( k,irsl,ijk ) = gprimk - flux
-            gc( k+1,irsl,ijk ) = gc( k+1,irsl,ijk ) + flux
-          endif
-
-       enddo
-       enddo
-
-      enddo ! bin
-    !
+    do ijk = 1, ijkmax
+       call coll_species( temp(ijk), gc(:,:,ijk), & ! [IN]
+                          ibnd, iflg              ) ! [OUT]
+       call r_collcoag_draw( KA, IA, JA, iflg, & ! [IN]
+                             det(:,:)          ) ! [OUT]
+       call r_collcoag_point( dtime, swgt, ibnd, iflg, det(:,:), & ! [IN]
+                              gc(:,:,ijk),                       & ! [INOUT]
+                              iexst(:,:)                         ) ! (work)
     enddo
-    enddo
-
-    enddo
-    enddo
-
-  enddo
 
     call PROF_rapend  ('_SBM_CollCoagR', 3)
 
@@ -6291,75 +6051,59 @@ contains
   end subroutine r_collcoag
 
   !-----------------------------------------------------------------------------
-  !> collision-coagulation of liquid water only (nspc = 1, collmain), one grid point at a time; the same
-  !> operations as r_collcoag, which treats all the species (collmainf)
-  subroutine r_collcoag_warm( &
+  !> the sets of the pairs of bins of the stochastic collision-coagulation at a grid point: one random set of
+  !> random_setup for each pair of the species of iflg, det( large,small ), drawn in the order of r_collcoag_point
+  subroutine r_collcoag_draw( &
        KA, IA, JA, &
-       ijkmax, &
-       swgt,   &
-       temp,   &
-       gc,     &
-       dtime   )
+       iflg,       &
+       det         )
     use scale_random, only: &
          RANDOM_uniform
     implicit none
 
-    integer,  intent(in)    :: KA
-    integer,  intent(in)    :: IA
-    integer,  intent(in)    :: JA
-    integer,  intent(in)    :: ijkmax
-    real(RP), intent(in)    :: swgt
-    real(RP), intent(in)    :: temp(ijkmax)           ! Temperature       [K]
-    real(RP), intent(inout) :: gc  (nbin,nspc,ijkmax) ! Mass size distribution function of hydrometeor
-    real(DP), intent(in)    :: dtime                  ! Time step interval
+    integer, intent(in)    :: KA
+    integer, intent(in)    :: IA
+    integer, intent(in)    :: JA
+    integer, intent(in)    :: iflg            ! bit myu-1: species myu takes part
+    integer, intent(inout) :: det(nspc,nspc)  ! the sets of the pairs of bins (only those of the pairs of iflg are set)
 
-    integer  :: iexst( nbin ) ! work array of r_collcoag_point
-    real(RP) :: csum
-    integer  :: det
-    integer  :: ijk, n
+    integer :: isml, ilrg
     !---------------------------------------------------------------------------
 
-    call PROF_rapstart('_SBM_CollCoagR', 3)
-
-    ! liquid water only (collmain, for the warm rain)
-    do ijk = 1, ijkmax
-       !--- judgement of particle existence
-       csum = 0.0_RP
-       do n = 1, nbin
-          csum = csum + gc( n,il,ijk )*dxmic
-       enddo
-       if ( csum > cldmin ) then
-          ! the set of the pairs of bins
+    do isml = 1, nspc
+       if ( .not. btest( iflg, isml-1 ) ) cycle
+       do ilrg = 1, nspc
+          if ( .not. btest( iflg, ilrg-1 ) ) cycle
           call RANDOM_uniform( rndm )
-          det = int( rndm(1,1,1)*IA*JA*KA + 1 )
-          call r_collcoag_point( dtime, swgt, det, & ! [IN]
-                                 gc(:,il,ijk),     & ! [INOUT]
-                                 iexst(:)          ) ! (work)
-       endif
+          det( ilrg,isml ) = int( rndm(1,1,1)*IA*JA*KA + 1 )
+       enddo
     enddo
 
-    call PROF_rapend  ('_SBM_CollCoagR', 3)
-
     return
-  end subroutine r_collcoag_warm
+  end subroutine r_collcoag_draw
 
   !-----------------------------------------------------------------------------
-  !> stochastic collision-coagulation of liquid water at a grid point: the pairs of bins of the set det of
-  !> random_setup, weighted by swgt (flux method of Bott (1998)), sequential over the pairs
+  !> stochastic collision-coagulation at a grid point: for each pair of the species of iflg, the pairs of bins of
+  !> the set det( large,small ) of random_setup, weighted by swgt (flux method of Bott (1998)), sequential over the
+  !> pairs; the new particles go to the species ifrsl( ibnd,small,large ) (see coll_species)
   subroutine r_collcoag_point( &
        dtime, &
        swgt,  &
+       ibnd,  &
+       iflg,  &
        det,   &
        gc,    &
        iexst  )
     !$acc routine seq
     implicit none
 
-    real(DP), intent(in)    :: dtime       ! Time step interval
+    real(DP), intent(in)    :: dtime            ! Time step interval
     real(RP), intent(in)    :: swgt
-    integer,  intent(in)    :: det         ! the set of the pairs of bins
-    real(RP), intent(inout) :: gc(nbin)    ! Mass size distribution function of liquid water
-    integer,  intent(out)   :: iexst(nbin) ! (work)
+    integer,  intent(in)    :: ibnd             ! the column of ifrsl
+    integer,  intent(in)    :: iflg             ! bit myu-1: species myu takes part
+    integer,  intent(in)    :: det(nspc,nspc)   ! the sets of the pairs of bins
+    real(RP), intent(inout) :: gc(nbin,nspc)    ! Mass size distribution function of hydrometeor
+    integer,  intent(out)   :: iexst(nbin,nspc) ! (work)
 
     integer :: i, j, k, l
     real(RP) :: xi, xj, xnew, dmpi, dmpj, frci, frcj
@@ -6368,88 +6112,102 @@ contains
     real(RP), parameter :: dmpmin = 1.E-01_RP
     real(RP) :: acoef( 0:ldeg )
     real(RP) :: tmpi, tmpj, wpair
-    integer :: s, n
+    integer :: s, myu, n, isml, ilrg, irsl
     !---------------------------------------------------------------------------
 
+    do myu = 1, nspc
     do n = 1, nbin
-       if ( gc( n ) > cldmin ) then
-          iexst( n ) = 1
+       if ( gc( n,myu ) > cldmin ) then
+          iexst( n,myu ) = 1
        else
-          iexst( n ) = 0
+          iexst( n,myu ) = 0
        endif
     enddo
+    enddo
 
-    do s = 1, mbin
-       i = bsml( det,s )
-       j = blrg( det,s )
-       if ( iexst( i ) == 0 .or. iexst( j ) == 0 ) cycle
-       k = kindx( i,j )
-       xi = expxctr( i )
-       xj = expxctr( j )
-       xnew = log( xi+xj )
-       dmpi = ck( il,il,i,j )*gc( j )/xj*dxmic*dtime
-       dmpj = ck( il,il,i,j )*gc( i )/xi*dxmic*dtime
-       if ( dmpi <= dmpmin ) then
-          frci = gc( i )*dmpi
-       else
-          frci = gc( i )*( 1.0_RP-exp( -dmpi ) )
-       endif
-       if ( dmpj <= dmpmin ) then
-          frcj = gc( j )*dmpj
-       else
-          frcj = gc( j )*( 1.0_RP-exp( -dmpj ) )
-       endif
-       tmpi = gc( i )
-       tmpj = gc( j )
-       ! the pair stands for swgt pairs of bins: its losses are taken swgt times, or fewer times for both bins where
-       ! that would take more than the mass of one of them (also of the larger bin when the new particles fall into it,
-       ! j = k); pairs that would grow beyond the largest bin do not collide, as in collcoag_point
-       wpair = swgt
-       if ( frci*swgt > gc( i ) ) wpair = gc( i )/frci
-       if ( frcj*swgt > gc( j ) ) wpair = min( wpair, gc( j )/frcj )
-       if ( k < nbin ) then
-          gc( i ) = max( gc( i )-frci*wpair, 0.0_RP )
-          gc( j ) = max( gc( j )-frcj*wpair, 0.0_RP )
-       endif
-       frci = tmpi - gc( i )
-       frcj = tmpj - gc( j )
-       gprime = frci+frcj
+    do isml = 1, nspc
+       if ( .not. btest( iflg, isml-1 ) ) cycle
+       do ilrg = 1, nspc
+          if ( .not. btest( iflg, ilrg-1 ) ) cycle
+          !--- rule of interaction
+          irsl = ifrsl( ibnd,isml,ilrg )
 
-       !--- Exponential Flux Method (Bott, 2000, JAS)
-   !    if ( gprime <= 0.0_RP ) cycle !large
-   !    if ( gprime > 0.0_RP .AND. k < nbin ) then
-   !    gprimk = gc( (irsl-1)*nbin+k ) + gprime
-   !    beta = log( gc( (irsl-1)*nbin+k+1 )/gprimk+1.E-60_RP )
-   !    crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
-   !    flux = ( gprime/beta )*( exp( beta*0.50_RP ) -exp( beta*( 0.50_RP-crn ) ) )
-   !    flux = min( gprimk ,gprime )
-   !    gc( (irsl-1)*nbin+k ) = gprimk - flux
-   !    gc( (irsl-1)*nbin+k+1 ) = gc( (irsl-1)*nbin+k+1 ) + flux
-   !    endif
+          do s = 1, mbin
+             i = bsml( det( ilrg,isml ),s )
+             j = blrg( det( ilrg,isml ),s )
+             if ( iexst( i,isml ) == 0 .or. iexst( j,ilrg ) == 0 ) cycle
 
-       !--- Flux Method (Bott, 1998, JAS)
-       if ( gprime > 0.0_RP .AND. k < nbin ) then
-          gprimk = gc( k ) + gprime
-          wgt = gprime / gprimk
-          crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
+             k = kindx( i,j )
+             xi = expxctr( i )
+             xj = expxctr( j )
+             xnew = log( xi+xj )
+             dmpi = ck( isml,ilrg,i,j )*gc( j,ilrg )/xj*dxmic*dtime
+             dmpj = ck( ilrg,isml,i,j )*gc( i,isml )/xi*dxmic*dtime
+             if ( dmpi <= dmpmin ) then
+                frci = gc( i,isml )*dmpi
+             else
+                frci = gc( i,isml )*( 1.0_RP-exp( -dmpi ) )
+             endif
+             if ( dmpj <= dmpmin ) then
+                frcj = gc( j,ilrg )*dmpj
+             else
+                frcj = gc( j,ilrg )*( 1.0_RP-exp( -dmpj ) )
+             endif
+             tmpi = gc( i,isml )
+             tmpj = gc( j,ilrg )
+             ! the pair stands for swgt pairs of bins: its losses are taken swgt times, or fewer times for both bins where
+             ! that would take more than the mass of one of them (also of the larger bin when the new particles fall into it,
+             ! j = k); pairs that would grow beyond the largest bin do not collide, as in collcoag_point
+             wpair = swgt
+             if ( frci*swgt > gc( i,isml ) ) wpair = gc( i,isml )/frci
+             if ( frcj*swgt > gc( j,ilrg ) ) wpair = min( wpair, gc( j,ilrg )/frcj )
+             if ( k < nbin ) then
+                gc( i,isml ) = max( gc( i,isml )-frci*wpair, 0.0_RP )
+                gc( j,ilrg ) = max( gc( j,ilrg )-frcj*wpair, 0.0_RP )
+             endif
+             frci = tmpi - gc( i,isml )
+             frcj = tmpj - gc( j,ilrg )
+             gprime = frci+frcj
 
-          acoef( 0 ) = -( gc( k+1 )-26.0_RP*gprimk+gc( k-1 ) )/24.0_RP
-          acoef( 1 ) =  ( gc( k+1 )-gc( k-1 ) ) *0.5_RP
-          acoef( 2 ) =  ( gc( k+1 )-2.0_RP*gprimk+gc( k-1 ) ) *0.50_RP
+             !--- Exponential Flux Method (Bott, 2000, JAS)
+         !    if ( gprime <= 0.0_RP ) cycle !large
+         !    if ( gprime > 0.0_RP .AND. k < nbin ) then
+         !    gprimk = gc( (irsl-1)*nbin+k ) + gprime
+         !    beta = log( gc( (irsl-1)*nbin+k+1 )/gprimk+1.E-60_RP )
+         !    crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
+         !    flux = ( gprime/beta )*( exp( beta*0.50_RP ) -exp( beta*( 0.50_RP-crn ) ) )
+         !    flux = min( gprimk ,gprime )
+         !    gc( (irsl-1)*nbin+k ) = gprimk - flux
+         !    gc( (irsl-1)*nbin+k+1 ) = gc( (irsl-1)*nbin+k+1 ) + flux
+         !    endif
 
-          sum = 0.0_RP
-          do l = 0, ldeg
-             sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
-                  *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
-          enddo
+             !--- Flux Method (Bott, 1998, JAS)
+             if ( gprime > 0.0_RP .AND. k < nbin ) then
+                gprimk = gc( k,irsl ) + gprime
+                wgt = gprime / gprimk
+                crn = ( xnew-xctr( k ) )/( xctr( k+1 )-xctr( k ) )
 
-          flux = wgt*sum
-          flux = min( max( flux,0.0_RP ),gprime )
+                acoef( 0 ) = -( gc( k+1,irsl )-26.0_RP*gprimk+gc( k-1,irsl ) )/24.0_RP
+                acoef( 1 ) =  ( gc( k+1,irsl )-gc( k-1,irsl ) ) *0.5_RP
+                acoef( 2 ) =  ( gc( k+1,irsl )-2.0_RP*gprimk+gc( k-1,irsl ) ) *0.50_RP
 
-          gc( k ) = gprimk - flux
-          gc( k+1 ) = gc( k+1 ) + flux
-       endif
-    enddo ! bin
+                sum = 0.0_RP
+                do l = 0, ldeg
+                   sum = sum + acoef( l )/( l+1 )/2.0_RP**( l+1 )   &
+                        *( 1.0_RP-( 1.0_RP-2.0_RP*crn )**( l+1 ) )
+                enddo
+
+                flux = wgt*sum
+                flux = min( max( flux,0.0_RP ),gprime )
+
+                gc( k,irsl ) = gprimk - flux
+                gc( k+1,irsl ) = gc( k+1,irsl ) + flux
+             endif
+
+          enddo ! bin
+
+       enddo
+    enddo
 
     return
   end subroutine r_collcoag_point

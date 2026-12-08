@@ -111,7 +111,6 @@ module scale_atmos_phy_tb_smg
 #ifdef SCALE_CUDA
   integer(c_intptr_t), private   :: cuda_stream  !< the OpenACC queue (see COMM_setup)
   integer,  private              :: cuda_nq = -1 !< advected tracers
-  integer,  private, parameter   :: CUDA_MAX_TRACERS = 64 !< advected tracers of the CUDA version (kMaxTracers)
   integer,  private, allocatable :: cuda_iq(:)
 
   interface
@@ -217,13 +216,6 @@ contains
        endif
        if ( RP /= 8 ) then
           LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'the CUDA version needs double precision'
-          call PRC_abort
-       endif
-       if ( count( TRACER_ADVC(1:QA) ) > CUDA_MAX_TRACERS ) then
-          LOG_ERROR("ATMOS_PHY_TB_smg_setup",*) 'the CUDA version handles up to ', CUDA_MAX_TRACERS, ' advected tracers (', &
-                                                 count( TRACER_ADVC(1:QA) ), ' registered); ', &
-                                                 'set ATMOS_PHY_TB_SMG_use_cuda = .false. and ', &
-                                                 'ATMOS_PHY_TB_SMG_check_cuda = .false. in PARAM_ATMOS_PHY_TB_SMG'
           call PRC_abort
        endif
     endif
