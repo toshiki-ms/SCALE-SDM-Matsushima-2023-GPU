@@ -1263,9 +1263,13 @@ contains
           do i = IS, IE
 
              FZ(1:KA) = REAL_FZ(1:KA,i,j)
-             do k = KS-1, KE+2
+             ! the levels of the sedimentation are KS-1 to KE+2 at most (with vertical neighbours); only heights and
+             ! faces within the column are read: FDZ up to KA-1 (KE+1 with KHALO = 2), RCDZ from level 2
+             do k = KS-1, min( KE+2, KA-1 )
                 FDZ(k) = REAL_CZ(k+1,i,j) - REAL_CZ(k  ,i,j)
                 RFDZ(k) = 1.0_RP / FDZ(k)
+             enddo
+             do k = max( KS-1, 2 ), min( KE+2, KA )
                 RCDZ(k) = 1.0_RP / ( REAL_FZ(k  ,i,j) - REAL_FZ(k-1,i,j) )
              enddo
 

@@ -665,6 +665,7 @@ contains
           vtermh(k) = ( CDZ(k) * vterm(k+1,iq) + CDZ(k+1) * vterm(k,iq) ) * rfdz2(k)
        enddo
        vtermh(KS-1) = vterm(KS,iq)
+       vtermh(KE  ) = vterm(KE,iq) ! used only for dvterm(KE)
 
        do k = KS, KE
           dvterm(k) = vtermh(k) - vtermh(k-1)
