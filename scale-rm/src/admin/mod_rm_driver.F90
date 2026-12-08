@@ -703,7 +703,7 @@ contains
        endif
     else
        call check( 'ATMOS_DYN_TYPE',    ATMOS_DYN_TYPE,    'HEVE FVM-HEVE '//none )
-       call check( 'ATMOS_PHY_MP_TYPE', ATMOS_PHY_MP_TYPE, 'SDM KESSLER '//none )
+       call check( 'ATMOS_PHY_MP_TYPE', ATMOS_PHY_MP_TYPE, 'SDM KESSLER SN14 '//none )
        call check( 'ATMOS_PHY_TB_TYPE', ATMOS_PHY_TB_TYPE, 'SMAGORINSKY '//none )
        call check( 'ATMOS_PHY_RD_TYPE', ATMOS_PHY_RD_TYPE, none )
        call check( 'ATMOS_PHY_SF_TYPE', ATMOS_PHY_SF_TYPE, none )

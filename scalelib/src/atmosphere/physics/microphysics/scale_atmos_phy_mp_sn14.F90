@@ -97,6 +97,7 @@ module scale_atmos_phy_mp_sn14
   public :: ATMOS_PHY_MP_sn14_finalize
   public :: ATMOS_PHY_MP_sn14_tendency
   public :: ATMOS_PHY_MP_sn14_terminal_velocity
+  public :: ATMOS_PHY_MP_sn14_terminal_velocity_work
   public :: ATMOS_PHY_MP_sn14_effective_radius
   public :: ATMOS_PHY_MP_sn14_cloud_fraction
   public :: ATMOS_PHY_MP_sn14_qtrc2qhyd
@@ -693,6 +694,52 @@ module scale_atmos_phy_mp_sn14
   real(RP), private, save :: temc_lim_diff = -80.0_RP ! HP76
   !                                          -40.0_RP ! PK97
 
+  ! ATMOS_PHY_MP_sn14_tendency in CUDA C++ (scale_atmos_phy_mp_sn14_cuda.cu) on the GPU
+#ifdef SCALE_CUDA
+  logical,  private :: ATMOS_PHY_MP_SN14_use_cuda   = .true.  !< use the CUDA version
+#else
+  logical,  private :: ATMOS_PHY_MP_SN14_use_cuda   = .false.
+#endif
+  logical,  private :: ATMOS_PHY_MP_SN14_check_cuda = .false. !< compute every call with both versions and log the differences
+#ifdef SCALE_CUDA
+  integer,  private              :: cuda_ncheck = 0
+  integer,  private, parameter   :: NCHK = 15                ! RHOQ_t(QA_MP), RHOE_t, CPtot_t, CVtot_t, EVAPORATE
+  real(RP), private, allocatable :: chk(:,:,:,:)             ! the outputs of the CUDA version in check mode
+
+  interface
+     subroutine atmos_phy_mp_sn14_cuda_c( &
+          ipar, nipar, rpar, nrpar, stream,                          &
+          DENS, W, QTRC, PRES, TEMP, QDRY, CPtot, CVtot, CCN, CZ,    &
+          RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, w3d ) bind(C, name="atmos_phy_mp_sn14_cuda")
+       use iso_c_binding, only: c_int, c_double, c_intptr_t
+       integer(c_int),      intent(in) :: ipar(*)
+       integer(c_int),      value      :: nipar
+       real(c_double),      intent(in) :: rpar(*)
+       integer(c_int),      value      :: nrpar
+       integer(c_intptr_t), value      :: stream
+       real(c_double),      intent(in) :: DENS(*), W(*), QTRC(*), PRES(*), TEMP(*), QDRY(*)
+       real(c_double),      intent(in) :: CPtot(*), CVtot(*), CCN(*), CZ(*)
+       real(c_double)                  :: RHOQ_t(*), RHOE_t(*), CPtot_t(*), CVtot_t(*), EVAPORATE(*), w3d(*)
+     end subroutine atmos_phy_mp_sn14_cuda_c
+  end interface
+#endif
+
+  ! module variables used in the column routines on the GPU
+  !$acc declare create(a_m, a_rea, a_rea2, ah_vent0, ah_vent1, alpha, b_m, b_rea, b_rea2, beta_v, &
+  !$acc                beta_vn, bh_vent0, bh_vent1, bm_m92, c_ccn, c_ccn_max, c_in, cap, cfill_i, &
+  !$acc                cfill_s, coef_a, coef_d, coef_deplc, coef_lambda, coef_m2, coef_r2, coef_re, coef_rea2, &
+  !$acc                dc0, dc1, delta_ab0, delta_ab1, delta_b0, delta_b1, dg0, di0, di_cri, ds0, e_gg, &
+  !$acc                e_gi, e_gm, e_gr, e_gs, e_ii, e_im, e_ir, e_si, e_sm, e_sr, e_ss, fac_cndc, &
+  !$acc                gamma_v, gm, i_iconv2g, i_sconv2g, in_max, inucl_w, kappa, lgm, log_a_m, &
+  !$acc                log_alpha_v, log_coef_dave_l, log_coef_dave_n, log_coef_vt0, log_coef_vt1, &
+  !$acc                log_d0_li, log_d0_ni, mp_couple_aerosol, mp_doautoconversion, mp_ssw_lim, mu, &
+  !$acc                nm_m92, ntmax_phase_change, nu, nucl_twomey, opt_collection_bin, &
+  !$acc                opt_fix_taucnd_c, opt_nucleation_ice_hom, opt_stick_c12, opt_stick_co86, &
+  !$acc                opt_stick_ks96, opt_stick_rhh57, opt_stick_rhks96, qke_min, rho_g, sigma_c, &
+  !$acc                sigma_g, sigma_i, sigma_r, sigma_s, so22_het, tem_ccn_low, &
+  !$acc                tem_min_estick, temc_lim_diff, theta_ab0, theta_ab1, theta_b0, theta_b1, xc_ccn, &
+  !$acc                xc_cr, xi_ccn, HIST_idx, nc_uplim_d, w3d)
+
 
 
   !-----------------------------------------------------------------------------
@@ -713,9 +760,11 @@ contains
     integer, intent(in) :: JA
 
     namelist / PARAM_ATMOS_PHY_MP_SN14 / &
-       MP_doautoconversion, &
-       MP_ssw_lim,          &
-       MP_couple_aerosol
+       MP_doautoconversion,        &
+       MP_ssw_lim,                 &
+       MP_couple_aerosol,          &
+       ATMOS_PHY_MP_SN14_use_cuda, &
+       ATMOS_PHY_MP_SN14_check_cuda
 
     integer :: ip
     integer :: ierr
@@ -738,8 +787,29 @@ contains
 
     call mp_sn14_init
 
+#ifdef SCALE_CUDA
+    if ( ATMOS_PHY_MP_SN14_use_cuda .or. ATMOS_PHY_MP_SN14_check_cuda ) then
+       if ( RP /= 8 ) then
+          LOG_ERROR("ATMOS_PHY_MP_sn14_setup",*) 'the CUDA version needs double precision'
+          call PRC_abort
+       endif
+       if ( opt_collection_bin .or. so22_het .or. opt_nucleation_ice_hom ) then
+          LOG_ERROR("ATMOS_PHY_MP_sn14_setup",*) 'opt_collection_bin, so22_het and opt_nucleation_ice_hom have no CUDA version;', &
+                                                  ' set ATMOS_PHY_MP_SN14_use_cuda = .false. and', &
+                                                  ' ATMOS_PHY_MP_SN14_check_cuda = .false. to use them'
+          call PRC_abort
+       endif
+    endif
+#else
+    if ( ATMOS_PHY_MP_SN14_use_cuda .or. ATMOS_PHY_MP_SN14_check_cuda ) then
+       LOG_ERROR("ATMOS_PHY_MP_sn14_setup",*) 'ATMOS_PHY_MP_SN14_use_cuda and ATMOS_PHY_MP_SN14_check_cuda need the CUDA build (SCALE_ENABLE_CUDA=T)'
+       call PRC_abort
+    endif
+#endif
+
     allocate(nc_uplim_d(1,IA,JA))
     nc_uplim_d(:,:,:) = 150.E6_RP
+    !$acc update device(nc_uplim_d)
 
     HIST_max = 0
     HIST_idx(:) = -1
@@ -753,6 +823,7 @@ contains
     enddo
     allocate( w3d(KA,IA,JA,HIST_max) )
     w3d(:,:,:,:) = 0.0_RP
+    !$acc update device(HIST_idx, w3d)
 
     return
   end subroutine ATMOS_PHY_MP_sn14_setup
@@ -761,7 +832,20 @@ contains
   !> finalize
   subroutine ATMOS_PHY_MP_sn14_finalize
 
+    !$acc wait
+
     deallocate(nc_uplim_d)
+
+    if ( allocated(w3d) ) then
+       deallocate( w3d )
+    end if
+
+#ifdef SCALE_CUDA
+    if ( allocated(chk) ) then
+       !$acc exit data delete(chk)
+       deallocate( chk )
+    end if
+#endif
 
     return
   end subroutine ATMOS_PHY_MP_sn14_finalize
@@ -796,6 +880,10 @@ contains
        QTRC_crg, &
        QSPLT_in, Sarea, &
        RHOQcrg_t      )
+#ifdef SCALE_CUDA
+    use scale_prc, only: &
+       PRC_abort
+#endif
     implicit none
 
     integer, intent(in) :: KA, KS, KE
@@ -830,6 +918,8 @@ contains
     real(RP), intent(out), optional :: QSPLT_in(KA,IA,JA,3)
     real(RP), intent(out), optional :: Sarea(KA,IA,JA,HYDRO_MAX)
     real(RP), intent(out), optional :: RHOQcrg_t(KA,IA,JA,HYDRO_MAX)
+
+    logical :: use_cuda_ !> the CUDA version computes the tendencies
     !---------------------------------------------------------------------------
 
     LOG_PROGRESS(*) 'atmosphere / physics / microphysics / SN14'
@@ -838,7 +928,32 @@ contains
     call fipp_start()
 #endif
 
+    use_cuda_ = .false.
+#ifdef SCALE_CUDA
+    if ( ATMOS_PHY_MP_SN14_use_cuda .or. ATMOS_PHY_MP_SN14_check_cuda ) then
+       if ( present(flg_lt) ) then
+          if ( flg_lt ) then
+             LOG_ERROR("ATMOS_PHY_MP_sn14_tendency",*) 'the lightning component has no CUDA version;', &
+                                                        ' set ATMOS_PHY_MP_SN14_use_cuda = .false. and', &
+                                                        ' ATMOS_PHY_MP_SN14_check_cuda = .false. to use it'
+             call PRC_abort
+          end if
+       end if
+    end if
+    use_cuda_ = ATMOS_PHY_MP_SN14_use_cuda .and. .not. ATMOS_PHY_MP_SN14_check_cuda
+    if ( use_cuda_ ) then
+       call ATMOS_PHY_MP_sn14_tendency_cuda( &
+            KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+            DENS(:,:,:), W(:,:,:), QTRC(:,:,:,:), PRES(:,:,:), TEMP(:,:,:), & ! (in)
+            Qdry(:,:,:), CPtot(:,:,:), CVtot(:,:,:), CCN(:,:,:),            & ! (in)
+            real(dt,RP), cz(:,:,:), .true.,                                 & ! (in)
+            RHOQ_t(:,:,:,:), RHOE_t(:,:,:), CPtot_t(:,:,:), CVtot_t(:,:,:), & ! (out)
+            EVAPORATE(:,:,:)                                                ) ! (out)
+    end if
+#endif
+
     !##### MP Main #####
+    if ( .not. use_cuda_ ) & ! OpenACC or CPU version
     call MP_sn14 ( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        DENS(:,:,:), W(:,:,:), QTRC(:,:,:,:), PRES(:,:,:), TEMP(:,:,:), & ! (in)
@@ -850,12 +965,219 @@ contains
        QTRC_crg(:,:,:,:),                                              & ! (optional in)
        QSPLT_in(:,:,:,:), Sarea(:,:,:,:), RHOQcrg_t(:,:,:,:)           ) ! (optional out)
 
+#ifdef SCALE_CUDA
+    if ( ATMOS_PHY_MP_SN14_check_cuda ) then
+       call ATMOS_PHY_MP_sn14_check( &
+            KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+            DENS(:,:,:), W(:,:,:), QTRC(:,:,:,:), PRES(:,:,:), TEMP(:,:,:), & ! (in)
+            Qdry(:,:,:), CPtot(:,:,:), CVtot(:,:,:), CCN(:,:,:),            & ! (in)
+            real(dt,RP), cz(:,:,:),                                         & ! (in)
+            RHOQ_t(:,:,:,:), RHOE_t(:,:,:), CPtot_t(:,:,:), CVtot_t(:,:,:), & ! (in)
+            EVAPORATE(:,:,:)                                                ) ! (in)
+    end if
+#endif
+
 #ifdef PROFILE_FIPP
     call fipp_stop()
 #endif
 
     return
   end subroutine ATMOS_PHY_MP_sn14_tendency
+
+#ifdef SCALE_CUDA
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_MP_sn14_tendency in CUDA C++ (scale_atmos_phy_mp_sn14_cuda.cu), launched on the OpenACC
+  !> queue without waiting. The arguments must be on the device. With do_hist, the individual terms
+  !> requested in the history are put as in mp_sn14.
+  subroutine ATMOS_PHY_MP_sn14_tendency_cuda( &
+       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+       DENS, W, QTRC, PRES, TEMP, Qdry, CPtot, CVtot, CCN, dt, cz, do_hist, &
+       RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE                         )
+    use openacc, only: &
+       acc_get_cuda_stream, &
+       acc_async_noval
+    use scale_const, only: &
+       EPSvap => CONST_EPSvap
+    use scale_atmos_saturation, only: &
+       ATMOS_SATURATION_get_psat_param
+    use scale_atmos_hydrometeor, only: &
+       CP_VAPOR, &
+       CP_WATER, &
+       CP_ICE,   &
+       CV_VAPOR, &
+       CV_WATER, &
+       CV_ICE,   &
+       ATMOS_HYDROMETEOR_get_emask
+    use scale_file_history, only: &
+       FILE_HISTORY_query, &
+       FILE_HISTORY_put
+    implicit none
+    integer,  intent(in)  :: KA, KS, KE, IA, IS, IE, JA, JS, JE
+    real(RP), intent(in)  :: DENS(KA,IA,JA), W(KA,IA,JA), QTRC(KA,IA,JA,QA_MP), PRES(KA,IA,JA), TEMP(KA,IA,JA)
+    real(RP), intent(in)  :: Qdry(KA,IA,JA), CPtot(KA,IA,JA), CVtot(KA,IA,JA), CCN(KA,IA,JA)
+    real(RP), intent(in)  :: dt
+    real(RP), intent(in)  :: cz(KA,IA,JA)
+    logical,  intent(in)  :: do_hist
+    real(RP), intent(out) :: RHOQ_t(KA,IA,JA,QA_MP), RHOE_t(KA,IA,JA), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA)
+    real(RP), intent(out) :: EVAPORATE(KA,IA,JA)
+
+    integer, parameter :: NIPAR = 19 + w_nmax
+    integer, parameter :: NRPAR = 1 + 15*HYDRO_MAX + 6*HYDRO_MAX*2 + 4*HYDRO_MAX*HYDRO_MAX + 14 + 10 + 11 + 7 + 20 + 7 + 5
+    integer  :: ipar(NIPAR)
+    real(RP) :: rpar(NRPAR)
+    real(RP) :: psat_par(7)
+    logical  :: HIST_sw(w_nmax)
+    integer  :: hist(w_nmax)
+    integer  :: exp_limit
+    integer  :: ip
+    !---------------------------------------------------------------------------
+
+#if defined(NVIDIA) || defined(SX)
+    exp_limit = 1 ! exp limiter of freezing_water
+#else
+    exp_limit = 0
+#endif
+    HIST_sw(:) = .false.
+    hist(:) = 0
+    if ( do_hist ) then
+       do ip = 1, w_nmax
+          call FILE_HISTORY_query( HIST_id(ip), HIST_sw(ip) )
+          if ( HIST_sw(ip) ) hist(ip) = HIST_idx(ip)
+       end do
+    end if
+    call ATMOS_SATURATION_get_psat_param( psat_par )
+
+    ipar = (/ KA, KS, KE, IA, IS, IE, JA, JS, JE,                                                       &
+              merge(1, 0, MP_doautoconversion), merge(1, 0, MP_couple_aerosol), merge(1, 0, nucl_twomey), &
+              merge(1, 0, inucl_w), merge(1, 0, opt_stick_KS96), merge(1, 0, opt_stick_CO86),            &
+              merge(1, 0, opt_fix_taucnd_c), exp_limit, i_iconv2g, i_sconv2g, hist(:)                    /)
+    rpar = (/ dt,                                                                                       &
+              a_m(:), b_m(:), coef_d(:), gamma_v(:), a_rea(:), b_rea(:), cap(:), coef_m2(:),            &
+              coef_lambda(:), mu(:), nu(:), delta_b0(:), delta_b1(:), theta_b0(:), theta_b1(:),         &
+              log_alpha_v(:,:), beta_v(:,:), ah_vent0(:,:), ah_vent1(:,:), bh_vent0(:,:), bh_vent1(:,:), &
+              delta_ab0(:,:), delta_ab1(:,:), theta_ab0(:,:), theta_ab1(:,:),                           &
+              MP_ssw_lim, c_ccn, c_ccn_max, kappa, xc_ccn, xi_ccn, nm_M92, bm_M92, c_in, in_max, qke_min, &
+              tem_ccn_low, coef_deplc, fac_cndc,                                                        &
+              dc0, dc1, di0, ds0, dg0, sigma_c, sigma_r, sigma_i, sigma_s, sigma_g,                     &
+              E_im, E_sm, E_gm, E_ir, E_sr, E_gr, E_ii, E_si, E_ss, E_gs, E_gg,                         &
+              rho_g, cfill_i, cfill_s, di_cri, xc_cr, alpha, lgm,                                       &
+              GRAV, PI, Rdry, Rvap, CPvap, CVvap, CL, CI, LHV00, LHF00, LHV0, LHF0, LHS0, PSAT0, EMELT,  &
+              DWATR, T00, P00, SMALL, EPSvap,                                                           &
+              CP_VAPOR, CP_WATER, CP_ICE, CV_VAPOR, CV_WATER, CV_ICE, ATMOS_HYDROMETEOR_get_emask(),    &
+              psat_par(3:7)                                                                             /)
+
+    !$acc host_data use_device(DENS, W, QTRC, PRES, TEMP, Qdry, CPtot, CVtot, CCN, cz, &
+    !$acc     RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, w3d)
+    call atmos_phy_mp_sn14_cuda_c( ipar, NIPAR, rpar, NRPAR, acc_get_cuda_stream(acc_async_noval), &
+                                   DENS, W, QTRC, PRES, TEMP, Qdry, CPtot, CVtot, CCN, cz,         &
+                                   RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE, w3d               )
+    !$acc end host_data
+
+    do ip = 1, w_nmax
+       if ( HIST_sw(ip) ) call FILE_HISTORY_put( HIST_id(ip), w3d(:,:,:,HIST_idx(ip)) )
+    enddo
+
+    return
+  end subroutine ATMOS_PHY_MP_sn14_tendency_cuda
+
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_MP_sn14_check: compute the tendencies again with the CUDA version and log the largest
+  !> differences to the OpenACC version over the computed points (relative to the largest value of
+  !> each field)
+  subroutine ATMOS_PHY_MP_sn14_check( &
+       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+       DENS, W, QTRC, PRES, TEMP, Qdry, CPtot, CVtot, CCN, dt, cz, &
+       RHOQ_t, RHOE_t, CPtot_t, CVtot_t, EVAPORATE                 )
+    implicit none
+    integer,  intent(in) :: KA, KS, KE, IA, IS, IE, JA, JS, JE
+    real(RP), intent(in) :: DENS(KA,IA,JA), W(KA,IA,JA), QTRC(KA,IA,JA,QA_MP), PRES(KA,IA,JA), TEMP(KA,IA,JA)
+    real(RP), intent(in) :: Qdry(KA,IA,JA), CPtot(KA,IA,JA), CVtot(KA,IA,JA), CCN(KA,IA,JA)
+    real(RP), intent(in) :: dt
+    real(RP), intent(in) :: cz(KA,IA,JA)
+    real(RP), intent(in) :: RHOQ_t(KA,IA,JA,QA_MP), RHOE_t(KA,IA,JA), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA)
+    real(RP), intent(in) :: EVAPORATE(KA,IA,JA)
+
+    character(len=*), parameter :: names = 'RHOQ_t(QV QC QR QI QS QG NC NR NI NS NG) RHOE_t CPtot_t CVtot_t EVAPORATE'
+    real(RP) :: d(NCHK), a(NCHK)
+    integer  :: nbad(NCHK)
+    integer  :: n
+    !---------------------------------------------------------------------------
+
+    if ( .not. allocated(chk) ) then
+       allocate( chk(KA,IA,JA,NCHK) )
+       !$acc enter data create(chk)
+    end if
+
+    call ATMOS_PHY_MP_sn14_tendency_cuda( &
+         KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+         DENS, W, QTRC, PRES, TEMP, Qdry, CPtot, CVtot, CCN, dt, cz, .false.,       &
+         chk(:,:,:,1:QA_MP), chk(:,:,:,QA_MP+1), chk(:,:,:,QA_MP+2), chk(:,:,:,QA_MP+3), &
+         chk(:,:,:,QA_MP+4)                                                          )
+    !$acc wait
+
+    do n = 1, QA_MP
+       call check_maxdiff( KA, KS, KE, IA, IS, IE, JA, JS, JE, chk(:,:,:,n), RHOQ_t(:,:,:,n), d(n), a(n), nbad(n) )
+    end do
+    call check_maxdiff( KA, KS, KE, IA, IS, IE, JA, JS, JE, chk(:,:,:,QA_MP+1), RHOE_t,    d(QA_MP+1), a(QA_MP+1), nbad(QA_MP+1) )
+    call check_maxdiff( KA, KS, KE, IA, IS, IE, JA, JS, JE, chk(:,:,:,QA_MP+2), CPtot_t,   d(QA_MP+2), a(QA_MP+2), nbad(QA_MP+2) )
+    call check_maxdiff( KA, KS, KE, IA, IS, IE, JA, JS, JE, chk(:,:,:,QA_MP+3), CVtot_t,   d(QA_MP+3), a(QA_MP+3), nbad(QA_MP+3) )
+    call check_maxdiff( KA, KS, KE, IA, IS, IE, JA, JS, JE, chk(:,:,:,QA_MP+4), EVAPORATE, d(QA_MP+4), a(QA_MP+4), nbad(QA_MP+4) )
+
+    cuda_ncheck = cuda_ncheck + 1
+    if ( cuda_ncheck <= 12 .or. mod(cuda_ncheck, 100) == 0 ) then
+       LOG_INFO("ATMOS_PHY_MP_sn14_check",'(a,i8,a,a,a,15es10.2)') 'call', cuda_ncheck, &
+          ' max|CUDA-OpenACC|/max|OpenACC| ', names, ':', ( d(n) / max(a(n), tiny(a(n))), n = 1, NCHK )
+    endif
+    ! points whose difference is not finite (NaN or infinity in either version) at every call
+    if ( any( nbad(:) > 0 ) ) then
+       LOG_WARN("ATMOS_PHY_MP_sn14_check",'(a,i8,a,a,a,15i8)') 'call', cuda_ncheck, &
+          ' points with a non-finite difference ', names, ':', nbad(:)
+    endif
+
+    return
+  end subroutine ATMOS_PHY_MP_sn14_check
+
+  !-----------------------------------------------------------------------------
+  !> largest difference d = max|x - ref| and largest value a = max|ref| over the computed points;
+  !> nbad: number of points whose difference is not finite (they are left out of d and a)
+  subroutine check_maxdiff( &
+       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+       x, ref, d, a, nbad                  )
+    implicit none
+    integer,  intent(in)  :: KA, KS, KE, IA, IS, IE, JA, JS, JE
+    real(RP), intent(in)  :: x(KA,IA,JA), ref(KA,IA,JA)
+    real(RP), intent(out) :: d, a
+    integer,  intent(out) :: nbad
+
+    real(RP) :: d_, a_, diff
+    integer  :: nbad_
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    d_ = 0.0_RP
+    a_ = 0.0_RP
+    nbad_ = 0
+    !$acc parallel loop collapse(3) default(present) private(diff) reduction(max:d_,a_) reduction(+:nbad_)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       diff = abs( x(k,i,j) - ref(k,i,j) )
+       if ( diff <= huge(diff) ) then ! false for NaN and infinity
+          d_ = max( d_, diff )
+          a_ = max( a_, abs( ref(k,i,j) ) )
+       else
+          nbad_ = nbad_ + 1
+       end if
+    enddo
+    enddo
+    enddo
+    d = d_
+    a = a_
+    nbad = nbad_
+
+    return
+  end subroutine check_maxdiff
+#endif
 
   !-----------------------------------------------------------------------------
   !> ATMOS_PHY_MP_sn14_cloud_fraction
@@ -865,7 +1187,8 @@ contains
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        QTRC,           &
        mask_criterion, &
-       cldfrac         )
+       cldfrac,        &
+       device          )
     implicit none
     integer, intent(in) :: KA, KS, KE
     integer, intent(in) :: IA, IS, IE
@@ -876,12 +1199,19 @@ contains
 
     real(RP), intent(out) :: cldfrac(KA,IA,JA)
 
+    logical,  intent(in), optional :: device ! on the GPU: the arguments are present there (OpenACC builds)
+
+    logical  :: dev
     real(RP) :: qhydro
     integer  :: k, i, j, iq
     !---------------------------------------------------------------------------
 
+    dev = .false.
+    if ( present(device) ) dev = device
+
     !$omp parallel do &
     !$omp private(qhydro)
+    !$acc parallel loop collapse(3) async default(present) if(dev)
     do j  = JS, JE
     do i  = IS, IE
     do k  = KS, KE
@@ -903,7 +1233,8 @@ contains
   subroutine ATMOS_PHY_MP_sn14_effective_radius( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        DENS0, TEMP0, QTRC0, &
-       Re                   )
+       Re,                  &
+       device               )
     use scale_atmos_hydrometeor, only: &
        N_HYD, &
        I_HC,  &
@@ -922,6 +1253,8 @@ contains
     real(RP), intent(in)  :: QTRC0(KA,IA,JA,I_QC:I_NG)     ! tracer mass concentration [kg/kg]
 
     real(RP), intent(out) :: Re   (KA,IA,JA,N_HYD) ! effective radius          [cm]
+
+    logical,  intent(in), optional :: device ! on the GPU: the arguments are present there (OpenACC builds)
 
     ! mass concentration[kg/m3] and mean particle mass[kg]
     real(RP) :: xc(KA)
@@ -946,16 +1279,23 @@ contains
     real(RP), parameter :: um2cm = 100.0_RP
 
     real(RP) :: limitsw, zerosw
+    logical :: dev
     integer :: k, i, j
     !---------------------------------------------------------------------------
+
+    dev = .false.
+    if ( present(device) ) dev = device
 
     !$omp parallel do &
     !$omp private(xc,xr,xi,xs,xg,dc_ave,dr_ave,rc,rr,ri2m,ri3m,rs2m,rs3m,rg2m,rg3m, &
     !$omp         limitsw,zerosw)
+    !$acc parallel loop collapse(2) gang async default(present) if(dev) &
+    !$acc private(xc,xr,xi,xs,xg,dc_ave,dr_ave,ri2m,ri3m,rs2m,rs3m,rg2m,rg3m)
     do j  = JS, JE
     do i  = IS, IE
 
        ! mean particle mass[kg]
+       !$acc loop vector
        do k  = KS, KE
           xc(k) = min( xc_max, max( xc_min, DENS0(k,i,j)*QTRC0(k,i,j,I_QC)/(QTRC0(k,i,j,I_NC)+nc_min) ) )
           xr(k) = min( xr_max, max( xr_min, DENS0(k,i,j)*QTRC0(k,i,j,I_QR)/(QTRC0(k,i,j,I_NR)+nr_min) ) )
@@ -965,12 +1305,14 @@ contains
        enddo
 
        ! diameter of average mass : SB06 eq.(32)
+       !$acc loop vector
        do k = KS, KE
           dc_ave(k) = a_m(I_mp_QC) * xc(k)**b_m(I_mp_QC)
           dr_ave(k) = a_m(I_mp_QR) * xr(k)**b_m(I_mp_QR)
        enddo
 
        ! cloud effective radius
+       !$acc loop vector private(rc,limitsw)
        do k = KS, KE
           rc = 0.5_RP * dc_ave(k)
           limitsw = 0.5_RP + sign(0.5_RP, rc-rmin_re )
@@ -978,12 +1320,14 @@ contains
        enddo
 
        ! rain effective radius
+       !$acc loop vector private(rr,limitsw)
        do k = KS, KE
           rr = 0.5_RP * dr_ave(k)
           limitsw = 0.5_RP + sign(0.5_RP, rr-rmin_re )
           Re(k,i,j,I_HR) = coef_re(I_mp_QR) * rr * limitsw * um2cm
        enddo
 
+       !$acc loop vector
        do k = KS, KE
           ri2m(k) = PI * coef_rea2(I_mp_QI) * QTRC0(k,i,j,I_NI) * a_rea2(I_mp_QI) * xi(k)**b_rea2(I_mp_QI)
           rs2m(k) = PI * coef_rea2(I_mp_QS) * QTRC0(k,i,j,I_NS) * a_rea2(I_mp_QS) * xs(k)**b_rea2(I_mp_QS)
@@ -991,6 +1335,7 @@ contains
        enddo
 
        ! Fu(1996), eq.(3.11) or Fu et al.(1998), eq.(2.5)
+       !$acc loop vector
        do k = KS, KE
           ri3m(k) = coef_Fuetal1998 * QTRC0(k,i,j,I_NI) * xi(k)
           rs3m(k) = coef_Fuetal1998 * QTRC0(k,i,j,I_NS) * xs(k)
@@ -998,23 +1343,27 @@ contains
        enddo
 
        ! ice effective radius
+       !$acc loop vector private(zerosw)
        do k = KS, KE
           zerosw = 0.5_RP - sign(0.5_RP, ri2m(k) - r2m_min )
           Re(k,i,j,I_HI) = ri3m(k) / ( ri2m(k) + zerosw ) * ( 1.0_RP - zerosw ) * um2cm
        enddo
 
        ! snow effective radius
+       !$acc loop vector private(zerosw)
        do k = KS, KE
           zerosw = 0.5_RP - sign(0.5_RP, rs2m(k) - r2m_min )
           Re(k,i,j,I_HS) = rs3m(k) / ( rs2m(k) + zerosw ) * ( 1.0_RP - zerosw ) * um2cm
        enddo
 
        ! graupel effective radius
+       !$acc loop vector private(zerosw)
        do k = KS, KE
           zerosw = 0.5_RP - sign(0.5_RP, rg2m(k) - r2m_min )
           Re(k,i,j,I_HG) = rg3m(k) / ( rg2m(k) + zerosw ) * ( 1.0_RP - zerosw ) * um2cm
        enddo
 
+       !$acc loop vector
        do k = KS, KE
           Re(k,i,j,I_HH) = 0.0_RP
        end do
@@ -1032,7 +1381,8 @@ contains
   subroutine ATMOS_PHY_MP_sn14_qtrc2qhyd( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        QTRC0, &
-       Qe     )
+       Qe,    &
+       device )
     use scale_atmos_hydrometeor, only: &
        N_HYD, &
        I_HC,  &
@@ -1050,11 +1400,19 @@ contains
 
     real(RP), intent(out) :: Qe   (KA,IA,JA,N_HYD)   ! mixing ratio of each cateory [kg/kg]
 
+
+    logical,  intent(in), optional :: device ! on the GPU: the arguments are present there (OpenACC builds)
+
+    logical :: dev
     integer :: k, i, j
     !---------------------------------------------------------------------------
 
+    dev = .false.
+    if ( present(device) ) dev = device
+
 !OCL XFILL
     !$omp parallel do
+    !$acc parallel loop collapse(3) async default(present) if(dev)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1075,7 +1433,8 @@ contains
   subroutine ATMOS_PHY_MP_sn14_qtrc2nhyd( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        QTRC0, &
-       Ne     )
+       Ne,    &
+       device )
     use scale_atmos_hydrometeor, only: &
        N_HYD, &
        I_HC,  &
@@ -1093,11 +1452,19 @@ contains
 
     real(RP), intent(out) :: Ne   (KA,IA,JA,N_HYD)   ! number density of each cateory [1/m3]
 
+
+    logical,  intent(in), optional :: device ! on the GPU: the arguments are present there (OpenACC builds)
+
+    logical :: dev
     integer :: k, i, j
     !---------------------------------------------------------------------------
 
+    dev = .false.
+    if ( present(device) ) dev = device
+
 !OCL XFILL
     !$omp parallel do
+    !$acc parallel loop collapse(3) async default(present) if(dev)
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
@@ -1341,7 +1708,7 @@ contains
 
   !-----------------------------------------------------------------------------
   !> ATMOS_PHY_MP_sn14_terminal_velocity
-  !! Calculate terminal velocity
+  !! Calculate terminal velocity (ATMOS_PHY_MP_sn14_terminal_velocity_work with its work arrays here)
   !<
 !OCL SERIAL
   subroutine ATMOS_PHY_MP_sn14_terminal_velocity( &
@@ -1351,6 +1718,42 @@ contains
       RHOQ, &
       PRES, &
       vterm )
+    implicit none
+
+    integer, intent(in) :: KA, KS, KE
+
+    real(RP), intent(in)  :: RHOQ(KA,I_QC:I_NG) ! rho * q
+    real(RP), intent(in)  :: DENS(KA)    ! rho
+    real(RP), intent(in)  :: TEMP(KA)    ! temperature
+    real(RP), intent(in)  :: PRES(KA)    ! pressure
+
+    real(RP), intent(out) :: vterm(KA,QA_MP-1) ! terminal velocity of cloud mass
+
+    real(RP) :: rhofac_q(KA), rlambdar(KA)
+    !---------------------------------------------------------------------------
+
+    call ATMOS_PHY_MP_sn14_terminal_velocity_work( &
+         KA, KS, KE, &
+         DENS, TEMP, RHOQ, PRES, &
+         vterm,                  &
+         rhofac_q, rlambdar      )
+
+    return
+  end subroutine ATMOS_PHY_MP_sn14_terminal_velocity
+
+  !-----------------------------------------------------------------------------
+  !> Terminal velocities in one column. The work arrays are arguments, so that the routine has no
+  !> automatic arrays and can run on the GPU (a column per gang, the levels over the vector lanes)
+!OCL SERIAL
+  subroutine ATMOS_PHY_MP_sn14_terminal_velocity_work( &
+       KA, KS, KE, &
+      DENS, &
+      TEMP, &
+      RHOQ, &
+      PRES, &
+      vterm, &
+       rhofac_q, rlambdar ) ! (work)
+    !$acc routine vector
     use scale_const, only: &
        CONST_UNDEF
     implicit none
@@ -1367,9 +1770,10 @@ contains
     real(RP) :: xq, log_xq ! average mass of 1 particle( mass/number )
 
     real(RP) :: rhofac   ! density factor for terminal velocity
-    real(RP) :: rhofac_q(KA), log_rhofac_q
+    real(RP) :: log_rhofac_q
+    real(RP), intent(out) :: rhofac_q(KA) ! work
 
-    real(RP) :: rlambdar(KA) ! work for diagnosis of Rain DSD ( Seifert, 2008 )
+    real(RP), intent(out) :: rlambdar(KA) ! work for diagnosis of Rain DSD ( Seifert, 2008 )
     real(RP) :: mud_r
     real(RP) :: dq, log_dq   ! weigthed diameter.   Improved Rogers etal. (1993) formula by T.Mitsui
 
@@ -1382,6 +1786,7 @@ contains
     !---------------------------------------------------------------------------
 
     ! QC, NC
+    !$acc loop vector private(rhofac,log_rhofac_q,log_xq)
     do k = KS, KE
        rhofac = rho_0 / max( DENS(k), rho_min )
 
@@ -1395,10 +1800,12 @@ contains
 
     ! QR, NR
     mud_r = 3.0_RP * nu(I_mp_QR) + 2.0_RP
+    !$acc loop vector private(rhofac)
     do k = KS, KE
        rhofac = rho_0 / max( DENS(k), rho_min )
        rhofac_q(k) = rhofac**gamma_v(I_mp_QR)
     end do
+    !$acc loop vector private(xq)
     do k = KS, KE
        xq = max( xr_min, min( xr_max, rhoq(k,I_QR) / ( rhoq(k,I_NR) + nr_min ) ) )
 
@@ -1406,6 +1813,7 @@ contains
                    * ( (mud_r+3.0_RP) * (mud_r+2.0_RP) * (mud_r+1.0_RP) )**(-0.333333333_RP)
     end do
 !OCL LOOP_FISSION_TARGET(LS)
+    !$acc loop vector private(dq,weight,velq_s,velq_l)
     do k = KS, KE
        dq = ( 4.0_RP + mud_r ) * rlambdar(k) ! D^(3)+mu weighted mean diameter
        weight = min( 1.0_RP, max( 0.0_RP, 0.5_RP * ( 1.0_RP + tanh( PI * log( dq/d_vtr_branch ) ) ) ) )
@@ -1417,6 +1825,7 @@ contains
                                          + velq_s * ( 1.0_RP - weight ) )
     end do
 !OCL LOOP_FISSION_TARGET(LS)
+    !$acc loop vector private(dq,weight,velq_s,velq_l)
     do k = KS, KE
        dq = ( 1.0_RP + mud_r ) * rlambdar(k) ! D^(0)+mu weighted mean diameter
        weight = min( 1.0_RP, max( 0.0_RP, 0.5_RP * ( 1.0_RP + tanh( PI * log( dq/d_vtr_branch ) ) ) ) )
@@ -1428,12 +1837,14 @@ contains
                                          + velq_s * ( 1.0_RP - weight ) )
     end do
 
+    !$acc loop vector
     do k = KS, KE
        rhofac_q(k) = exp( log( PRES(k)/pre0_vt ) * a_pre0_vt + log( TEMP(k)/tem0_vt ) * a_tem0_vt )
     end do
 
     ! QI, NI
 !OCL LOOP_FISSION_TARGET(LS)
+    !$acc loop vector private(log_xq,tmp,log_dq,weight,velq_s,velq_l)
     do k = KS, KE
        log_xq = log( max( xi_min, min( xi_max, rhoq(k,I_QI) / ( rhoq(k,I_NI) + ni_min ) ) ) )
 
@@ -1457,6 +1868,7 @@ contains
 
     ! QS, NS
 !OCL LOOP_FISSION_TARGET(LS)
+    !$acc loop vector private(log_xq,tmp,log_dq,weight,velq_s,velq_l)
     do k = KS, KE
        log_xq = log( max( xs_min, min( xs_max, rhoq(k,I_QS) / ( rhoq(k,I_NS) + ns_min ) ) ) )
 
@@ -1480,6 +1892,7 @@ contains
 
     ! QG, NG
 !OCL LOOP_FISSION_TARGET(LS)
+    !$acc loop vector private(log_xq,tmp,log_dq,weight,velq_s,velq_l)
     do k = KS, KE
        log_xq = log( max( xg_min, min( xg_max, rhoq(k,I_QG) / ( rhoq(k,I_NG) + ng_min ) ) ) )
 
@@ -1508,7 +1921,7 @@ contains
     enddo
 
     return
-  end subroutine ATMOS_PHY_MP_sn14_terminal_velocity
+  end subroutine ATMOS_PHY_MP_sn14_terminal_velocity_work
 
 
   ! private
@@ -2256,6 +2669,21 @@ contains
        LOG_INFO("ATMOS_PHY_MP_sn14_init",'(a,a10,a,100ES16.6)') "theta1(a,b)=(",trim(WLABEL(ia)),",b)=",(theta_ab1(ia,ib),ib=1,HYDRO_MAX)
     enddo
 
+    !$acc update device(a_m, a_rea, a_rea2, ah_vent0, ah_vent1, alpha, b_m, b_rea, b_rea2, beta_v, &
+    !$acc               beta_vn, bh_vent0, bh_vent1, bm_m92, c_ccn, c_ccn_max, c_in, cap, cfill_i, &
+    !$acc               cfill_s, coef_a, coef_d, coef_deplc, coef_lambda, coef_m2, coef_r2, coef_re, coef_rea2, &
+    !$acc               dc0, dc1, delta_ab0, delta_ab1, delta_b0, delta_b1, dg0, di0, di_cri, ds0, e_gg, &
+    !$acc               e_gi, e_gm, e_gr, e_gs, e_ii, e_im, e_ir, e_si, e_sm, e_sr, e_ss, fac_cndc, &
+    !$acc               gamma_v, gm, i_iconv2g, i_sconv2g, in_max, inucl_w, kappa, lgm, log_a_m, &
+    !$acc               log_alpha_v, log_coef_dave_l, log_coef_dave_n, log_coef_vt0, log_coef_vt1, &
+    !$acc               log_d0_li, log_d0_ni, mp_couple_aerosol, mp_doautoconversion, mp_ssw_lim, mu, &
+    !$acc               nm_m92, ntmax_phase_change, nu, nucl_twomey, opt_collection_bin, &
+    !$acc               opt_fix_taucnd_c, opt_nucleation_ice_hom, opt_stick_c12, opt_stick_co86, &
+    !$acc               opt_stick_ks96, opt_stick_rhh57, opt_stick_rhks96, qke_min, rho_g, sigma_c, &
+    !$acc               sigma_g, sigma_i, sigma_r, sigma_s, so22_het, tem_ccn_low, &
+    !$acc               tem_min_estick, temc_lim_diff, theta_ab0, theta_ab1, theta_b0, theta_b1, xc_ccn, &
+    !$acc               xc_cr, xi_ccn)
+
     return
   end subroutine mp_sn14_init
   !-----------------------------------------------------------------------------
@@ -2518,6 +2946,11 @@ contains
     integer :: ip
 
     logical :: HIST_sw(w_nmax)
+
+    ! work arrays of the column routines (update_by_phase_change needs the most)
+    integer, parameter :: NWK = 50
+    real(RP) :: wk(KA,NWK)
+    logical  :: lwk(KA)
     !---------------------------------------------------------------------------
 
     if ( present(flg_lt) ) then
@@ -2589,7 +3022,11 @@ contains
     !$omp          spl_dqi,spl_dni,spl_dqg,spl_dqs, &
     !$omp          dTdt_equiv_d,sl_PLCdep,sl_PLRdep,sl_PNRdep,qke_d, &
     !$omp          dqv,dql,dqi,dcv,dcp, &
-    !$omp          di2l,dtem,fact,sw,sw1,sw2,tmp)
+    !$omp          di2l,dtem,fact,sw,sw1,sw2,tmp,wk,lwk)
+    !$acc parallel loop collapse(2) gang vector async default(present) copyin(HIST_sw) &
+    !$acc private(pres,temp,rrho,rhoe,rhoq,cva,cpa,rhoq0_t,rhoe0_t,cptot0_t,cvtot0_t, &
+    !$acc         xq,dq_xa,vt_xa,wtemp,esw,esi,log_rho_fac_q,PQ,Pac,fac4,fac6,fac9, &
+    !$acc         dTdt_equiv_d,qke_d,fact,Pcrg1,Pcrg2,rhoq_crg,RHOQcrg0_t,QTRC0,Crs,wk,lwk)
     do j = JS, JE
     do i = IS, IE
 
@@ -2662,7 +3099,7 @@ contains
           wtemp(k) = max(temp(k), tem_min)
        enddo
 
-#ifdef DEBUG
+#if defined(DEBUG) && ! defined(_OPENACC)
        call debug_tem( KA, KS, KE, &
             1, i, j, temp(:), DENS(:,i,j), pres(:), QTRC(:,i,j,I_QV) )
 #endif
@@ -2702,7 +3139,10 @@ contains
             CCN(:,i,j), nc_uplim_d(1,i,j),      & ! (in)
             dt,                                 & ! (in)
             dq_xa, vt_xa,                       & ! (in)
-            PQ(:,:)                             ) ! (out)
+            PQ(:,:), & ! (out)
+            wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), wk(:,6), wk(:,7), wk(:,8), &
+            wk(:,9), wk(:,10), wk(:,11), wk(:,12), wk(:,13), wk(:,14), wk(:,15), wk(:,16), &
+            wk(:,17), wk(:,18), wk(:,19), wk(:,20), wk(:,21), wk(:,22), lwk(:) ) ! (work)
 
        
        if( opt_nucleation_ice_hom ) then
@@ -2825,7 +3265,7 @@ contains
        enddo
 
 
-#ifdef DEBUG
+#if defined(DEBUG) && ! defined(_OPENACC)
        call debug_tem( KA, KS, KE, &
             2, i, j, temp(:), DENS(:,i,j), pres(:), QTRC(:,i,j,I_QV) )
 #endif
@@ -2864,13 +3304,15 @@ contains
             KA, KS, KE, &
             dt,                          & ! (in)
             rhoq(:,:), xq(:,:), temp(:), & ! (in)
-            PQ(:,:)                      ) ! (inout)
+            PQ(:,:), & ! (inout)
+            wk(:,1) ) ! (work)
 
        call dep_vapor_melt_ice( &
             KA, KS, KE, &
             DENS(:,i,j), wtemp(:), pres(:), qdry(:,i,j), rhoq(:,:), & ! (in)
             esw(:), esi(:), xq(:,:), vt_xa(:,:,:), dq_xa(:,:),      & ! (in)
-            PQ(:,:)                                                 ) ! (inout)
+            PQ(:,:), & ! (inout)
+            wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), wk(:,6), wk(:,7), wk(:,8) ) ! (work)
 
        !
        ! update subroutine
@@ -2892,7 +3334,14 @@ contains
             CPtot0_t(:), CVtot0_t(:),        & ! (out)
             EVAPORATE(:,i,j),                & ! (out)
             rhoq_crg(:,:),                   & ! (in:optional)
-            RHOQcrg0_t(:,:)                  ) ! (out:optional)
+            RHOQcrg0_t(:,:), & ! (out:optional)
+            wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), wk(:,6), wk(:,7), wk(:,8), &
+            wk(:,9), wk(:,10), wk(:,11), wk(:,12), wk(:,13), wk(:,14), wk(:,15), wk(:,16), &
+            wk(:,17), wk(:,18), wk(:,19), wk(:,20), wk(:,21), wk(:,22), wk(:,23), wk(:,24), &
+            wk(:,25), wk(:,26), wk(:,27), wk(:,28), wk(:,29), wk(:,30), wk(:,31), wk(:,32), &
+            wk(:,33), wk(:,34), wk(:,35), wk(:,36), wk(:,37), wk(:,38), wk(:,39), wk(:,40), &
+            wk(:,41), wk(:,42), wk(:,43), wk(:,44), wk(:,45), wk(:,46), wk(:,47), wk(:,48), &
+            wk(:,49), wk(:,50) ) ! (work)
 
        ! total tendency
        do k = KS, KE
@@ -2924,7 +3373,7 @@ contains
           enddo
        end if
 
-#ifdef DEBUG
+#if defined(DEBUG) && ! defined(_OPENACC)
        call debug_tem( KA, KS, KE, &
             3, i, j, temp(:), DENS(:,i,j), pres(:), QTRC(:,i,j,I_QV) )
 #endif
@@ -3003,7 +3452,9 @@ contains
                PQ(:,:),                           & ! (inout)
                Pcrg1(:,:),                        & ! (inout)
                Pcrg2(:,:),                        & ! (inout)
-               Pac(:,:)                           ) ! (out)
+               Pac(:,:), & ! (out)
+               wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), wk(:,6), wk(:,7), wk(:,8), &
+               wk(:,9), wk(:,10), wk(:,11), wk(:,12), wk(:,13), wk(:,14), wk(:,15) ) ! (work)
        else
           call mixed_phase_collection(            &
                KA, KS, KE,                        & ! (in)
@@ -3017,7 +3468,10 @@ contains
                PQ(:,:),                           & ! (inout)
                Pcrg1(:,:),                        & ! (inout)
                Pcrg2(:,:),                        & ! (inout)
-               Pac(:,:)                           ) ! (out)
+               Pac(:,:), & ! (out)
+               wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), wk(:,6), wk(:,7), wk(:,8), &
+               wk(:,9), wk(:,10), wk(:,11), wk(:,12), wk(:,13), wk(:,14), wk(:,15), wk(:,16), &
+               wk(:,17), wk(:,18), wk(:,19), wk(:,20), wk(:,21) ) ! (work)
        endif
 
 
@@ -3407,7 +3861,8 @@ contains
                               QA_MP,       & ! [IN]
                               QTRC0(:,:),  & ! [IN]
                               DENS(:,i,j), & ! [IN]
-                              Crs(:,:)     ) ! [OUT]
+                              Crs(:,:), & ! [OUT]
+               wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5) ) ! (work)
 
           do k = KS, KE
              Sarea(k,i,j,I_mp_QC) = Crs(k,I_mp_QC)
@@ -3425,7 +3880,7 @@ contains
 
        end if
 
-#ifdef DEBUG
+#if defined(DEBUG) && ! defined(_OPENACC)
        call debug_tem( KA, KS, KE, &
             4, i, j, temp(:), DENS(:,i,j), pres(:), QTRC(:,i,j,I_QV) )
 #endif
@@ -3485,7 +3940,12 @@ contains
        CCN, nc_uplim_d,           &
        dt,                        &
        dq_xa, vt_xa,              &
-       PQ                         )
+       PQ, &
+       esw, esi, ssw, ssi, w_dssidz, ssi_below, &
+       z_below, qsw, qsi, dqsidtem_rho, dssidt_rad, dTdt_dep, &
+       PLIdep_total, wtem, dqsidpre_tem, dqsidtem_pre, dssidt_mp, dssidt_dyn, &
+       sigma_w, weff, weff_max, nc_new, flag_nucleation ) ! (work)
+    !$acc routine seq
     use scale_prc, only: &
        PRC_abort
     use scale_atmos_saturation, only: &
@@ -3525,36 +3985,36 @@ contains
 !    real(RP) :: c_ccn_map(1)   ! c_ccn horizontal distribution
 !    real(RP) :: kappa_map(1)   ! kappa horizontal distribution
 !    real(RP) :: c_in_map(1)    ! c_in  horizontal distribution ! [Add] 11/08/30 T.Mitsui
-    real(RP) :: esw(KA)       ! saturation vapor pressure, water
-    real(RP) :: esi(KA)       !                            ice
-    real(RP) :: ssw(KA)       ! super saturation (water)
-    real(RP) :: ssi(KA)       ! super saturation (ice)
+    real(RP), intent(out) :: esw(KA) ! work: saturation vapor pressure, water
+    real(RP), intent(out) :: esi(KA) ! work: ice
+    real(RP), intent(out) :: ssw(KA) ! work: super saturation (water)
+    real(RP), intent(out) :: ssi(KA) ! work: super saturation (ice)
 !    real(RP) :: w_dsswdz(KA)  ! w*(d_ssw/ d_z) super saturation(water) flux
-    real(RP) :: w_dssidz(KA)  ! w*(d_ssi/ d_z), 09/04/14 T.Mitsui
+    real(RP), intent(out) :: w_dssidz(KA) ! work: w*(d_ssi/ d_z), 09/04/14 T.Mitsui
 !    real(RP) :: ssw_below(KA) ! ssw(k-1)
-    real(RP) :: ssi_below(KA) ! ssi(k-1), 09/04/14 T.Mitsui
-    real(RP) :: z_below(KA)   ! z(k-1)
+    real(RP), intent(out) :: ssi_below(KA) ! work: ssi(k-1), 09/04/14 T.Mitsui
+    real(RP), intent(out) :: z_below(KA) ! work: z(k-1)
     real(RP) :: dzh           ! z(k)-z(k-1)
     real(RP) :: pv            ! vapor pressure
     ! work variables for Twomey Equation.
-    real(RP) :: qsw(KA)
-    real(RP) :: qsi(KA)
-    real(RP) :: dqsidtem_rho(KA)
-    real(RP) :: dssidt_rad(KA)
+    real(RP), intent(out) :: qsw(KA) ! work
+    real(RP), intent(out) :: qsi(KA) ! work
+    real(RP), intent(out) :: dqsidtem_rho(KA) ! work
+    real(RP), intent(out) :: dssidt_rad(KA) ! work
     real(RP) :: wssi, wdssi
     !
 
     real(RP) :: cva(KA)
     real(RP) :: dq_xa(KA,HYDRO_MAX)
     real(RP) :: vt_xa(KA,HYDRO_MAX,2) ! terminal velocity
-    real(RP) :: dTdt_dep(KA)
-    real(RP) :: PLIdep_total(KA)
-    real(RP) :: wtem(KA)         ! temperature[K]
-    real(RP) :: dqsidpre_tem(KA)
-    real(RP) :: dqsidtem_pre(KA)
+    real(RP), intent(out) :: dTdt_dep(KA) ! work
+    real(RP), intent(out) :: PLIdep_total(KA) ! work
+    real(RP), intent(out) :: wtem(KA) ! work: temperature[K]
+    real(RP), intent(out) :: dqsidpre_tem(KA) ! work
+    real(RP), intent(out) :: dqsidtem_pre(KA) ! work
     real(RP) :: dssidt
-    real(RP) :: dssidt_mp(KA)
-    real(RP) :: dssidt_dyn(KA)
+    real(RP), intent(out) :: dssidt_mp(KA) ! work
+    real(RP), intent(out) :: dssidt_dyn(KA) ! work
     !!
 
 
@@ -3562,20 +4022,21 @@ contains
 !    real(RP) :: alpha_nuc(1) ! alpha_nuc
 !    real(RP) :: eta_nuc(1)   ! xi use the value @ cloud base
     !
-    real(RP) :: sigma_w(KA)
-    real(RP) :: weff(KA)
-    real(RP) :: weff_max(KA)
+    real(RP), intent(out) :: sigma_w(KA) ! work
+    real(RP), intent(out) :: weff(KA) ! work
+    real(RP), intent(out) :: weff_max(KA) ! work
     !real(RP) :: velz(KA)
     !
     real(RP) :: coef_ccn
     real(RP) :: slope_ccn
-    real(RP) :: nc_new(KA)
+    real(RP), intent(out) :: nc_new(KA) ! work
     !real(RP) :: nc_new_below(KA)
     real(RP) :: dnc_new
     real(RP) :: nc_new_max   ! Lohmann (2002),
     real(RP) :: a_max
     real(RP) :: b_max
-    logical :: flag_nucleation(KA)
+    real(RP) :: ssi_cap ! upper limit of the ice supersaturation in the ice nucleation (the namelist item ssi_max is not used)
+    logical, intent(out) :: flag_nucleation(KA) ! work
     !
     real(RP) :: r_gravity
     real(RP), parameter :: r_sqrt3=0.577350269_RP ! = sqrt(1.0/3.0)
@@ -3636,7 +4097,7 @@ contains
     a_max = 1.E+6_RP*0.1_RP*(1.E-6_RP)**1.27_RP
     b_max = 1.27_RP
     !
-    ssi_max = 1.0_RP
+    ssi_cap = 1.0_RP
 
     do k = KS, KE
        pv     = rhoq(k,I_QV)*Rvap*tem(k)
@@ -3830,7 +4291,7 @@ contains
        dli_max       = max( dli_max, 0.0_RP ) ! dli_max can be artificially negative due to truncation error in floating point operation
        dni_max       = min( dli_max/xi_ccn, (in_max-rhoq(k,I_NI))*rdt )
        wdssi         = min( w_dssidz(k)+dssidt_rad(k), 0.01_RP)
-       wssi          = min( ssi(k), ssi_max)
+       wssi          = min( ssi(k), ssi_cap)
 
        !! Seiki and Ohno 2022
        if( so22_het ) then
@@ -3911,6 +4372,7 @@ contains
        qd, rhoq_qv, cva, cpa,     &
        w, dTdt_rad, dTdt_dep,     &
        PLIdep, dt, PLIhom, PNIhom )
+    !$acc routine seq
     use scale_prc, only: &
          PRC_abort
     use scale_const, only: &
@@ -4104,6 +4566,7 @@ contains
 
     ! ice multiplication by splintering
     ! we consider Hallet-Mossop process
+    !$acc routine seq
     use scale_specfunc, only: &
        gammafunc => SF_gamma
     implicit none
@@ -4244,7 +4707,12 @@ contains
     !       rho                            ! [Add] 11/08/30
        PQ,                    & ! inout
        Pcrg1, Pcrg2,          & ! inout
-       Pac                    ) ! out
+       Pac, & ! out
+       tem, E_c, E_stick, esi, ave_di, ave_ds, &
+       coef_acc_NSG, dcdc, drdr, drdi, drds, didi, &
+       dsds, dgdg, vcvc, vrvr, vrvi, vrvs, &
+       vivi, vsvs, vgvg ) ! (work)
+    !$acc routine seq
     use scale_atmos_saturation, only: &
        moist_psat_ice => ATMOS_SATURATION_psat_ice
     implicit none
@@ -4284,18 +4752,19 @@ contains
     real(RP), parameter :: d_dec = 4.5185E-5_RP
     !
     !
-    real(RP) :: tem(KA)
+    real(RP), intent(out) :: tem(KA) ! work
     !
     !--- collection efficency of each specie
-    real(RP) :: E_c(KA), E_r, E_i, E_s, E_g
+    real(RP) :: E_r, E_i, E_s, E_g
+    real(RP), intent(out) :: E_c(KA) ! work
     real(RP) :: E_ic, E_sc, E_gc
     !--- sticking efficiency
-    real(RP) :: E_stick(KA)
+    real(RP), intent(out) :: E_stick(KA) ! work
     ! [Add] 10/08/03 T.Mitsui
     real(RP) :: temc, temc2, temc3
     real(RP) :: E_dec
     real(RP) :: esi_rat
-    real(RP) :: esi(KA)
+    real(RP), intent(out) :: esi(KA) ! work
     !
     real(RP) :: temc_p, temc_m             ! celcius tem.
 !    real(RP) :: ci_aut(KA)
@@ -4304,8 +4773,8 @@ contains
     !--- DSD averaged diameter for each species
     real(RP) :: ave_dc                     ! cloud
 !    real(RP) :: ave_dr                     ! rain
-    real(RP) :: ave_di(KA)                 ! ice
-    real(RP) :: ave_ds(KA)                 ! snow
+    real(RP), intent(out) :: ave_di(KA) ! work: ice
+    real(RP), intent(out) :: ave_ds(KA) ! work: snow
     real(RP) :: ave_dg                     ! graupel
     !--- coefficient of collection equations(L:mass, N:number)
     real(RP) :: coef_acc_LCI,   coef_acc_NCI   ! cloud     - cloud ice
@@ -4321,19 +4790,32 @@ contains
     real(RP) :: coef_acc_LIS,   coef_acc_NIS   ! cloud ice - snow
     real(RP) ::                 coef_acc_NSS   ! snow      - snow
     real(RP) ::                 coef_acc_NGG   ! grauepl   - graupel
-    real(RP) :: coef_acc_LSG,   coef_acc_NSG(KA) ! snow      - graupel
+    real(RP) :: coef_acc_LSG ! snow      - graupel
+    real(RP), intent(out) :: coef_acc_NSG(KA) ! work
     !--- (diameter) x (diameter)
-    real(RP) :: dcdc(KA), dcdi, dcds, dcdg
-    real(RP) :: drdr(KA), drdi(KA), drds(KA), drdg
-    real(RP) :: didi(KA), dids, didg
-    real(RP) :: dsds(KA), dsdg
-    real(RP) :: dgdg(KA)
+    real(RP) :: dcdi, dcds, dcdg
+    real(RP), intent(out) :: dcdc(KA) ! work
+    real(RP) :: drdg
+    real(RP), intent(out) :: drdr(KA) ! work
+    real(RP), intent(out) :: drdi(KA) ! work
+    real(RP), intent(out) :: drds(KA) ! work
+    real(RP) :: dids, didg
+    real(RP), intent(out) :: didi(KA) ! work
+    real(RP) :: dsdg
+    real(RP), intent(out) :: dsds(KA) ! work
+    real(RP), intent(out) :: dgdg(KA) ! work
     !--- (terminal velocity) x (terminal velocity)
-    real(RP) :: vcvc(KA), vcvi, vcvs, vcvg
-    real(RP) :: vrvr(KA), vrvi(KA), vrvs(KA), vrvg
-    real(RP) :: vivi(KA), vivs, vivg
-    real(RP) :: vsvs(KA), vsvg
-    real(RP) :: vgvg(KA)
+    real(RP) :: vcvi, vcvs, vcvg
+    real(RP), intent(out) :: vcvc(KA) ! work
+    real(RP) :: vrvg
+    real(RP), intent(out) :: vrvr(KA) ! work
+    real(RP), intent(out) :: vrvi(KA) ! work
+    real(RP), intent(out) :: vrvs(KA) ! work
+    real(RP) :: vivs, vivg
+    real(RP), intent(out) :: vivi(KA) ! work
+    real(RP) :: vsvg
+    real(RP), intent(out) :: vsvs(KA) ! work
+    real(RP), intent(out) :: vgvg(KA) ! work
     !
     real(RP) :: wx_cri, wx_crs
     real(RP) :: coef_emelt
@@ -4875,7 +5357,11 @@ contains
        rho,                   & ! in
        PQ,                    & ! inout
        Pcrg1, Pcrg2,          & ! inout
-       Pac                    ) ! out
+       Pac, & ! out
+       tem, E_stick, esi_rat, esi, ave_di, ave_ds, &
+       coef_acc_NSG, dcdc, drdr, drdi, drds, didi, &
+       dsds, dgdg, tem_e ) ! (work)
+    !$acc routine seq
     use scale_atmos_saturation, only: &
        moist_psat_ice => ATMOS_SATURATION_psat_ice
     use scale_prc, only: &
@@ -4922,18 +5408,18 @@ contains
     real(RP), parameter :: E_C12(6)=(/&
          0.010_RP, 0.080_RP, 0.10_RP, 0.60_RP, 0.20_RP, 0.10_RP/)
 
-    real(RP) :: tem(KA)
+    real(RP), intent(out) :: tem(KA) ! work
     !
     !--- collection efficency of each specie
     real(RP) :: E_c, E_r, E_i, E_s, E_g
 !    real(RP) ::  E_ic, E_sc, E_gc
     !--- sticking efficiency
-    real(RP):: E_stick(KA)
+    real(RP), intent(out) :: E_stick(KA) ! work
     ! [Add] 10/08/03 T.Mitsui
     real(RP) :: temc, temc2, temc3
     real(RP) :: E_dec
-    real(RP) :: esi_rat(KA)
-    real(RP) :: esi(KA)
+    real(RP), intent(out) :: esi_rat(KA) ! work
+    real(RP), intent(out) :: esi(KA) ! work
     !
     real(RP) :: temc_p, temc_m             ! celcius tem.
 !    real(RP) :: ci_aut(KA)
@@ -4942,8 +5428,8 @@ contains
     !--- DSD averaged diameter for each species
     real(RP) :: ave_dc                     ! cloud
 !    real(RP) :: ave_dr                     ! rain
-    real(RP) :: ave_di(KA)                 ! ice
-    real(RP) :: ave_ds(KA)                 ! snow
+    real(RP), intent(out) :: ave_di(KA) ! work: ice
+    real(RP), intent(out) :: ave_ds(KA) ! work: snow
     real(RP) :: ave_dg                     ! graupel
     !--- coefficient of collection equations(L:mass, N:number)
     real(RP) :: coef_acc_LCI,   coef_acc_NCI   ! cloud     - cloud ice
@@ -4959,13 +5445,20 @@ contains
     real(RP) :: coef_acc_LIS,   coef_acc_NIS   ! cloud ice - snow
     real(RP) ::                 coef_acc_NSS   ! snow      - snow
     real(RP) ::                 coef_acc_NGG   ! grauepl   - graupel
-    real(RP) :: coef_acc_LSG,   coef_acc_NSG(KA) ! snow      - graupel
+    real(RP) :: coef_acc_LSG ! snow      - graupel
+    real(RP), intent(out) :: coef_acc_NSG(KA) ! work
     !--- (diameter) x (diameter)
-    real(RP) :: dcdc(KA), dcdi, dcds, dcdg
-    real(RP) :: drdr(KA), drdi(KA), drds(KA), drdg
-    real(RP) :: didi(KA), dids, didg
-    real(RP) :: dsds(KA), dsdg
-    real(RP) :: dgdg(KA)
+    real(RP) :: dcdi, dcds, dcdg
+    real(RP), intent(out) :: dcdc(KA) ! work
+    real(RP) :: drdg
+    real(RP), intent(out) :: drdr(KA) ! work
+    real(RP), intent(out) :: drdi(KA) ! work
+    real(RP), intent(out) :: drds(KA) ! work
+    real(RP) :: dids, didg
+    real(RP), intent(out) :: didi(KA) ! work
+    real(RP) :: dsdg
+    real(RP), intent(out) :: dsds(KA) ! work
+    real(RP), intent(out) :: dgdg(KA) ! work
 !#    !--- (terminal velocity) x (terminal velocity)
 !#    real(RP) :: vcvc(KA), vcvi, vcvs, vcvg
 !#    real(RP) :: vrvr(KA), vrvi(KA), vrvs(KA), vrvg
@@ -4983,7 +5476,7 @@ contains
     integer  :: k, iqw
     !
 
-    real(RP) :: tem_e(KA) ! [Add] 15/05/19 T.Seiki
+    real(RP), intent(out) :: tem_e(KA) ! work: [Add] 15/05/19 T.Seiki
 
 
     !
@@ -5535,6 +6028,7 @@ contains
        xq, dq_xave,            &
        rho,                    &
        PQ, Pcrg                )
+    !$acc routine seq
     implicit none
 
     integer, intent(in) :: KA, KS, KE
@@ -5647,7 +6141,10 @@ contains
        rhoq,                 & ! in
        esw, esi,             & ! in
        xq, vt_xave, dq_xave, & ! in
-       PQ                    ) ! inout
+       PQ, & ! inout
+       Kalfa, Dw, ventNI, ventLI, ventNS, ventLS, &
+       ventNG, ventLG ) ! (work)
+    !$acc routine seq
     use scale_const, only: &
        eps => CONST_EPS
     implicit none
@@ -5682,8 +6179,8 @@ contains
 !    real(RP) :: ssi                ! super saturation ratio(ice water)
     real(RP) :: nua, r_nua         ! kinematic viscosity of air
     real(RP) :: mua                ! viscosity of air
-    real(RP) :: Kalfa(KA)          ! thermal conductance
-    real(RP) :: Dw(KA)             ! diffusivity of water vapor
+    real(RP), intent(out) :: Kalfa(KA) ! work: thermal conductance
+    real(RP), intent(out) :: Dw(KA) ! work: diffusivity of water vapor
     real(RP) :: Dt                 ! diffusivity of heat
     real(RP) :: Gw, Gi             ! diffusion factor by balance between heat and vapor
     real(RP) :: Gwr, Gii, Gis, Gig ! for rain, ice, snow and graupel.
@@ -5710,9 +6207,9 @@ contains
     real(RP), parameter :: r_15=1.0_RP/1.5_RP
     !
     real(RP) ::         ventLR
-    real(RP) :: ventNI(KA), ventLI(KA)
-    real(RP) :: ventNS(KA), ventLS(KA)
-    real(RP) :: ventNG(KA), ventLG(KA)
+    real(RP), intent(out) :: ventNI(KA), ventLI(KA) ! work
+    real(RP), intent(out) :: ventNS(KA), ventLS(KA) ! work
+    real(RP), intent(out) :: ventNG(KA), ventLG(KA) ! work
     !
     real(RP), parameter :: Re_max=1.E+3_RP
     real(RP), parameter :: Re_min=1.E-4_RP
@@ -5889,6 +6386,7 @@ contains
        rhoq,                      &
        vt_xave, dq_xave,          &
        dt                         )
+    !$acc routine seq
     use scale_const, only: &
          Rvap    =>  CONST_Rvap,      &
          Rdry    =>  CONST_Rdry,      &
@@ -6052,7 +6550,9 @@ contains
        KA, KS, KE, &
        dt,            &
        rhoq, xq, tem, &
-       PQ             )
+       PQ, &
+       Jh ) ! (work)
+    !$acc routine seq
     implicit none
     !
     ! In this subroutine,
@@ -6078,7 +6578,8 @@ contains
     ! temperature [celsius]
     real(RP) :: temc, temc2, temc3, temc4
     ! temperature function of homegenous/heterogenous freezing
-    real(RP) :: Jhom, Jhet, Jh(KA)
+    real(RP) :: Jhom, Jhet
+    real(RP), intent(out) :: Jh(KA) ! work
     real(RP) :: rdt
     real(RP) :: tmp
     !
@@ -6173,8 +6674,18 @@ contains
        CVtot_t,              & ! out
        qc_evaporate,         & ! out
        rhoq_crg,             & ! in:optional
-       RHOQcrg_t             ) ! out:optional
+       RHOQcrg_t, & ! out:optional
+       wtem, qsw, qsi, dqswdtem_rho, dqsidtem_rho, dqswdtem_pre, &
+       dqsidtem_pre, dqswdpre_tem, dqsidpre_tem, w2, taucnd_c, taucnd_r, &
+       taudep_i, taudep_s, taudep_g, frz_dnc, frz_dnr, mlt_dni, &
+       mlt_dns, mlt_dng, dep_dqi, dep_dni, dep_dqs, dep_dns, &
+       dep_dqg, dep_dng, dep_dqr, dep_dnr, dep_dqc, dep_dnc, &
+       drhoqv, drhoqc, drhoqr, drhoqi, drhoqs, drhoqg, &
+       drhonc, drhonr, drhoni, drhons, drhong, drhoqcrg_c, &
+       drhoqcrg_r, drhoqcrg_i, drhoqcrg_s, drhoqcrg_g, r_rvaptem, PLCdep, &
+       PLRdep, PNRdep ) ! (work)
 
+    !$acc routine seq
     use scale_atmos_hydrometeor, only: &
        CP_VAPOR, &
        CP_WATER, &
@@ -6232,21 +6743,21 @@ contains
 
     real(RP) :: xi               ! mean mass of ice particles
     real(RP) :: rrho             ! 1/rho
-    real(RP) :: wtem(KA)         ! temperature[K]
+    real(RP), intent(out) :: wtem(KA) ! work: temperature[K]
     !
     real(RP) :: r_cva            ! specific heat at constant volume
     !real(RP) :: cpa             ! specific heat at constant pressure
     real(RP) :: r_cpa            ! specific heat at constant pressure
-    real(RP) :: qsw(KA)          ! saturated mixing ratio for liquid
-    real(RP) :: qsi(KA)          ! saturated mixing ratio for solid
-    real(RP) :: dqswdtem_rho(KA) ! (dqsw/dtem)_rho
-    real(RP) :: dqsidtem_rho(KA) ! (dqsi/dtem)_rho
-    real(RP) :: dqswdtem_pre(KA) ! (dqsw/dtem)_pre
-    real(RP) :: dqsidtem_pre(KA) ! (dqsi/dtem)_pre
-    real(RP) :: dqswdpre_tem(KA) ! (dqsw/dpre)_tem
-    real(RP) :: dqsidpre_tem(KA) ! (dqsi/dpre)_tem
+    real(RP), intent(out) :: qsw(KA) ! work: saturated mixing ratio for liquid
+    real(RP), intent(out) :: qsi(KA) ! work: saturated mixing ratio for solid
+    real(RP), intent(out) :: dqswdtem_rho(KA) ! work: (dqsw/dtem)_rho
+    real(RP), intent(out) :: dqsidtem_rho(KA) ! work: (dqsi/dtem)_rho
+    real(RP), intent(out) :: dqswdtem_pre(KA) ! work: (dqsw/dtem)_pre
+    real(RP), intent(out) :: dqsidtem_pre(KA) ! work: (dqsi/dtem)_pre
+    real(RP), intent(out) :: dqswdpre_tem(KA) ! work: (dqsw/dpre)_tem
+    real(RP), intent(out) :: dqsidpre_tem(KA) ! work: (dqsi/dpre)_tem
     !
-    real(RP) :: w2(KA)                 ! vetical velocity[m/s]
+    real(RP), intent(out) :: w2(KA) ! work: vetical velocity[m/s]
     real(RP) :: Acnd                   ! Pdynliq + Bergeron-Findeisen
     real(RP) :: Adep                   ! Pdyndep + Bergeron-Findeisen
     real(RP) :: aliqliq, asolliq
@@ -6257,11 +6768,16 @@ contains
     real(RP) :: Pradsol                ! production term of ssi by radiation
     real(RP) :: taucnd, r_taucnd       ! time scale of ssw change by MP
     real(RP) :: taudep, r_taudep       ! time scale of ssi change by MP
-    real(RP) :: taucnd_c(KA), r_taucnd_c  ! by cloud
-    real(RP) :: taucnd_r(KA), r_taucnd_r  ! by rain
-    real(RP) :: taudep_i(KA), r_taudep_i  ! by ice
-    real(RP) :: taudep_s(KA), r_taudep_s  ! by snow
-    real(RP) :: taudep_g(KA), r_taudep_g  ! by graupel
+    real(RP) :: r_taucnd_c ! by cloud
+    real(RP), intent(out) :: taucnd_c(KA) ! work
+    real(RP) :: r_taucnd_r ! by rain
+    real(RP), intent(out) :: taucnd_r(KA) ! work
+    real(RP) :: r_taudep_i ! by ice
+    real(RP), intent(out) :: taudep_i(KA) ! work
+    real(RP) :: r_taudep_s ! by snow
+    real(RP), intent(out) :: taudep_s(KA) ! work
+    real(RP) :: r_taudep_g ! by graupel
+    real(RP), intent(out) :: taudep_g(KA) ! work
     ! alternative tendency through changing ssw and ssi
     real(RP) :: PNCdep
     real(RP) :: PLR2NR, PLI2NI, PLS2NS, PLG2NG
@@ -6269,34 +6785,34 @@ contains
     real(RP) :: coef_a_dep, coef_b_dep
     !
     real(RP) :: frz_dqc
-    real(RP) :: frz_dnc(KA)
+    real(RP), intent(out) :: frz_dnc(KA) ! work
     real(RP) :: frz_dqr
-    real(RP) :: frz_dnr(KA)
+    real(RP), intent(out) :: frz_dnr(KA) ! work
     real(RP) :: mlt_dqi
-    real(RP) :: mlt_dni(KA)
+    real(RP), intent(out) :: mlt_dni(KA) ! work
     real(RP) :: mlt_dqs
-    real(RP) :: mlt_dns(KA)
+    real(RP), intent(out) :: mlt_dns(KA) ! work
     real(RP) :: mlt_dqg
-    real(RP) :: mlt_dng(KA)
+    real(RP), intent(out) :: mlt_dng(KA) ! work
     real(RP) :: dep_qv
-    real(RP) :: dep_dqi(KA)
-    real(RP) :: dep_dni(KA)
-    real(RP) :: dep_dqs(KA)
-    real(RP) :: dep_dns(KA)
-    real(RP) :: dep_dqg(KA)
-    real(RP) :: dep_dng(KA)
-    real(RP) :: dep_dqr(KA)
-    real(RP) :: dep_dnr(KA)
-    real(RP) :: dep_dqc(KA)
-    real(RP) :: dep_dnc(KA)   ! 11/08/30 [Add] T.Mitsui, dep_dnc
+    real(RP), intent(out) :: dep_dqi(KA) ! work
+    real(RP), intent(out) :: dep_dni(KA) ! work
+    real(RP), intent(out) :: dep_dqs(KA) ! work
+    real(RP), intent(out) :: dep_dns(KA) ! work
+    real(RP), intent(out) :: dep_dqg(KA) ! work
+    real(RP), intent(out) :: dep_dng(KA) ! work
+    real(RP), intent(out) :: dep_dqr(KA) ! work
+    real(RP), intent(out) :: dep_dnr(KA) ! work
+    real(RP), intent(out) :: dep_dqc(KA) ! work
+    real(RP), intent(out) :: dep_dnc(KA) ! work: 11/08/30 [Add] T.Mitsui, dep_dnc
     real(RP) :: r_xc_ccn, r_xi_ccn ! 11/08/30 [Add] T.Mitsui
     !
-    real(RP) :: drhoqv(KA)
-    real(RP) :: drhoqc(KA), drhoqr(KA), drhoqi(KA), drhoqs(KA), drhoqg(KA)
-    real(RP) :: drhonc(KA), drhonr(KA), drhoni(KA), drhons(KA), drhong(KA)
+    real(RP), intent(out) :: drhoqv(KA) ! work
+    real(RP), intent(out) :: drhoqc(KA), drhoqr(KA), drhoqi(KA), drhoqs(KA), drhoqg(KA) ! work
+    real(RP), intent(out) :: drhonc(KA), drhonr(KA), drhoni(KA), drhons(KA), drhong(KA) ! work
     !-- for Charge densicty
-    real(RP) :: drhoqcrg_c(KA), drhoqcrg_r(KA)
-    real(RP) :: drhoqcrg_i(KA), drhoqcrg_s(KA), drhoqcrg_g(KA)
+    real(RP), intent(out) :: drhoqcrg_c(KA), drhoqcrg_r(KA) ! work
+    real(RP), intent(out) :: drhoqcrg_i(KA), drhoqcrg_s(KA), drhoqcrg_g(KA) ! work
     real(RP) :: frz_dnc_crg
     real(RP) :: frz_dnr_crg
     real(RP) :: mlt_dni_crg
@@ -6309,7 +6825,7 @@ contains
     real(RP) :: dep_dnc_crg
     !
     real(RP) :: fac1, fac2, fac3, fac4, fac5, fac6
-    real(RP) :: r_rvaptem(KA)    ! 1/(Rvap*tem)
+    real(RP), intent(out) :: r_rvaptem(KA) ! work: 1/(Rvap*tem)
     real(RP) :: pv               ! vapor pressure
     real(RP) :: lvsw, lvsi       ! saturated vapor density
     real(RP) :: dlvsw, dlvsi     !
@@ -6337,7 +6853,7 @@ contains
     real(RP), parameter :: r_tau100day = 1.E-7_RP
     real(RP), parameter :: eps=1.E-30_RP
     !
-    real(RP) :: PLCdep(KA), PLRdep(KA), PNRdep(KA)
+    real(RP), intent(out) :: PLCdep(KA), PLRdep(KA), PNRdep(KA) ! work
     real(RP) :: dz
     !
     integer :: k,iqw
@@ -6362,7 +6878,9 @@ contains
        do k = KS, KE
           PQ(k,I_LCdep)  = PQ(k,I_LCdep)*fac_cndc_wrk
        end do
+#ifndef _OPENACC
        LOG_INFO("ATMOS_PHY_MP_SN14_update_by_phase_change",*) "taucnd:fac_cndc_wrk=",fac_cndc_wrk
+#endif
     end if
 
 !OCL XFILL
@@ -6872,7 +7390,9 @@ contains
        QA_MP,      &
        QTRC0,      &
        DENS0,      &
-       Crs         )
+       Crs, &
+       xc, xr, xi, xs, xg ) ! (work)
+    !$acc routine seq
     implicit none
 
     integer,  intent(in)  :: KA, KS, KE
@@ -6882,11 +7402,11 @@ contains
     real(RP), intent(out) :: Crs(KA,HYDRO_MAX)! Cross section             [cm]
 
     ! mass concentration[kg/m3] and mean particle mass[kg]
-    real(RP) :: xc(KA)
-    real(RP) :: xr(KA)
-    real(RP) :: xi(KA)
-    real(RP) :: xs(KA)
-    real(RP) :: xg(KA)
+    real(RP), intent(out) :: xc(KA) ! work
+    real(RP), intent(out) :: xr(KA) ! work
+    real(RP), intent(out) :: xi(KA) ! work
+    real(RP), intent(out) :: xs(KA) ! work
+    real(RP), intent(out) :: xg(KA) ! work
     ! radius of average mass
     real(RP) :: rc, rr
 
@@ -6932,6 +7452,7 @@ contains
        vt_xa, xq,    &
        rhoq,         &
        log_rho_fac_q )
+    !$acc routine seq
     implicit none
     integer,  intent(in)  :: KA, KS, KE
     real(RP), intent(out) :: vt_xa        (KA,HYDRO_MAX,2) ! terminal velocity of average mass
@@ -6980,6 +7501,7 @@ contains
        KA, KS, KE, &
        dq_xa, &
        xq )
+    !$acc routine seq
     implicit none
     integer,  intent(in)  :: KA, KS, KE
     real(RP), intent(out) :: dq_xa(KA,HYDRO_MAX)

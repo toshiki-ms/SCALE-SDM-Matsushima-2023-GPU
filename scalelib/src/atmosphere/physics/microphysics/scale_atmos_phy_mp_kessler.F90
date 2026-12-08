@@ -413,6 +413,7 @@ endif
        DENS0, RHOQ0,          &
        REFSTATE_dens_profile, &
        vterm                  )
+    !$acc routine vector
     implicit none
 
     integer,  intent(in)  :: KA, KS, KE
@@ -427,10 +428,12 @@ endif
     integer  :: k
     !---------------------------------------------------------------------------
 
+    !$acc loop vector
     do k = KS, KE
        vterm(k,I_hyd_QC) = 0.0_RP
     enddo
 
+    !$acc loop vector private(qr,zerosw)
     do k = KS, KE
        qr     = RHOQ0(k,I_hyd_QR) / DENS0(k)
        zerosw = 0.5_RP - sign(0.5_RP, qr - 1.E-12_RP )
@@ -448,7 +451,8 @@ endif
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        QTRC,           &
        mask_criterion, &
-       cldfrac         )
+       cldfrac,        &
+       device          )
     implicit none
     integer, intent(in) :: KA, KS, KE
     integer, intent(in) :: IA, IS, IE
@@ -459,10 +463,17 @@ endif
 
     real(RP), intent(out) :: cldfrac(KA,IA,JA)      ! cloud fraction (0 or 1)
 
+    logical,  intent(in), optional :: device        ! on the GPU: the arguments are present there (OpenACC builds)
+
+    logical  :: dev
     real(RP) :: qhydro
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
+    dev = .false.
+    if ( present(device) ) dev = device
+
+    !$acc parallel loop collapse(3) async default(present) private(qhydro) if(dev)
     do j  = JS, JE
     do i  = IS, IE
     do k  = KS, KE
@@ -480,7 +491,8 @@ endif
   subroutine ATMOS_PHY_MP_kessler_effective_radius( &
        KA, KS, KE, IA, IS, IE, JA, JS, JE, &
        DENS0, TEMP0, QTRC0, &
-       Re                   )
+       Re,                  &
+       device               )
     use scale_atmos_hydrometeor, only: &
        N_HYD, &
        I_HC, &
@@ -496,15 +508,23 @@ endif
 
     real(RP), intent(out) :: Re   (KA,IA,JA,N_HYD)   ! effective radius [cm]
 
+    logical,  intent(in), optional :: device         ! on the GPU: Re is present there (OpenACC builds)
+
     real(RP), parameter :: um2cm = 100.0_RP
+    logical :: dev
     !---------------------------------------------------------------------------
 
+    dev = .false.
+    if ( present(device) ) dev = device
+
+    !$acc kernels async default(present) if(dev)
 !OCL XFILL
     Re(:,:,:,I_HC) =   8.E-6_RP * um2cm
 !OCL XFILL
     Re(:,:,:,I_HR) = 100.E-6_RP * um2cm
 !OCL XFILL
     Re(:,:,:,I_HR+1:) = 0.0_RP
+    !$acc end kernels
 
     return
   end subroutine ATMOS_PHY_MP_kessler_effective_radius

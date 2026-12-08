@@ -28,6 +28,7 @@ module scale_atmos_hydrometeor
   public :: ATMOS_HYDROMETEOR_finalize
   public :: ATMOS_HYDROMETEOR_regist
   public :: ATMOS_HYDROMETEOR_LHV
+  public :: ATMOS_HYDROMETEOR_get_emask
   public :: ATMOS_HYDROMETEOR_LHS
   public :: ATMOS_HYDROMETEOR_LHF
   public :: ATMOS_HYDROMETEOR_entr
@@ -152,6 +153,15 @@ module scale_atmos_hydrometeor
 
   !-----------------------------------------------------------------------------
 contains
+  !-----------------------------------------------------------------------------
+  !> the factor of the temperature dependence of the latent heat (for the CUDA versions of routines
+  !> that compute it: lhv = LHV0 + ( CP_VAPOR - CP_WATER ) * ( temp - TEM00 ) * emask)
+  function ATMOS_HYDROMETEOR_get_emask() result(emask)
+    implicit none
+    real(RP) :: emask
+    emask = THERMODYN_EMASK
+  end function ATMOS_HYDROMETEOR_get_emask
+
   !-----------------------------------------------------------------------------
   !> Setup
   subroutine ATMOS_HYDROMETEOR_setup
@@ -387,6 +397,7 @@ contains
        KA, KS, KE, &
        temp, &
        lhv   )
+    !$acc routine seq
     implicit none
     integer,  intent(in)  :: KA, KS, KE
 
@@ -482,6 +493,7 @@ contains
        KA, KS, KE, &
        temp, &
        lhs   )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 

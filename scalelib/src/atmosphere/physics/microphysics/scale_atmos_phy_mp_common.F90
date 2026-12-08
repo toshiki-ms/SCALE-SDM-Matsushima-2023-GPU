@@ -32,6 +32,9 @@ module scale_atmos_phy_mp_common
   public :: ATMOS_PHY_MP_precipitation_upwind
   public :: ATMOS_PHY_MP_precipitation_semilag
   public :: ATMOS_PHY_MP_precipitation_momentum
+  public :: ATMOS_PHY_MP_precipitation_upwind_3D
+  public :: ATMOS_PHY_MP_precipitation_semilag_work
+  public :: ATMOS_PHY_MP_precipitation_momentum_3D
 
   interface ATMOS_PHY_MP_saturation_adjustment
      module procedure ATMOS_PHY_MP_saturation_adjustment_3D
@@ -65,7 +68,8 @@ contains
        QV, QTRC,       &
        RHOH,           &
        DENS_diff,      &
-       ENGI_diff       )
+       ENGI_diff,      &
+       device          )
     use scale_prc, only: &
        PRC_abort
     use scale_const, only: &
@@ -99,6 +103,8 @@ contains
     real(RP), intent(out), optional :: DENS_diff(KA,IA,JA)
     real(RP), intent(out), optional :: ENGI_diff(KA,IA,JA)
 
+    logical,  intent(in),  optional :: device ! on the GPU: the arguments are present there (OpenACC builds)
+
     real(RP) :: LHV(KA)
     real(RP) :: LHS(KA)
     real(RP) :: eng  (KA)
@@ -111,11 +117,15 @@ contains
     logical :: rhoh_out
     logical :: dens_out
     logical :: engi_out
+    logical :: dev
 
     integer  :: k, i, j, iq
     !---------------------------------------------------------------------------
 
     call PROF_rapstart('MP_filter', 3)
+
+    dev = .false.
+    if ( present(device) ) dev = device
 
     rhoh_out = present( RHOH )
     dens_out = present( DENS_diff )
@@ -132,6 +142,8 @@ contains
     !$omp        CVdry,CPdry,CV_VAPOR,CP_VAPOR,CV_WATER,CP_WATER,CV_ICE,CP_ICE, &
     !$omp        DENS,TEMP,CVtot,CPtot,QV,QTRC, &
     !$omp        RHOH,DENS_diff,ENGI_diff,rhoh_out,dens_out,engi_out,limit_negative)
+    !$acc parallel loop collapse(2) gang vector default(present) if(dev) &
+    !$acc private(LHV,LHS,eng,eng0,dens0,diffq) reduction(min:diffq_min)
     do j = JS, JE
     do i = IS, IE
 
@@ -188,8 +200,11 @@ contains
           do k = KS, KE
              if ( diffq(k) < - abs(limit_negative) ) then
                 diffq_min = min( diffq_min, diffq(k) )
+#ifndef _OPENACC
+                ! (host only; on the GPU the largest negative value is reported below)
                 LOG_ERROR("ATMOS_PHY_MP_negative_fixer",*) 'large negative is found'
                 LOG_ERROR_CONT(*) 'value = ', diffq(k), ' at (', k, ',', i, ',', j, ')'
+#endif
              end if
           end do
        end if
@@ -582,6 +597,179 @@ contains
   end subroutine ATMOS_PHY_MP_precipitation_upwind
 
   !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_MP_precipitation_upwind in all the columns at once (GPUs)
+  !! One thread computes one level: the level k needs only the tracers at k and k+1 at the entry, which
+  !! are given in RHOQ0, another array from RHOQ (the thread of k+1 updates RHOQ(k+1) in the same kernel).
+  !! Each level computes the fluxes at its two faces with the formulae and the order of the operations
+  !! of ATMOS_PHY_MP_precipitation_upwind, so the results differ from it only by the contraction into
+  !! fused multiply-adds. KS and KE are those given to ATMOS_PHY_MP_precipitation_upwind.
+  !! The arrays must be present on the device; the kernel is put on the default async queue.
+  subroutine ATMOS_PHY_MP_precipitation_upwind_3D( &
+       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+       QHA, QLA, QIA, &
+       TEMP, vterm, FDZ, RCDZ, dt,     &
+       BND_D, BND_U,                   &
+       RHOQ0,                          &
+       DENS, RHOQ, CPtot, CVtot, RHOE, &
+       mflx, sflx, esflx               )
+    use scale_const, only: &
+       GRAV  => CONST_GRAV
+    use scale_atmos_hydrometeor, only: &
+       CP_WATER, &
+       CP_ICE, &
+       CV_WATER, &
+       CV_ICE
+    implicit none
+    integer,  intent(in) :: KA, KS, KE
+    integer,  intent(in) :: IA, IS, IE
+    integer,  intent(in) :: JA, JS, JE
+    integer,  intent(in) :: QHA, QLA, QIA
+
+    real(RP), intent(in) :: TEMP (KA,IA,JA)
+    real(RP), intent(in) :: vterm(KA,QHA,IA,JA) ! terminal velocity of cloud mass
+    real(RP), intent(in) :: FDZ  (KA,IA,JA)
+    real(RP), intent(in) :: RCDZ (KA,IA,JA)
+    real(DP), intent(in) :: dt
+    logical,  intent(in) :: BND_D, BND_U
+    real(RP), intent(in) :: RHOQ0(KA,QHA,IA,JA) ! RHOQ at the entry
+
+    real(RP), intent(inout) :: DENS (KA,IA,JA)
+    real(RP), intent(inout) :: RHOQ (KA,QHA,IA,JA)
+    real(RP), intent(inout) :: CPtot(KA,IA,JA)
+    real(RP), intent(inout) :: CVtot(KA,IA,JA)
+    real(RP), intent(inout) :: RHOE (KA,IA,JA)
+
+    real(RP), intent(out)   :: mflx (KA,IA,JA)
+    real(RP), intent(out)   :: sflx (2,IA,JA) !> 1: rain, 2: snow
+    real(RP), intent(out)   :: esflx(IA,JA)
+
+    ! the fluxes at the bottom (k-1) and the top (k) faces of the level k
+    real(RP) :: qflx0, qflx1
+    real(RP) :: eflx0, eflx1
+    real(RP) :: mflx0, mflx1
+    real(RP) :: sflx1, sflx2, esflx0
+    real(RP) :: DENS_k, RHOE_k
+    real(RP) :: RHOCP, RHOCV
+    real(RP) :: dDENS
+    real(RP) :: CP, CV
+
+    integer  :: k, i, j, iq, kk
+    !---------------------------------------------------------------------------
+
+    !$acc parallel loop collapse(3) async default(present) &
+    !$acc private(qflx0,qflx1,eflx0,eflx1,mflx0,mflx1,sflx1,sflx2,esflx0,DENS_k,RHOE_k,RHOCP,RHOCV,dDENS,CP,CV)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       DENS_k = DENS(k,i,j)
+       RHOE_k = RHOE(k,i,j)
+       RHOCP  = CPtot(k,i,j) * DENS_k
+       RHOCV  = CVtot(k,i,j) * DENS_k
+       mflx0  = 0.0_RP
+       mflx1  = 0.0_RP
+       sflx1  = 0.0_RP
+       sflx2  = 0.0_RP
+       esflx0 = 0.0_RP
+
+       !$acc loop seq
+       do iq = 1, QHA
+
+          !--- mass flux for each tracer, upwind with vel < 0
+          if ( k == KS .and. BND_D ) then
+             qflx0 = vterm(KS,iq,i,j) * RHOQ0(KS,iq,i,j)
+          else
+             qflx0 = 0.5_RP * ( vterm(k,iq,i,j) + vterm(k-1,iq,i,j) ) * RHOQ0(k,iq,i,j)
+          end if
+          if ( k == KE .and. BND_U ) then
+             qflx1 = 0.0_RP
+          else
+             qflx1 = 0.5_RP * ( vterm(k+1,iq,i,j) + vterm(k,iq,i,j) ) * RHOQ0(k+1,iq,i,j)
+          end if
+
+          !--- update falling tracer
+          RHOQ(k,iq,i,j) = RHOQ0(k,iq,i,j) - dt * ( qflx1 - qflx0 ) * RCDZ(k,i,j)
+
+          ! QTRC(iq; iq>QLA+QLI) is not mass tracer, such as number density
+          if ( iq > QLA + QIA ) cycle
+
+          mflx0 = mflx0 + qflx0
+          mflx1 = mflx1 + qflx1
+
+          if ( iq > QLA ) then ! ice water
+             CP = CP_ICE
+             CV = CV_ICE
+             sflx2 = sflx2 + qflx0
+          else                 ! liquid water
+             CP = CP_WATER
+             CV = CV_WATER
+             sflx1 = sflx1 + qflx0
+          end if
+
+          !--- update density
+          dDENS = - ( qflx1 - qflx0 ) * RCDZ(k,i,j) * dt
+          RHOCP = RHOCP + CP * dDENS
+          RHOCV = RHOCV + CV * dDENS
+          DENS_k = DENS_k + dDENS
+
+          ! internal energy flux
+          eflx0 = qflx0 * TEMP(k,i,j) * CV
+          if ( k == KE .and. BND_U ) then
+             eflx1 = 0.0_RP
+          else
+             eflx1 = qflx1 * TEMP(k+1,i,j) * CV
+          end if
+          esflx0 = esflx0 + eflx0
+
+          !--- update internal energy
+          RHOE_k = RHOE_k - ( ( eflx1 - eflx0 )                & ! contribution with the transport of internal energy
+                            + qflx1 * FDZ(k,i,j) * GRAV        & ! contribution with the release of potential energy
+                            ) * RCDZ(k,i,j) * dt
+
+       end do
+
+       DENS (k,i,j) = DENS_k
+       RHOE (k,i,j) = RHOE_k
+       CPtot(k,i,j) = RHOCP / DENS_k
+       CVtot(k,i,j) = RHOCV / DENS_k
+
+       ! the mass flux at the bottom face; the lowest level also sets the levels below and the surface
+       ! fluxes, the highest level the levels above
+       mflx(k-1,i,j) = mflx0
+       if ( k == KS ) then
+          !$acc loop seq
+          do kk = 1, KS-2
+             mflx(kk,i,j) = 0.0_RP
+          end do
+          if ( BND_D ) then
+             sflx(1,i,j) = sflx1
+             sflx(2,i,j) = sflx2
+             esflx(i,j)  = esflx0
+          else
+             sflx(1,i,j) = 0.0_RP
+             sflx(2,i,j) = 0.0_RP
+             esflx(i,j)  = 0.0_RP
+          end if
+       end if
+       if ( k == KE ) then
+          if ( BND_U ) then
+             mflx(KE,i,j) = 0.0_RP
+          else
+             mflx(KE,i,j) = mflx1
+          end if
+          !$acc loop seq
+          do kk = KE+1, KA
+             mflx(kk,i,j) = 0.0_RP
+          end do
+       end if
+    end do
+    end do
+    end do
+
+    return
+  end subroutine ATMOS_PHY_MP_precipitation_upwind_3D
+
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_MP_precipitation_semilag_work with its work arrays here
 !OCL SERIAL
   subroutine ATMOS_PHY_MP_precipitation_semilag( &
        KA, KS, KE, QHA, QLA, QIA, &
@@ -589,6 +777,58 @@ contains
        i, j,                           &
        DENS, RHOQ, CPtot, CVtot, RHOE, &
        mflx, sflx, esflx               )
+    implicit none
+    integer,  intent(in) :: KA, KS, KE
+    integer,  intent(in) :: QHA, QLA, QIA
+
+    real(RP), intent(in) :: TEMP (KA)
+    real(RP), intent(in) :: vterm(KA,QHA) ! terminal velocity of cloud mass
+    real(RP), intent(in) :: FZ   (KA)
+    real(RP), intent(in) :: FDZ  (KA)
+    real(RP), intent(in) :: RCDZ (KA)
+    real(DP), intent(in) :: dt
+    integer,  intent(in) :: i, j         ! for debug
+
+    real(RP), intent(inout) :: DENS (KA)
+    real(RP), intent(inout) :: RHOQ (KA,QHA)
+    real(RP), intent(inout) :: CPtot(KA)
+    real(RP), intent(inout) :: CVtot(KA)
+    real(RP), intent(inout) :: RHOE (KA)
+
+    real(RP), intent(out)   :: mflx (KA)
+    real(RP), intent(out)   :: sflx (2) !> 1: rain, 2: snow
+    real(RP), intent(out)   :: esflx
+
+    real(RP) :: qflx(KA), eflx(KA), RHOCP(KA), RHOCV(KA)
+    real(RP) :: vtermh(KA), dvterm(KA), cdz(KA), rfdz2(KA), dist(KA)
+    integer  :: k_src(KA)
+    !---------------------------------------------------------------------------
+
+    call ATMOS_PHY_MP_precipitation_semilag_work( &
+         KA, KS, KE, QHA, QLA, QIA, &
+         TEMP, vterm, FZ, FDZ, RCDZ, dt, &
+         i, j,                           &
+         DENS, RHOQ, CPtot, CVtot, RHOE, &
+         mflx, sflx, esflx,              &
+         qflx, eflx, RHOCP, RHOCV,       &
+         vtermh, dvterm, cdz, rfdz2, dist, k_src )
+
+    return
+  end subroutine ATMOS_PHY_MP_precipitation_semilag
+
+  !-----------------------------------------------------------------------------
+  !> Semi-Lagrangian sedimentation in one column. The work arrays are arguments, so that the routine
+  !> has no automatic arrays and can run on the GPU (a column per gang, the levels over the vector lanes)
+!OCL SERIAL
+  subroutine ATMOS_PHY_MP_precipitation_semilag_work( &
+       KA, KS, KE, QHA, QLA, QIA, &
+       TEMP, vterm, FZ, FDZ, RCDZ, dt, &
+       i, j,                           &
+       DENS, RHOQ, CPtot, CVtot, RHOE, &
+       mflx, sflx, esflx, &
+       qflx, eflx, RHOCP, RHOCV, vtermh, dvterm, &
+       cdz, rfdz2, dist, k_src ) ! (work)
+    !$acc routine vector
     use scale_const, only: &
        GRAV  => CONST_GRAV
     use scale_atmos_hydrometeor, only: &
@@ -618,21 +858,21 @@ contains
     real(RP), intent(out)   :: sflx (2) !> 1: rain, 2: snow
     real(RP), intent(out)   :: esflx
 
-    real(RP) :: qflx(KA)
-    real(RP) :: eflx(KA)
-    real(RP) :: RHOCP(KA)
-    real(RP) :: RHOCV(KA)
+    real(RP), intent(out) :: qflx(KA) ! work
+    real(RP), intent(out) :: eflx(KA) ! work
+    real(RP), intent(out) :: RHOCP(KA) ! work
+    real(RP), intent(out) :: RHOCV(KA) ! work
     real(RP) :: dDENS
     real(RP) :: CP, CV
 
-    real(RP) :: vtermh(KA)
-    real(RP) :: dvterm(KA)
-    real(RP) :: cdz   (KA)
-    real(RP) :: rfdz2 (KA)
-    real(RP) :: dist  (KA)
+    real(RP), intent(out) :: vtermh(KA) ! work
+    real(RP), intent(out) :: dvterm(KA) ! work
+    real(RP), intent(out) :: cdz   (KA) ! work
+    real(RP), intent(out) :: rfdz2 (KA) ! work
+    real(RP), intent(out) :: dist  (KA) ! work
     real(RP) :: Z_src
     real(RP) :: flx
-    integer  :: k_src (KA)
+    integer, intent(out) :: k_src (KA) ! work
     integer  :: k_dst
 
     integer  :: k, iq
@@ -645,27 +885,34 @@ contains
     sflx(:) = 0.0_RP
     eflx(:) = 0.0_RP
 
+    !$acc loop vector
     do k = KS, KE
        RHOCP(k) = CPtot(k) * DENS(k)
        RHOCV(k) = CVtot(k) * DENS(k)
     end do
 
+    !$acc loop vector
     do k = KS, KE
        CDZ(k) = 1.0_RP / RCDZ(k)
     end do
+    !$acc loop vector
     do k = KS, KE-1
        rfdz2(k) = 1.0_RP / ( CDZ(k) + CDZ(k+1) )
     end do
 
+    !$acc loop seq
     do iq = 1, QHA
 
        qflx(:) = 0.0_RP
 
+       !$acc loop vector
        do k = KS, KE-1
           vtermh(k) = ( CDZ(k) * vterm(k+1,iq) + CDZ(k+1) * vterm(k,iq) ) * rfdz2(k)
        enddo
        vtermh(KS-1) = vterm(KS,iq)
+       vtermh(KE  ) = vterm(KE,iq) ! used only for dvterm(KE)
 
+       !$acc loop vector
        do k = KS, KE
           dvterm(k) = vtermh(k) - vtermh(k-1)
        enddo
@@ -673,6 +920,7 @@ contains
        ! Movement distance of the cell wall by the fall
        ! the midpoint method (second-order Runge-Kutta)
        ! dz/dt = v(z + v dt/2) ~ v(z) + v dt/2 dv/dz + 1/2 (v dt/2)^2 d^2v/dz^2
+       !$acc loop vector
        do k = KS, KE-1
           dist(k) = - vtermh(k)    * dt                                                                        &
                     + vtermh(k)    * dt**2 / 2.0_RP * ( dvterm(k+1)+dvterm(k) ) * rfdz2(k)                     &
@@ -684,6 +932,7 @@ contains
        dist(KS-1) = max( dist(KS-1), 0.0_RP )
 
        ! wall cannot overtake
+       !$acc loop seq
        do k = KE-2, KS-1, -1
           dist(k) = min( dist(k), dist(k+1) + CDZ(k+1) )
        end do
@@ -694,10 +943,12 @@ contains
 !        enddo
 
        ! search number of source cell
+       !$acc loop vector private(Z_src)
        do k_dst = KS-1, KE-1
           Z_src = FZ(k_dst) + dist(k_dst)
 
           k_src(k_dst) = k_dst
+          !$acc loop seq
           do k = k_dst, KE-1
              if (       Z_src >  FZ(k  ) &
                   .AND. Z_src <= FZ(k+1) ) then
@@ -721,7 +972,9 @@ contains
           CV = CV_WATER
        end if
 
+       !$acc loop vector private(flx)
        do k_dst = KS-1, KE-1
+          !$acc loop seq
           do k = k_dst, k_src(k_dst)-1
              flx = RHOQ(k+1,iq) * CDZ(k+1) / dt               ! sum column mass rhoq*dz
              qflx(k_dst) = qflx(k_dst) - flx
@@ -742,6 +995,7 @@ contains
 !        enddo
 
        !--- update falling tracer
+       !$acc loop vector
        do k  = KS, KE
           rhoq(k,iq) = rhoq(k,iq) - dt * ( qflx(k) - qflx(k-1) ) * RCDZ(k)
        enddo ! falling (water mass & number) tracer
@@ -754,6 +1008,7 @@ contains
        ! QTRC(iq; iq>QLA+QLI) is not mass tracer, such as number density
        if ( iq > QLA + QIA ) cycle
 
+       !$acc loop vector
        do k = KS-1, KE-1
           mflx(k) = mflx(k) + qflx(k)
        end do
@@ -765,6 +1020,7 @@ contains
        end if
 
        !--- update density
+       !$acc loop vector private(dDENS)
        do k = KS, KE
           dDENS = - ( qflx(k) - qflx(k-1) ) * RCDZ(k) * dt
           RHOCP(k) = RHOCP(k) + CP * dDENS
@@ -773,6 +1029,7 @@ contains
        end do
 
        !--- update internal energy
+       !$acc loop vector
        do k = KS, KE
           RHOE(k) = RHOE(k) - ( ( eflx(k) - eflx(k-1) )  & ! contribution with the transport of internal energy
                               + qflx(k) * FDZ(k) * GRAV  & ! contribution with the release of potential energy
@@ -782,13 +1039,14 @@ contains
 
     end do
 
+    !$acc loop vector
     do k = KS, KE
        CPtot(k) = RHOCP(k) / DENS(k)
        CVtot(k) = RHOCV(k) / DENS(k)
     end do
 
     return
-  end subroutine ATMOS_PHY_MP_precipitation_semilag
+  end subroutine ATMOS_PHY_MP_precipitation_semilag_work
 
   !-----------------------------------------------------------------------------
 !OCL SERIAL
@@ -868,5 +1126,83 @@ contains
 
     return
   end subroutine ATMOS_PHY_MP_precipitation_momentum
+
+  !-----------------------------------------------------------------------------
+  !> ATMOS_PHY_MP_precipitation_momentum in all the columns at once (GPUs)
+  !! One thread computes one level from the input fields, with the fluxes at the two faces in the
+  !! formulae of ATMOS_PHY_MP_precipitation_momentum.
+  !! The arrays must be present on the device; the kernel is put on the default async queue.
+  subroutine ATMOS_PHY_MP_precipitation_momentum_3D( &
+       KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+       DENS, MOMZ, U, V, mflx, &
+       RCDZ, RFDZ,             &
+       BND_D, BND_U,           &
+       MOMZ_t, RHOU_t, RHOV_t  )
+    implicit none
+
+    integer,  intent(in)  :: KA, KS, KE
+    integer,  intent(in)  :: IA, IS, IE
+    integer,  intent(in)  :: JA, JS, JE
+    real(RP), intent(in)  :: DENS  (KA,IA,JA)
+    real(RP), intent(in)  :: MOMZ  (KA,IA,JA)
+    real(RP), intent(in)  :: U     (KA,IA,JA)
+    real(RP), intent(in)  :: V     (KA,IA,JA)
+    real(RP), intent(in)  :: mflx  (KA,IA,JA)
+    real(RP), intent(in)  :: RCDZ  (KA,IA,JA)
+    real(RP), intent(in)  :: RFDZ  (KA,IA,JA)
+    logical,  intent(in)  :: BND_D
+    logical,  intent(in)  :: BND_U
+    real(RP), intent(inout) :: MOMZ_t(KA,IA,JA) ! the levels KS:KE are set
+    real(RP), intent(inout) :: RHOU_t(KA,IA,JA)
+    real(RP), intent(inout) :: RHOV_t(KA,IA,JA)
+
+    ! the fluxes at the bottom and the top faces
+    real(RP) :: flx0, flx1
+
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    !$acc parallel loop collapse(3) async default(present) private(flx0,flx1)
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+
+       !--- momentum z (half level)
+       if ( k == KE .and. BND_U ) then
+          MOMZ_t(k,i,j) = 0.0_RP
+       else
+          flx0 = ( mflx(k,i,j) + mflx(k-1,i,j) ) * MOMZ(k,i,j) / ( DENS(k+1,i,j) + DENS(k,i,j) )
+          if ( k == KE-1 .and. BND_U ) then
+             flx1 = 0.0_RP
+          else
+             flx1 = ( mflx(k+1,i,j) + mflx(k,i,j) ) * MOMZ(k+1,i,j) / ( DENS(k+2,i,j) + DENS(k+1,i,j) )
+          end if
+          MOMZ_t(k,i,j) = - ( flx1 - flx0 ) * RFDZ(k,i,j)
+       end if
+
+       !--- momentum x
+       flx0 = mflx(k-1,i,j) * U(k,i,j)
+       if ( k == KE .and. BND_U ) then
+          flx1 = 0.0_RP
+       else
+          flx1 = mflx(k,i,j) * U(k+1,i,j)
+       end if
+       RHOU_t(k,i,j) = - ( flx1 - flx0 ) * RCDZ(k,i,j)
+
+       !--- momentum y
+       flx0 = mflx(k-1,i,j) * V(k,i,j)
+       if ( k == KE .and. BND_U ) then
+          flx1 = 0.0_RP
+       else
+          flx1 = mflx(k,i,j) * V(k+1,i,j)
+       end if
+       RHOV_t(k,i,j) = - ( flx1 - flx0 ) * RCDZ(k,i,j)
+
+    end do
+    end do
+    end do
+
+    return
+  end subroutine ATMOS_PHY_MP_precipitation_momentum_3D
 
 end module scale_atmos_phy_mp_common

@@ -246,12 +246,14 @@ contains
 
     if ( .not. associated( ATMOS_DYN_FVM_fluxZ_XYW, ATMOS_DYN_FVM_fluxZ_XYW_ud5 ) ) then
        LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs ATMOS_DYN_FVM_FLUX_TYPE = "UD5"; ', &
-                                                                'set ATMOS_DYN_use_cuda = .false. in PARAM_ATMOS_DYN'
+                                                                'set ATMOS_DYN_use_cuda = .false. and ', &
+                                                                'ATMOS_DYN_check_cuda = .false. in PARAM_ATMOS_DYN'
        call PRC_abort
     endif
     if ( .not. ( BND_D .and. BND_U ) .or. TwoD ) then
        LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_cuda_init",*) 'the CUDA version needs walls at the bottom and the top ', &
-                                                                'and no TwoD; set ATMOS_DYN_use_cuda = .false. in PARAM_ATMOS_DYN'
+                                                                'and no TwoD; set ATMOS_DYN_use_cuda = .false. and ', &
+                                                                'ATMOS_DYN_check_cuda = .false. in PARAM_ATMOS_DYN'
        call PRC_abort
     endif
     if ( RP /= 8 ) then
