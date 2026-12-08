@@ -236,6 +236,7 @@ contains
     ATMOS_PHY_MP_Qe     (:,:,:,:) = UNDEF
     ATMOS_PHY_MP_Ne     (:,:,:,:) = UNDEF
     !$acc enter data copyin(ATMOS_PHY_MP_Qe) ! computed and read on the GPU
+    ! (CLDFRAC, Re and Ne go to the GPU at their first use, in ATMOS_PHY_MP_vars_get_diagnostic)
     DIAG_CLDFRAC = .false.
     DIAG_Re      = .false.
     DIAG_Qe      = .false.
@@ -292,9 +293,20 @@ contains
     deallocate( ATMOS_PHY_MP_SFLX_ENGI )
 
     ! diagnostices
+#ifdef _OPENACC
+    if ( acc_is_present(ATMOS_PHY_MP_CLDFRAC) ) then
+       !$acc exit data delete(ATMOS_PHY_MP_CLDFRAC)
+    end if
+    if ( acc_is_present(ATMOS_PHY_MP_Re) ) then
+       !$acc exit data delete(ATMOS_PHY_MP_Re)
+    end if
+    if ( acc_is_present(ATMOS_PHY_MP_Ne) ) then
+       !$acc exit data delete(ATMOS_PHY_MP_Ne)
+    end if
+#endif
+    !$acc exit data delete(ATMOS_PHY_MP_Qe)
     deallocate( ATMOS_PHY_MP_CLDFRAC )
     deallocate( ATMOS_PHY_MP_Re      )
-    !$acc exit data delete(ATMOS_PHY_MP_Qe)
     deallocate( ATMOS_PHY_MP_Qe      )
     deallocate( ATMOS_PHY_MP_Ne      )
 
@@ -680,7 +692,32 @@ contains
     real(RP), intent(out), optional :: Qe     (KA,IA,JA,N_HYD) !> mass ratio [kg/kg]
     real(RP), intent(out), optional :: Ne     (KA,IA,JA,N_HYD) !> number concentratio [1/m3]
 
+    logical :: dev ! the diagnostics are computed on the GPU (OpenACC builds)
     integer :: k, i, j, ih
+
+#ifdef _OPENACC
+    dev = .true.
+    ! the buffers of CLDFRAC, Re and Ne go to the GPU at their first use
+    if ( present(CLDFRAC) ) then
+       if ( .not. acc_is_present(ATMOS_PHY_MP_CLDFRAC) ) then
+          !$acc enter data copyin(ATMOS_PHY_MP_CLDFRAC)
+       end if
+    end if
+    if ( present(Re) ) then
+       if ( .not. acc_is_present(ATMOS_PHY_MP_Re) ) then
+          !$acc enter data copyin(ATMOS_PHY_MP_Re)
+       end if
+    end if
+    if ( present(Ne) ) then
+       if ( .not. acc_is_present(ATMOS_PHY_MP_Ne) ) then
+          !$acc enter data copyin(ATMOS_PHY_MP_Ne)
+       end if
+    end if
+#else
+    dev = .false.
+#endif
+    ! the schemes read the state on the GPU; in the preprocessor it is on the host, and it is copied for this call
+    !$acc data copyin(DENS, TEMP, QTRC) if(dev) async
 
     if ( present(CLDFRAC) ) then
        if ( .not. DIAG_CLDFRAC ) then
@@ -689,7 +726,8 @@ contains
              call ATMOS_PHY_MP_kessler_cloud_fraction( &
                   KA, KS, KE, IA, IS, IE, JA, JS, JE, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), ATMOS_PHY_MP_cldfrac_thleshold, & ! [IN]
-                  ATMOS_PHY_MP_CLDFRAC(:,:,:)                                ) ! [OUT]
+                  ATMOS_PHY_MP_CLDFRAC(:,:,:),                               & ! [OUT]
+                  device = dev                                               ) ! [IN]
           case ( 'TOMITA08' )
              call ATMOS_PHY_MP_tomita08_cloud_fraction( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
@@ -699,18 +737,34 @@ contains
              call ATMOS_PHY_MP_sn14_cloud_fraction( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), ATMOS_PHY_MP_cldfrac_thleshold, & ! [IN]
-                  ATMOS_PHY_MP_CLDFRAC(:,:,:)                                ) ! [OUT]
+                  ATMOS_PHY_MP_CLDFRAC(:,:,:),                               & ! [OUT]
+                  device = dev                                               ) ! [IN]
           case ( 'SUZUKI10' )
              call ATMOS_PHY_MP_suzuki10_cloud_fraction( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), ATMOS_PHY_MP_cldfrac_thleshold, & ! [IN]
                   ATMOS_PHY_MP_CLDFRAC(:,:,:)                                ) ! [OUT]
           case default
+             !$acc kernels async default(present) if(dev)
 !OCL XFILL
              ATMOS_PHY_MP_CLDFRAC(:,:,:) = 0.0_RP
+             !$acc end kernels
           end select
           DIAG_CLDFRAC = .true.
        end if
+#ifdef _OPENACC
+       if ( acc_is_present(CLDFRAC) ) then
+          !$acc parallel loop async collapse(3) default(present)
+          do j = JSB, JEB
+          do i = ISB, IEB
+          do k = KS, KE
+             CLDFRAC(k,i,j) = ATMOS_PHY_MP_CLDFRAC(k,i,j)
+          end do
+          end do
+          end do
+       else ! a host array of the caller
+          !$acc update host(ATMOS_PHY_MP_CLDFRAC)
+#endif
 !OCL XFILL
        do j = JSB, JEB
        do i = ISB, IEB
@@ -719,6 +773,9 @@ contains
        end do
        end do
        end do
+#ifdef _OPENACC
+       end if
+#endif
     end if
 
     if ( present(Re) ) then
@@ -728,7 +785,8 @@ contains
              call ATMOS_PHY_MP_kessler_effective_radius( &
                   KA, KS, KE, IA, IS, IE, JA, JS, JE, &
                   DENS(:,:,:), TEMP(:,:,:), QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Re(:,:,:,:)                             ) ! [OUT]
+                  ATMOS_PHY_MP_Re(:,:,:,:),                            & ! [OUT]
+                  device = dev                                         ) ! [IN]
           case ( 'TOMITA08' )
              call ATMOS_PHY_MP_tomita08_effective_radius( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
@@ -738,18 +796,36 @@ contains
              call ATMOS_PHY_MP_sn14_effective_radius( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   DENS(:,:,:), TEMP(:,:,:), QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Re(:,:,:,:)                             ) ! [OUT]
+                  ATMOS_PHY_MP_Re(:,:,:,:),                            & ! [OUT]
+                  device = dev                                         ) ! [IN]
           case ( 'SUZUKI10' )
              call ATMOS_PHY_MP_suzuki10_effective_radius( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   DENS(:,:,:), TEMP(:,:,:), QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
                   ATMOS_PHY_MP_Re(:,:,:,:)                             ) ! [OUT]
           case default
+             !$acc kernels async default(present) if(dev)
 !OCL XFILL
              ATMOS_PHY_MP_Re(:,:,:,:) = 0.0_RP
+             !$acc end kernels
           end select
           DIAG_Re = .true.
        end if
+#ifdef _OPENACC
+       if ( acc_is_present(Re) ) then
+          !$acc parallel loop async collapse(4) default(present)
+          do ih = 1, N_HYD
+          do j = JSB, JEB
+          do i = ISB, IEB
+          do k = KS, KE
+             Re(k,i,j,ih) = ATMOS_PHY_MP_Re(k,i,j,ih)
+          end do
+          end do
+          end do
+          end do
+       else ! a host array of the caller
+          !$acc update host(ATMOS_PHY_MP_Re)
+#endif
 !OCL XFILL
        do ih = 1, N_HYD
        do j = JSB, JEB
@@ -760,6 +836,9 @@ contains
        end do
        end do
        end do
+#ifdef _OPENACC
+       end if
+#endif
     end if
 
     if ( present(Qe) ) then
@@ -779,7 +858,8 @@ contains
              call ATMOS_PHY_MP_sn14_qtrc2qhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Qe(:,:,:,:)   ) ! [OUT]
+                  ATMOS_PHY_MP_Qe(:,:,:,:),  & ! [OUT]
+                  device = dev               ) ! [IN]
           case ( 'SUZUKI10' )
              call ATMOS_PHY_MP_suzuki10_qtrc2qhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
@@ -832,7 +912,8 @@ contains
              call ATMOS_PHY_MP_sn14_qtrc2nhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
                   QTRC(:,:,:,QS_MP+1:QE_MP), & ! [IN]
-                  ATMOS_PHY_MP_Ne(:,:,:,:)   ) ! [OUT]
+                  ATMOS_PHY_MP_Ne(:,:,:,:),  & ! [OUT]
+                  device = dev               ) ! [IN]
           case ( 'SUZUKI10' )
              call ATMOS_PHY_MP_suzuki10_qtrc2nhyd( &
                   KA, KS, KE, IA, ISB, IEB, JA, JSB, JEB, &
@@ -841,6 +922,21 @@ contains
           end select
           DIAG_Ne = .true.
        end if
+#ifdef _OPENACC
+       if ( acc_is_present(Ne) ) then
+          !$acc parallel loop async collapse(4) default(present)
+          do ih = 1, N_HYD
+          do j = JSB, JEB
+          do i = ISB, IEB
+          do k = KS, KE
+             Ne(k,i,j,ih) = ATMOS_PHY_MP_Ne(k,i,j,ih)
+          end do
+          end do
+          end do
+          end do
+       else ! a host array of the caller
+          !$acc update host(ATMOS_PHY_MP_Ne)
+#endif
 !OCL XFILL
        do ih = 1, N_HYD
        do j = JSB, JEB
@@ -851,7 +947,12 @@ contains
        end do
        end do
        end do
+#ifdef _OPENACC
+       end if
+#endif
     end if
+
+    !$acc end data
 
     return
   end subroutine ATMOS_PHY_MP_vars_get_diagnostic

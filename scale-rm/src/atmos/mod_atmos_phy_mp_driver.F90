@@ -19,6 +19,10 @@ module mod_atmos_phy_mp_driver
   use scale_prof
   use scale_atmos_grid_cartesC_index
   use scale_tracer
+#ifdef _OPENACC
+  use openacc, only: &
+     acc_is_present
+#endif
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -89,6 +93,29 @@ module mod_atmos_phy_mp_driver
   integer, private              :: hist_nf_engi_id
   integer, private              :: monit_nf_mass_id
   integer, private              :: monit_nf_engi_id
+
+#ifdef _OPENACC
+  ! work arrays of ATMOS_PHY_MP_driver_calc_tendency, kept on the device between its calls and released at
+  ! the finalization (arrays created per call would be released only after the queue has drained (NVHPC),
+  ! so the call would end with a wait)
+  real(RP), private, allocatable :: RHOE_t(:,:,:), TEMP1(:,:,:), CPtot1(:,:,:), CVtot1(:,:,:), CCN(:,:,:)
+  real(RP), private, allocatable, target :: QTRC1(:,:,:,:)
+  real(RP), private, allocatable :: CPtot_t(:,:,:), CVtot_t(:,:,:), precip(:,:)
+  ! the column arrays of the sedimentation for all the columns
+  real(RP), private, allocatable :: vterm(:,:,:,:)
+  real(RP), private, allocatable :: FLX_hydro(:,:,:), DENS2(:,:,:), TEMP2(:,:,:), PRES2(:,:,:)
+  real(RP), private, allocatable :: CPtot2(:,:,:), CVtot2(:,:,:), RHOE(:,:,:), RHOE2(:,:,:)
+  real(RP), private, allocatable :: RHOQ(:,:,:,:), RHOQ2(:,:,:,:)
+  real(RP), private, allocatable :: RHOQ0(:,:,:,:) ! RHOQ2 at the entry of a step (upwind)
+  real(RP), private, allocatable :: mflux(:,:,:), sflux(:,:,:), eflux_2d(:,:)
+  real(RP), private, allocatable :: FZ(:,:,:), FDZ(:,:,:), RFDZ(:,:,:), RCDZ(:,:,:)
+  real(RP), private, allocatable :: wk(:,:,:,:) ! work arrays of the column routines
+  integer,  private, allocatable :: iwk(:,:,:)
+  real(RP), private, allocatable :: vterm_hist(:,:,:,:)
+  ! work arrays of the negative fixer in ATMOS_PHY_MP_driver_adjustment
+  real(RP), private, allocatable :: RHOH_nf(:,:,:), DENS_nf(:,:,:), ENGI_nf(:,:,:)
+  logical,  private :: refstate_on_device = .false. ! REFSTATE_dens was put on the device here
+#endif
   !-----------------------------------------------------------------------------
 contains
   !-----------------------------------------------------------------------------
@@ -523,6 +550,10 @@ contains
     use mod_atmos_admin, only: &
        ATMOS_PHY_MP_TYPE, &
        ATMOS_sw_phy_mp
+#ifdef _OPENACC
+    use scale_atmos_refstate, only: &
+       REFSTATE_dens => ATMOS_REFSTATE_dens
+#endif
     use scale_atmos_phy_mp_tomita08, only: &
        ATMOS_PHY_MP_Tomita08_finalize
     use scale_atmos_phy_mp_sn14, only: &
@@ -554,6 +585,40 @@ contains
     if ( allocated(HIST_hyd_id) ) deallocate( HIST_hyd_id )
     if ( allocated(HIST_crg_id) ) deallocate( HIST_crg_id )
     if ( allocated(hist_vterm_id) ) deallocate( hist_vterm_id )
+
+#ifdef _OPENACC
+    ! the work arrays of the tendency (a later run in the process, e.g. the next iteration of a bulk job,
+    ! may need other shapes)
+    !$acc wait
+    if ( allocated(RHOE_t) ) then
+       !$acc exit data delete(RHOE_t, CCN, CPtot_t, CVtot_t, precip)
+       deallocate( RHOE_t, CCN, CPtot_t, CVtot_t, precip )
+    end if
+    if ( allocated(TEMP1) ) then
+       !$acc exit data delete(TEMP1, CPtot1, CVtot1, QTRC1)
+       deallocate( TEMP1, CPtot1, CVtot1, QTRC1 )
+    end if
+    if ( allocated(DENS2) ) then
+       !$acc exit data delete(vterm, FLX_hydro, DENS2, TEMP2, PRES2, CPtot2, CVtot2, RHOE, RHOE2, &
+       !$acc                  RHOQ, RHOQ2, RHOQ0, mflux, sflux, eflux_2d, FZ, FDZ, RFDZ, RCDZ, wk, iwk)
+       deallocate( vterm, FLX_hydro, DENS2, TEMP2, PRES2, CPtot2, CVtot2, RHOE, RHOE2, &
+                   RHOQ, RHOQ2, RHOQ0, mflux, sflux, eflux_2d, FZ, FDZ, RFDZ, RCDZ, wk, iwk )
+    end if
+    if ( allocated(vterm_hist) ) then
+       !$acc exit data delete(vterm_hist)
+       deallocate( vterm_hist )
+    end if
+    if ( allocated(RHOH_nf) ) then
+       !$acc exit data delete(RHOH_nf, DENS_nf, ENGI_nf)
+       deallocate( RHOH_nf, DENS_nf, ENGI_nf )
+    end if
+    ! the reference state is released here before its host array (the finalization of the reference state
+    ! comes later)
+    if ( refstate_on_device ) then
+       !$acc exit data delete(REFSTATE_dens)
+       refstate_on_device = .false.
+    end if
+#endif
 
     return
   end subroutine ATMOS_PHY_MP_driver_finalize
@@ -591,16 +656,25 @@ contains
     use scale_monitor, only: &
        MONITOR_put
 
-    real(RP) :: RHOH  (KA,IA,JA)
-    real(RP) :: DENS_d(KA,IA,JA)
-    real(RP) :: ENGI_d(KA,IA,JA)
+#ifndef _OPENACC
+    real(RP) :: RHOH_nf(KA,IA,JA)
+    real(RP) :: DENS_nf(KA,IA,JA)
+    real(RP) :: ENGI_nf(KA,IA,JA)
+#endif
     real(RP) :: Rtot
 
     logical :: do_put_rhoh
     logical :: do_put_dens
     logical :: do_put_engi
+    logical :: dev ! the state is on the GPU (OpenACC builds)
 
     integer :: k, i, j, iq
+
+#ifdef _OPENACC
+    dev = acc_is_present(TEMP)
+#else
+    dev = .false.
+#endif
 
     if ( MP_do_negative_fixer .and. (.not. ATMOS_HYDROMETEOR_dry) ) then
 
@@ -610,26 +684,35 @@ contains
 
        if ( monit_nf_mass_id > 0 .or. monit_nf_engi_id > 0 .or. &
             do_put_rhoh .or. do_put_dens .or. do_put_engi ) then
+#ifdef _OPENACC
+          if ( .not. allocated(RHOH_nf) ) then
+             allocate( RHOH_nf(KA,IA,JA), DENS_nf(KA,IA,JA), ENGI_nf(KA,IA,JA) )
+             !$acc enter data create(RHOH_nf, DENS_nf, ENGI_nf)
+          end if
+#endif
           call ATMOS_PHY_MP_negative_fixer( &
                KA, KS, KE, IA, IS, IE, JA, JS, JE, QLA, QIA, &
                MP_limit_negative,                           & ! [IN]
                DENS_av(:,:,:), TEMP(:,:,:),                 & ! [INOUT]
                CVtot(:,:,:), CPtot(:,:,:),                  & ! [INOUT]
                QTRC_av(:,:,:,I_QV), QTRC_av(:,:,:,QHS:QHE), & ! [INOUT]
-               RHOH = RHOH,                                 & ! [OUT, optional]
-               DENS_diff = DENS_d, ENGI_diff = ENGI_d )       ! [OUT, optional]
+               RHOH = RHOH_nf,                              & ! [OUT, optional]
+               DENS_diff = DENS_nf, ENGI_diff = ENGI_nf,    & ! [OUT, optional]
+               device = dev                                 ) ! [IN]
        else
           call ATMOS_PHY_MP_negative_fixer( &
                KA, KS, KE, IA, IS, IE, JA, JS, JE, QLA, QIA, &
                MP_limit_negative,                            & ! [IN]
                DENS_av(:,:,:), TEMP(:,:,:),                  & ! [INOUT]
                CVtot(:,:,:), CPtot(:,:,:),                   & ! [INOUT]
-               QTRC_av(:,:,:,I_QV), QTRC_av(:,:,:,QHS:QHE) )   ! [INOUT]
+               QTRC_av(:,:,:,I_QV), QTRC_av(:,:,:,QHS:QHE),  & ! [INOUT]
+               device = dev                                  ) ! [IN]
        end if
 
        !$omp parallel private(Rtot)
 
        !$omp do
+       !$acc parallel loop collapse(3) async default(present) if(dev)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -643,6 +726,7 @@ contains
        ! for non-mass tracers, such as number density
        do iq = QHE+1, QA_MP
        !$omp do
+       !$acc parallel loop collapse(3) async default(present) if(dev)
        do j = JS, JE
        do i = IS, IE
        do k = KS, KE
@@ -657,38 +741,41 @@ contains
 
        if ( do_put_rhoh ) then
           !$omp parallel do
+          !$acc parallel loop collapse(3) async default(present) if(dev)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
-             RHOH(k,i,j) = RHOH(k,i,j) / dt
+             RHOH_nf(k,i,j) = RHOH_nf(k,i,j) / dt
           end do
           end do
           end do
-          call FILE_HISTORY_put( hist_nf_rhoh_id, RHOH(:,:,:) )
+          call FILE_HISTORY_put( hist_nf_rhoh_id, RHOH_nf(:,:,:) )
        end if
        if ( monit_nf_mass_id > 0 .or. do_put_dens ) then
           !$omp parallel do
+          !$acc parallel loop collapse(3) async default(present) if(dev)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
-             DENS_d(k,i,j) = DENS_d(k,i,j) / dt
+             DENS_nf(k,i,j) = DENS_nf(k,i,j) / dt
           end do
           end do
           end do
-          call FILE_HISTORY_put( hist_nf_dens_id, DENS_d(:,:,:) )
-          call MONITOR_put( monit_nf_mass_id, DENS_d(:,:,:) )
+          call FILE_HISTORY_put( hist_nf_dens_id, DENS_nf(:,:,:) )
+          call MONITOR_put( monit_nf_mass_id, DENS_nf(:,:,:) )
        end if
        if ( monit_nf_engi_id > 0 .or. do_put_engi ) then
           !$omp parallel do
+          !$acc parallel loop collapse(3) async default(present) if(dev)
           do j = JS, JE
           do i = IS, IE
           do k = KS, KE
-             ENGI_d(k,i,j) = ENGI_d(k,i,j) / dt
+             ENGI_nf(k,i,j) = ENGI_nf(k,i,j) / dt
           end do
           end do
           end do
-          call FILE_HISTORY_put( hist_nf_engi_id, ENGI_d(:,:,:) )
-          call MONITOR_put( monit_nf_engi_id, ENGI_d(:,:,:) )
+          call FILE_HISTORY_put( hist_nf_engi_id, ENGI_nf(:,:,:) )
+          call MONITOR_put( monit_nf_engi_id, ENGI_nf(:,:,:) )
        end if
 
     end if
@@ -744,9 +831,12 @@ contains
        QLE,   &
        QIA
     use scale_atmos_phy_mp_common, only: &
-       ATMOS_PHY_MP_precipitation_upwind,  &
-       ATMOS_PHY_MP_precipitation_semilag, &
-       ATMOS_PHY_MP_precipitation_momentum
+       ATMOS_PHY_MP_precipitation_upwind,       &
+       ATMOS_PHY_MP_precipitation_upwind_3D,    &
+       ATMOS_PHY_MP_precipitation_semilag,      &
+       ATMOS_PHY_MP_precipitation_semilag_work, &
+       ATMOS_PHY_MP_precipitation_momentum,     &
+       ATMOS_PHY_MP_precipitation_momentum_3D
     use scale_atmos_refstate, only: &
        REFSTATE_dens => ATMOS_REFSTATE_dens
     use scale_atmos_phy_mp_kessler, only: &
@@ -757,7 +847,7 @@ contains
        ATMOS_PHY_MP_TOMITA08_terminal_velocity
     use scale_atmos_phy_mp_sn14, only: &
        ATMOS_PHY_MP_sn14_tendency, &
-       ATMOS_PHY_MP_sn14_terminal_velocity
+       ATMOS_PHY_MP_sn14_terminal_velocity_work
     use scale_atmos_phy_mp_suzuki10, only: &
        ATMOS_PHY_MP_suzuki10_tendency, &
        ATMOS_PHY_MP_suzuki10_terminal_velocity, &
@@ -830,13 +920,7 @@ contains
 
     logical, intent(in) :: update_flag
 
-#ifdef _OPENACC
-    ! work arrays kept on the device between calls: arrays created per call would be released only
-    ! after the queue has drained (NVHPC), so the call would end with a wait
-    real(RP), allocatable, save :: RHOE_t(:,:,:), TEMP1(:,:,:), CPtot1(:,:,:), CVtot1(:,:,:), CCN(:,:,:)
-    real(RP), allocatable, save, target :: QTRC1(:,:,:,:)
-    real(RP), allocatable, save :: CPtot_t(:,:,:), CVtot_t(:,:,:), precip(:,:)
-#else
+#ifndef _OPENACC
     real(RP) :: RHOE_t(KA,IA,JA)
     real(RP) :: TEMP1 (KA,IA,JA)
     real(RP) :: CPtot1(KA,IA,JA)
@@ -844,6 +928,10 @@ contains
     real(RP) :: CCN   (KA,IA,JA)
     real(RP), target :: QTRC1(KA,IA,JA,QS_MP:QE_MP)
 #endif
+#ifdef _OPENACC
+    ! (the column arrays of the sedimentation are module arrays for all the columns;
+    !  macros below make the column code refer to the column (i,j) of them)
+#else
     real(RP) :: vterm (KA,QS_MP+1:QE_MP)
 
     real(RP) :: FLX_hydro(KA)
@@ -865,6 +953,11 @@ contains
     real(RP) :: RFDZ(KA)
     real(RP) :: RCDZ(KA)
 
+    ! work arrays of the column routines of the sedimentation
+    real(RP) :: wk (KA,9)
+    integer  :: iwk(KA)
+#endif
+
 #ifndef _OPENACC
     real(RP) :: CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA)
     real(RP) :: precip   (IA,JA)
@@ -877,7 +970,9 @@ contains
     logical  :: HIST_crg_sw(N_HYD)
 
     ! for history output
+#ifndef _OPENACC
     real(RP), allocatable :: vterm_hist(:,:,:,:)
+#endif
     integer :: hist_vterm_idx(QS_MP+1:QE_MP)
     logical :: flag
     integer :: ih
@@ -897,27 +992,68 @@ contains
     !---------------------------------------------------------------------------
 
 #ifdef _OPENACC
-    ! only Kessler and SDM run on the GPU, without the bulk sedimentation
-    if ( ATMOS_PHY_MP_TYPE /= 'KESSLER' .and. ATMOS_PHY_MP_TYPE /= 'SDM' ) then
+    ! Kessler, SN14 and SDM run on the GPU; the bulk sedimentation with Kessler and SN14
+    if ( ATMOS_PHY_MP_TYPE /= 'KESSLER' .and. ATMOS_PHY_MP_TYPE /= 'SN14' .and. ATMOS_PHY_MP_TYPE /= 'SDM' ) then
        LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) trim(ATMOS_PHY_MP_TYPE), ' is not available in the GPU build'
        call PRC_abort
     end if
-    if ( MP_do_precipitation ) then
-       LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) 'MP_do_precipitation is not available in the GPU build'
+    if ( MP_do_precipitation .and. ATMOS_PHY_MP_TYPE == 'SDM' ) then
+       LOG_ERROR("ATMOS_PHY_MP_driver_calc_tendency",*) 'MP_do_precipitation is not available with SDM in the GPU build'
        call PRC_abort
     end if
     if ( .not. allocated(RHOE_t) ) then
-       allocate( RHOE_t(KA,IA,JA), TEMP1(KA,IA,JA), CPtot1(KA,IA,JA), CVtot1(KA,IA,JA), CCN(KA,IA,JA) )
-       allocate( QTRC1(KA,IA,JA,QS_MP:QE_MP), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA), precip(IA,JA) )
-       !$acc enter data create(RHOE_t, TEMP1, CPtot1, CVtot1, CCN, QTRC1, CPtot_t, CVtot_t, precip)
+       allocate( RHOE_t(KA,IA,JA), CCN(KA,IA,JA), CPtot_t(KA,IA,JA), CVtot_t(KA,IA,JA), precip(IA,JA) )
+       !$acc enter data create(RHOE_t, CCN, CPtot_t, CVtot_t, precip)
     end if
+    ! the state copies of the Kessler adjustment
+    if ( ATMOS_PHY_MP_TYPE == 'KESSLER' .and. ( .not. allocated(TEMP1) ) ) then
+       allocate( TEMP1(KA,IA,JA), CPtot1(KA,IA,JA), CVtot1(KA,IA,JA), QTRC1(KA,IA,JA,QS_MP:QE_MP) )
+       !$acc enter data create(TEMP1, CPtot1, CVtot1, QTRC1)
+    end if
+    if ( MP_do_precipitation .and. ( .not. allocated(DENS2) ) ) then
+       allocate( vterm(KA,QS_MP+1:QE_MP,IA,JA) )
+       allocate( FLX_hydro(KA,IA,JA), DENS2(KA,IA,JA), TEMP2(KA,IA,JA), PRES2(KA,IA,JA) )
+       allocate( CPtot2(KA,IA,JA), CVtot2(KA,IA,JA), RHOE(KA,IA,JA), RHOE2(KA,IA,JA) )
+       allocate( RHOQ(KA,QS_MP+1:QE_MP,IA,JA), RHOQ2(KA,QS_MP+1:QE_MP,IA,JA) )
+       allocate( mflux(KA,IA,JA), sflux(2,IA,JA), eflux_2d(IA,JA) )
+       allocate( FZ(KA,IA,JA), FDZ(KA,IA,JA), RFDZ(KA,IA,JA), RCDZ(KA,IA,JA) )
+       if ( ATMOS_PHY_PRECIP_TYPE == 'Semilag' ) then
+          allocate( wk(KA,9,IA,JA), iwk(KA,IA,JA), RHOQ0(1,1,1,1) ) ! RHOQ0 is used by the upwind scheme only
+       else
+          allocate( wk(KA,2,IA,JA), iwk(1,1,1), RHOQ0(KA,QS_MP+1:QE_MP,IA,JA) ) ! wk: the terminal velocity of SN14
+       end if
+       !$acc enter data create(vterm, FLX_hydro, DENS2, TEMP2, PRES2, CPtot2, CVtot2, RHOE, RHOE2, &
+       !$acc                   RHOQ, RHOQ2, RHOQ0, mflux, sflux, eflux_2d, FZ, FDZ, RFDZ, RCDZ, wk, iwk)
+    end if
+
+    ! the column (i,j) of the column arrays of the sedimentation
+#define vterm(k,iq)  vterm(k,iq,i,j)
+#define FLX_hydro(k) FLX_hydro(k,i,j)
+#define DENS2(k)     DENS2(k,i,j)
+#define TEMP2(k)     TEMP2(k,i,j)
+#define PRES2(k)     PRES2(k,i,j)
+#define CPtot2(k)    CPtot2(k,i,j)
+#define CVtot2(k)    CVtot2(k,i,j)
+#define RHOE(k)      RHOE(k,i,j)
+#define RHOE2(k)     RHOE2(k,i,j)
+#define RHOQ(k,iq)   RHOQ(k,iq,i,j)
+#define RHOQ2(k,iq)  RHOQ2(k,iq,i,j)
+#define mflux(k)     mflux(k,i,j)
+#define sflux(n)     sflux(n,i,j)
+#define eflux        eflux_2d(i,j)
+#define FZ(k)        FZ(k,i,j)
+#define FDZ(k)       FDZ(k,i,j)
+#define RFDZ(k)      RFDZ(k,i,j)
+#define RCDZ(k)      RCDZ(k,i,j)
+#define wk(k,n)      wk(k,n,i,j)
+#define iwk(k)       iwk(k,i,j)
 #endif
 
     !$acc data present(DENS, PRES, TEMP, QTRC, CVtot, CPtot, CCN_t, &
     !$acc      DENS_t, MOMZ_t, RHOU_t, RHOV_t, RHOT_t, RHOQ_t, RHOH, &
     !$acc      DENS_t_MP, MOMZ_t_MP, RHOU_t_MP, RHOV_t_MP, RHOT_t_MP, RHOQ_t_MP, RHOH_MP, &
     !$acc      EVAPORATE, SFLX_rain, SFLX_snow, &
-    !$acc      RHOE_t, TEMP1, CPtot1, CVtot1, CCN, QTRC1, CPtot_t, CVtot_t, precip) async
+    !$acc      RHOE_t, CCN, CPtot_t, CVtot_t, precip) async
 
     if ( update_flag ) then
 
@@ -930,7 +1066,7 @@ contains
 
        select case ( ATMOS_PHY_MP_TYPE )
        case ( 'KESSLER' )
-          !$acc kernels
+          !$acc kernels present(TEMP1, QTRC1, CVtot1, CPtot1)
 !OCL XFILL
           TEMP1(:,:,:) = TEMP(:,:,:)
 !OCL XFILL
@@ -1236,11 +1372,41 @@ contains
                 hist_vterm_idx(iq) = ih
              end if
           end do
+#ifdef _OPENACC
+          ! the reference state goes to the GPU at the first call of the dynamics, which comes after
+          ! the first call of the physics
+          if ( .not. acc_is_present(REFSTATE_dens) ) then
+             !$acc enter data copyin(REFSTATE_dens)
+             refstate_on_device = .true.
+          end if
+          if ( allocated(vterm_hist) ) then
+             if ( size(vterm_hist,4) < ih ) then
+                !$acc exit data delete(vterm_hist)
+                deallocate( vterm_hist )
+             end if
+          end if
+          if ( ih > 0 ) then
+             if ( .not. allocated(vterm_hist) ) then
+                allocate( vterm_hist(KA,IA,JA,ih) )
+                !$acc enter data create(vterm_hist)
+             end if
+             !$acc kernels async default(present)
+             vterm_hist(:,:,:,:) = 0.0_RP
+             !$acc end kernels
+          end if
+#else
           if ( ih > 0 ) then
              allocate( vterm_hist(KA,IA,JA,ih) )
              vterm_hist(:,:,:,:) = 0.0_RP
           end if
+#endif
 
+#ifdef _OPENACC
+          ! On the GPU, the column arrays below are those of all the columns (see the macros at the top),
+          ! the loop of the steps is outside the kernels, and each part of the column loop is a kernel over
+          ! all the columns (the transport and the momentum over all the grid points)
+          !$acc parallel loop collapse(2) gang async default(present)
+#else
           !$omp parallel do default(none) OMP_SCHEDULE_ collapse(2) &
           !$omp shared (KA,KS,KE,IS,IE,JS,JE,QS_MP,QE_MP,QHA,QHS,QHE,QLA,QIA, &
           !$omp         QA_LT,QS_LT,QE_LT, &
@@ -1258,26 +1424,38 @@ contains
           !$omp         FZ,FDZ,RFDZ,RCDZ, &
           !$omp         DENS2,TEMP2,PRES2,CPtot2,CVtot2,RHOE,RHOE2,RHOQ,RHOQ2, &
           !$omp         RHOQ2_crg,mflux_crg,sflux_crg,eflux_crg, &
-          !$omp         vterm,mflux,sflux,eflux,FLX_hydro,CP_t,CV_t)
+          !$omp         vterm,mflux,sflux,eflux,FLX_hydro,CP_t,CV_t,wk,iwk)
+#endif
           do j = JS, JE
           do i = IS, IE
 
              FZ(1:KA) = REAL_FZ(1:KA,i,j)
              ! the levels of the sedimentation are KS-1 to KE+2 at most (with vertical neighbours); only heights and
              ! faces within the column are read: FDZ up to KA-1 (KE+1 with KHALO = 2), RCDZ from level 2
+             !$acc loop vector
              do k = KS-1, min( KE+2, KA-1 )
                 FDZ(k) = REAL_CZ(k+1,i,j) - REAL_CZ(k  ,i,j)
                 RFDZ(k) = 1.0_RP / FDZ(k)
              enddo
+             !$acc loop vector
              do k = max( KS-1, 2 ), min( KE+2, KA )
                 RCDZ(k) = 1.0_RP / ( REAL_FZ(k  ,i,j) - REAL_FZ(k-1,i,j) )
              enddo
+#ifdef _OPENACC
+          end do
+          end do
+#endif
 
              KKS = KS-1
              if( BND_D ) KKS = KS
              KKE = KE+2
              if( BND_U ) KKE = KE
 
+#ifdef _OPENACC
+          !$acc parallel loop collapse(3) async default(present)
+          do j = JS, JE
+          do i = IS, IE
+#endif
              do k = KKS, KKE
                 DENS2(k)  = DENS(k,i,j)
                 TEMP2(k)  = TEMP(k,i,j)
@@ -1287,13 +1465,26 @@ contains
                 RHOE(k)   = TEMP(k,i,j) * CVtot(k,i,j) * DENS2(k)
                 RHOE2(k)  = RHOE(k)
              end do
+#ifdef _OPENACC
+          end do
+          end do
+
+          !$acc parallel loop collapse(4) async default(present)
+          do j = JS, JE
+          do i = IS, IE
+#endif
              do iq = QS_MP+1, QE_MP
              do k = KKS, KKE
                 RHOQ (k,iq) = DENS2(k) * QTRC(k,i,j,iq) + RHOQ_t_MP(k,i,j,iq) * dt_MP
                 RHOQ2(k,iq) = RHOQ(k,iq)
              end do
              end do
+#ifdef _OPENACC
+          end do
+          end do
+#endif
 
+#ifndef _OPENACC
              if( flg_lt ) then
                 do iq = QS_LT, QE_LT
                 do k = KS, KE
@@ -1301,11 +1492,21 @@ contains
                 end do
                 end do
              endif
+#endif
 
+#ifdef _OPENACC
+          !$acc parallel loop collapse(2) async default(present)
+          do j = JS, JE
+          do i = IS, IE
+#endif
              SFLX_rain(i,j) = 0.0_RP
              SFLX_snow(i,j) = 0.0_RP
              SFLX_ENGI(i,j) = 0.0_RP
              FLX_hydro(:) = 0.0_RP
+#ifdef _OPENACC
+          end do
+          end do
+#endif
              do step = 1, MP_NSTEP_SEDIMENTATION
 
                 KKS = KS-1
@@ -1315,38 +1516,80 @@ contains
 
                 select case ( ATMOS_PHY_MP_TYPE )
                 case ( 'KESSLER' )
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) gang async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
                    call ATMOS_PHY_MP_kessler_terminal_velocity( &
                         KA, KS, KE, &
                         DENS2(:), RHOQ2(:,:), & ! [IN]
                         REFSTATE_dens(:,i,j), & ! [IN]
                         vterm(:,:)            ) ! [OUT]
+#ifdef _OPENACC
+                   end do
+                   end do
+#else
                 case ( 'TOMITA08' )
                    call ATMOS_PHY_MP_tomita08_terminal_velocity( &
                         KA, KS, KE, &
                         DENS2(:), TEMP2(:), RHOQ2(:,:), & ! [IN]
                         vterm(:,:)                      ) ! [OUT]
+#endif
                 case ( 'SN14' )
-                   call ATMOS_PHY_MP_sn14_terminal_velocity( &
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) gang async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
+                   call ATMOS_PHY_MP_sn14_terminal_velocity_work( &
                         KA, KKS, KKE, &
                         DENS2(:), TEMP2(:), RHOQ2(:,:), PRES2(:), & ! [IN]
-                        vterm(:,:)                                ) ! [OUT]
+                        vterm(:,:),                               & ! [OUT]
+                        wk(:,1), wk(:,2)                          ) ! (work)
+#ifdef _OPENACC
+                   end do
+                   end do
+#else
                 case ( 'SUZUKI10' )
                    call ATMOS_PHY_MP_suzuki10_terminal_velocity( &
                         KA,        & ! [IN]
                         vterm(:,:) ) ! [OUT]
+#endif
                 case default
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
                    vterm(:,:) = 0.0_RP ! tentative
+#ifdef _OPENACC
+                   end do
+                   end do
+#endif
                 end select
 
                 ! store to history output
+#ifdef _OPENACC
+                if ( ih > 0 ) then
+                !$acc parallel loop collapse(2) gang async default(present) copyin(hist_vterm_idx)
+                do j = JS, JE
+                do i = IS, IE
+#endif
                 do iq = QS_MP+1, QE_MP
                    if ( hist_vterm_idx(iq) > 0 ) then
+                      !$acc loop vector
                       do k = KKS, KKE
                          vterm_hist(k,i,j,hist_vterm_idx(iq)) = vterm_hist(k,i,j,hist_vterm_idx(iq)) &
                                                               + vterm(k,iq) * MP_RNSTEP_SEDIMENTATION
                       end do
                    end if
                 end do
+#ifdef _OPENACC
+                end do
+                end do
+                end if
+#endif
 
                 KKS = KS
                 if( BND_D ) KKS = KS
@@ -1356,6 +1599,32 @@ contains
                 ! mflux: KS-1:KE+1
                 select case ( ATMOS_PHY_PRECIP_TYPE )
                 case ( 'Upwind-Euler' )
+#ifdef _OPENACC
+                   ! RHOQ2 at the entry, in another array: the levels are computed at once
+                   !$acc parallel loop collapse(4) async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+                   do iq = QS_MP+1, QE_MP
+                   do k = KKS, merge( KKE, KKE+1, BND_U )
+                      RHOQ0(k,iq,i,j) = RHOQ2(k,iq)
+                   end do
+                   end do
+                   end do
+                   end do
+                   call ATMOS_PHY_MP_precipitation_upwind_3D( &
+                        KA, KKS, KKE, IA, IS, IE, JA, JS, JE, &
+                        QE_MP-QS_MP, QLA, QIA,  & ! [IN]
+                        TEMP2, vterm,           & ! [IN]
+                        FDZ, RCDZ,              & ! [IN]
+                        MP_DTSEC_SEDIMENTATION, & ! [IN]
+                        BND_D, BND_U,           & ! [IN]
+                        RHOQ0,                  & ! [IN]
+                        DENS2, RHOQ2,           & ! [INOUT]
+                        CPtot2, CVtot2,         & ! [INOUT]
+                        RHOE2,                  & ! [INOUT]
+                        mflux, sflux,           & ! [OUT]
+                        eflux_2d                ) ! [OUT]
+#else
                    call ATMOS_PHY_MP_precipitation_upwind( &
                         KA, KKS, KKE, QE_MP-QS_MP, QLA, QIA, &
                         TEMP2(:), vterm(:,:),   & ! [IN]
@@ -1368,8 +1637,14 @@ contains
                         RHOE2(:),               & ! [INOUT]
                         mflux(:), sflux(:),     & ! [OUT]
                         eflux                   ) ! [OUT]
+#endif
                 case ( 'Semilag' )
-                   call ATMOS_PHY_MP_precipitation_semilag( &
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) gang async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
+                   call ATMOS_PHY_MP_precipitation_semilag_work( &
                         KA, KS, KE, QE_MP-QS_MP, QLA, QIA, &
                         TEMP2(:), vterm(:,:),   & ! [IN]
                         FZ(:), FDZ(:), RCDZ(:), & ! [IN]
@@ -1379,13 +1654,29 @@ contains
                         CPtot2(:), CVtot2(:),   & ! [INOUT]
                         RHOE2(:),               & ! [INOUT]
                         mflux(:), sflux(:),     & ! [OUT]
-                        eflux                   ) ! [OUT]
+                        eflux,                  & ! [OUT]
+                        wk(:,1), wk(:,2), wk(:,3), wk(:,4), wk(:,5), & ! (work)
+                        wk(:,6), wk(:,7), wk(:,8), wk(:,9), iwk(:)   ) ! (work)
+#ifdef _OPENACC
+                   end do
+                   end do
+#endif
                 case default
+#ifdef _OPENACC
+                   !$acc parallel loop collapse(2) async default(present)
+                   do j = JS, JE
+                   do i = IS, IE
+#endif
                    mflux(:) = 0.0_RP
                    sflux(:) = 0.0_RP
                    eflux    = 0.0_RP
+#ifdef _OPENACC
+                   end do
+                   end do
+#endif
                 end select
 
+#ifndef _OPENACC
                 if( flg_lt ) then
 
                    select case ( ATMOS_PHY_PRECIP_TYPE )
@@ -1421,35 +1712,84 @@ contains
                    end select
 
                 endif
+#endif
 
+#ifdef _OPENACC
+                !$acc parallel loop collapse(3) async default(present)
+                do j = JS, JE
+                do i = IS, IE
+#endif
                 do k = KS, KE
                    TEMP2(k) = RHOE2(k) / ( DENS2(k) * CVtot2(k) )
                 end do
+#ifdef _OPENACC
+                end do
+                end do
+#endif
 
                 KKS = KS-1
                 if( BND_D ) KKS = KS-1
                 KKE = KE+1
                 if( BND_U ) KKE = KE-1
+#ifdef _OPENACC
+                !$acc parallel loop collapse(3) async default(present)
+                do j = JS, JE
+                do i = IS, IE
+#endif
                 do k = KKS, KKE
                    FLX_hydro(k) = FLX_hydro(k) + mflux(k) * MP_RNSTEP_SEDIMENTATION
                 enddo
+#ifdef _OPENACC
+                end do
+                end do
+#endif
 
                 if( BND_D ) then
+#ifdef _OPENACC
+                !$acc parallel loop collapse(2) async default(present)
+                do j = JS, JE
+                do i = IS, IE
+#endif
                 SFLX_rain(i,j) = SFLX_rain(i,j) - sflux(1) * MP_RNSTEP_SEDIMENTATION
                 SFLX_snow(i,j) = SFLX_snow(i,j) - sflux(2) * MP_RNSTEP_SEDIMENTATION
                 SFLX_ENGI(i,j) = SFLX_ENGI(i,j) - eflux    * MP_RNSTEP_SEDIMENTATION
+#ifdef _OPENACC
+                end do
+                end do
+#endif
                 endif
 
              enddo
              if( BND_D ) then
+#ifdef _OPENACC
+             !$acc parallel loop collapse(2) async default(present)
+             do j = JS, JE
+             do i = IS, IE
+#endif
              SFLX_ENGI(i,j) = SFLX_ENGI(i,j) - SFLX_snow(i,j) * LHF ! moist internal energy
+#ifdef _OPENACC
+             end do
+             end do
+#endif
              endif
 
+#ifdef _OPENACC
+             !$acc parallel loop collapse(3) async default(present)
+             do j = JS, JE
+             do i = IS, IE
+#endif
 !OCL XFILL
              do k = KS, KE
                 DENS_t_MP(k,i,j) = ( DENS2(k) - DENS(k,i,j) ) / dt_MP
              end do
+#ifdef _OPENACC
+             end do
+             end do
 
+             !$acc parallel loop collapse(3) async default(present) private(CP_t,CV_t)
+             do j = JS, JE
+             do i = IS, IE
+#endif
              do k = KS, KE
                 CP_t = ( CPtot2(k) - CPtot(k,i,j) ) / dt_MP
                 CV_t = ( CVtot2(k) - CVtot(k,i,j) ) / dt_MP
@@ -1463,14 +1803,32 @@ contains
 !                     - RHOT(k,i,j) * CVtot(k,i,j) / ( CPtot(k,i,j) - CVtot(k,i,j) ) &
 !                     * log( EXNER(k,i,j) ) * ( CP_t / CPtot(k,i,j) - CV_t / CVtot(k,i,j) )
              end do
+#ifdef _OPENACC
+             end do
+             end do
 
+             !$acc parallel loop collapse(4) async default(present)
+             do j = JS, JE
+             do i = IS, IE
+#endif
              do iq = QS_MP+1, QE_MP
              do k  = KS, KE
                 RHOQ_t_MP(k,i,j,iq) = RHOQ_t_MP(k,i,j,iq) &
                      + ( RHOQ2(k,iq) - RHOQ(k,iq) ) / dt_MP
              enddo
              enddo
+#ifdef _OPENACC
+             end do
+             end do
 
+             call ATMOS_PHY_MP_precipitation_momentum_3D( &
+                     KA, KS, KE, IA, IS, IE, JA, JS, JE, &
+                     DENS, MOMZ, U, V,              & ! [IN]
+                     FLX_hydro,                     & ! [IN]
+                     RCDZ, RFDZ,                    & ! [IN]
+                     BND_D, BND_U,                  & ! [IN]
+                     MOMZ_t_MP, RHOU_t_MP, RHOV_t_MP ) ! [OUT]
+#else
              if( flg_lt ) then
                 do iq = QS_LT, QE_LT
                 do k  = KS, KE
@@ -1490,13 +1848,16 @@ contains
 
           enddo
           enddo
+#endif
 
           ! history output
           do iq = QS_MP+1, QE_MP
              if ( hist_vterm_idx(iq) > 0 ) &
                 call FILE_HISTORY_put( hist_vterm_id(iq), vterm_hist(:,:,:,hist_vterm_idx(iq)) )
           end do
+#ifndef _OPENACC
           if ( allocated( vterm_hist ) ) deallocate( vterm_hist )
+#endif
 
           call PROF_rapend  ('MP_Precipitation', 2)
 
@@ -1649,6 +2010,28 @@ contains
     !$acc end data
 
     return
+#ifdef _OPENACC
+#undef vterm
+#undef FLX_hydro
+#undef DENS2
+#undef TEMP2
+#undef PRES2
+#undef CPtot2
+#undef CVtot2
+#undef RHOE
+#undef RHOE2
+#undef RHOQ
+#undef RHOQ2
+#undef mflux
+#undef sflux
+#undef eflux
+#undef FZ
+#undef FDZ
+#undef RFDZ
+#undef RCDZ
+#undef wk
+#undef iwk
+#endif
   end subroutine ATMOS_PHY_MP_driver_calc_tendency
 
   subroutine ATMOS_PHY_MP_driver_qhyd2qtrc( &

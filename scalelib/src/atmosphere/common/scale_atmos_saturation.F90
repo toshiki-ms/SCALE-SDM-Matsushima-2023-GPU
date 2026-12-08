@@ -35,6 +35,7 @@ module scale_atmos_saturation
   public :: ATMOS_SATURATION_alpha
 
   public :: ATMOS_SATURATION_psat_all
+  public :: ATMOS_SATURATION_get_psat_param
   public :: ATMOS_SATURATION_psat_liq
   public :: ATMOS_SATURATION_psat_ice
 
@@ -213,6 +214,16 @@ module scale_atmos_saturation
 
   !-----------------------------------------------------------------------------
 contains
+  !-----------------------------------------------------------------------------
+  !> the parameters of ATMOS_SATURATION_psat_all (for its CUDA versions):
+  !> lower and upper limit temperature, 1/TEM00, CPovR_liq, CPovR_ice, LovR_liq, LovR_ice
+  subroutine ATMOS_SATURATION_get_psat_param( par )
+    implicit none
+    real(RP), intent(out) :: par(7)
+    par = (/ ATMOS_SATURATION_LLIMIT_TEMP, ATMOS_SATURATION_ULIMIT_TEMP, RTEM00, &
+             CPovR_liq, CPovR_ice, LovR_liq, LovR_ice /)
+  end subroutine ATMOS_SATURATION_get_psat_param
+
   !-----------------------------------------------------------------------------
   !> Setup
   subroutine ATMOS_SATURATION_setup
@@ -532,6 +543,7 @@ contains
        KA, KS, KE, &
        temp, &
        psat  )
+    !$acc routine seq
     implicit none
     integer,  intent(in)  :: KA, KS, KE
 
@@ -639,6 +651,7 @@ contains
        KA, KS, KE, &
        temp, &
        psat  )
+    !$acc routine seq
     implicit none
     integer,  intent(in)  :: KA, KS, KE
 
@@ -885,6 +898,7 @@ contains
        KA, KS, KE, &
        temp, pres, qdry, &
        qsat              )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
@@ -943,6 +957,7 @@ contains
   subroutine ATMOS_SATURATION_pres2qsat_ice_0D( &
        temp, pres, qdry, &
        qsat              )
+    !$acc routine seq
     implicit none
 
     real(RP), intent(in)  :: temp !< temperature           [K]
@@ -968,6 +983,7 @@ contains
        KA, KS, KE, &
        temp, pres, qdry, &
        qsat              )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
@@ -1401,6 +1417,7 @@ contains
        KA, KS, KE, &
        temp, dens, &
        dqsdtem     )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
@@ -1491,6 +1508,7 @@ contains
        KA, KS, KE, &
        temp, dens, &
        dqsdtem     )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
@@ -1591,6 +1609,7 @@ contains
        temp, pres, qdry,   &
        dqsat_dT, dqsat_dP, &
        qsat, psat          )
+    !$acc routine seq
     use scale_atmos_hydrometeor, only: &
        HYDROMETEOR_LHV => ATMOS_HYDROMETEOR_LHV
     implicit none
@@ -1634,6 +1653,7 @@ contains
        KA, KS, KE, &
        temp, pres, qdry,  &
        dqsat_dT, dqsat_dP )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
@@ -1696,6 +1716,7 @@ contains
        temp, pres, qdry,   &
        dqsat_dT, dqsat_dP, &
        qsat                )
+    !$acc routine seq
     use scale_atmos_hydrometeor, only: &
        HYDROMETEOR_LHS => ATMOS_HYDROMETEOR_LHS
     implicit none
@@ -1736,6 +1757,7 @@ contains
        KA, KS, KE, &
        temp, pres, qdry,  &
        dqsat_dT, dqsat_dP )
+    !$acc routine seq
     implicit none
     integer, intent(in) :: KA, KS, KE
 
