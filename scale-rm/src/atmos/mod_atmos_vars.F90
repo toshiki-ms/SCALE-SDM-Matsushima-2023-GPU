@@ -1509,7 +1509,7 @@ contains
           do k = KS, KE
              RES_DENS(k,i,j) = DENS(k,i,j) - ATMOS_REFSTATE_DENS(k,i,j)
              RES_RHOT(k,i,j) = RHOT(k,i,j) - ATMOS_REFSTATE_POTT(k,i,j) * ATMOS_REFSTATE_DENS(k,i,j)
-             RES_QV(k,i,j)   = QTRC(k,i,j,I_QV) - ATMOS_REFSTATE_QV(k,i,j)
+             if ( I_QV > 0 ) RES_QV(k,i,j) = QTRC(k,i,j,I_QV) - ATMOS_REFSTATE_QV(k,i,j) ! none in dry runs
           enddo
        enddo
     enddo
