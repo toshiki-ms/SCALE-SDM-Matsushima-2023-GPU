@@ -659,6 +659,11 @@ contains
     end do
     end do
 
+    ! once the dynamics keeps these arrays on the GPU (an in-run resume, the updates of the boundary data),
+    ! COMM_vars8 exchanges the halos there: the new values go to the GPU first. The halos stay there: the
+    ! dynamics reads the GPU copies, and the history output takes them from the GPU
+    !$acc update device(ATMOS_BOUNDARY_DENS, ATMOS_BOUNDARY_VELZ, ATMOS_BOUNDARY_VELX, ATMOS_BOUNDARY_VELY, &
+    !$acc               ATMOS_BOUNDARY_POTT, ATMOS_BOUNDARY_QTRC) if_present
     call COMM_vars8( ATMOS_BOUNDARY_DENS(:,:,:),   1 )
     call COMM_vars8( ATMOS_BOUNDARY_VELZ(:,:,:),   2 )
     call COMM_vars8( ATMOS_BOUNDARY_VELX(:,:,:),   3 )
@@ -676,6 +681,7 @@ contains
     do iq = 1, BND_QA
        call COMM_wait ( ATMOS_BOUNDARY_QTRC(:,:,:,iq), 5+iq, .false. )
     end do
+    !$acc wait
 
     return
   end subroutine ATMOS_BOUNDARY_var_fillhalo
@@ -1651,10 +1657,9 @@ contains
        call COMM_CARTESC_NEST_test( handle )
     endif
 
-    ! keep the copies used by the dynamics on the GPU up to date
-    !$acc update device(ATMOS_BOUNDARY_DENS, ATMOS_BOUNDARY_VELZ, ATMOS_BOUNDARY_VELX, ATMOS_BOUNDARY_VELY, &
-    !$acc               ATMOS_BOUNDARY_POTT, ATMOS_BOUNDARY_QTRC, &
-    !$acc               ATMOS_BOUNDARY_alpha_DENS, ATMOS_BOUNDARY_alpha_VELZ, ATMOS_BOUNDARY_alpha_VELX, &
+    ! keep the copies used by the dynamics on the GPU up to date (the boundary values themselves went there
+    ! in ATMOS_BOUNDARY_var_fillhalo)
+    !$acc update device(ATMOS_BOUNDARY_alpha_DENS, ATMOS_BOUNDARY_alpha_VELZ, ATMOS_BOUNDARY_alpha_VELX, &
     !$acc               ATMOS_BOUNDARY_alpha_VELY, ATMOS_BOUNDARY_alpha_POTT, ATMOS_BOUNDARY_alpha_QTRC, &
     !$acc               ATMOS_BOUNDARY_MFLUX_OFFSET_X, ATMOS_BOUNDARY_MFLUX_OFFSET_Y) if_present
 
