@@ -330,12 +330,16 @@ __global__ void k_scale_fields(int64_t ncell, MotionInputs f, double dt, double 
 // Destination key of an SD that leaves its block, from its cell after the motion (KA-fastest full-array
 // index c) and its multiplicity ns: its new block b in [0, nb); nb + column (i + IA*j) below the bottom
 // (precipitation); nb + IA*JA removed (above the top or merged); nb + IA*JA + 1 out of the interior through
-// a lateral face (exchange with another process).
+// a lateral face (exchange with another process). An SD that left through a lateral face and the bottom
+// is exchanged too: the process that owns its column counts it as precipitation (as the CPU version, which
+// exchanges in x and y before the bottom).
 __device__ __forceinline__ int32_t dest_key(const Grid& g, const int32_t* __restrict__ cblk, int nb,
                                            int64_t c, int64_t ns) {
   const int64_t ncol = int64_t(g.IA) * g.JA;
   const int64_t k = c % g.KA, t = c / g.KA;
   if (ns <= 0 || k > g.KE - 1) return int32_t(nb + ncol);
+  const int64_t i = t % g.IA, j = t / g.IA;
+  if (i < g.IS - 1 || i > g.IE - 1 || j < g.JS - 1 || j > g.JE - 1) return int32_t(nb + ncol + 1);
   if (k < g.KS - 1) return int32_t(nb + t);
   const int b = cblk[c];
   return b >= 0 ? b : int32_t(nb + ncol + 1);
@@ -1372,7 +1376,8 @@ __global__ void k_coalescence(const int32_t* __restrict__ cells, const int32_t* 
 // fixed order, then the received ones: they go to the slots its movers left (holes, in slot order),
 // then behind its last SD; if it lost more than it gained, its last SDs fill its remaining holes
 // (paper Fig. 3: copy in the SDs that move in, copy back those that stay). Precipitation through
-// the bottom is added per column in the same fixed order.
+// the bottom is added per column in the same fixed order, then the received SDs below the bottom (those
+// that left their process through a lateral face and the bottom) in the order of the stage.
 
 __global__ void k_stage(Grid g, const int32_t* __restrict__ cblk, int nb, const int32_t* __restrict__ nsel,
                         int stage_cap, const int32_t* __restrict__ msl, const int32_t* __restrict__ cell_new,
@@ -1469,10 +1474,12 @@ __global__ void k_mover_ranges(int nb, const int32_t* __restrict__ bseg, const i
 }
 
 // Precipitation per column (sdm_sd2prec_rp): the SDs that left the bottom into the column, from the
-// lowest blocks around it, in ascending block and slot order.
+// lowest blocks around it, in ascending block and slot order, then the received ones (nr SDs with their keys
+// rkey, sorted stably, and stage indices ridx) in stage order.
 __global__ void k_precipitation(Grid g, Blocks B, const int32_t* __restrict__ cblk, const int32_t* __restrict__ lr,
                                 const int32_t* __restrict__ skey,
-                                const Mover* __restrict__ st, const double* __restrict__ iarea, double fac,
+                                const Mover* __restrict__ st, int nr, const int32_t* __restrict__ rkey,
+                                const int32_t* __restrict__ ridx, const double* __restrict__ iarea, double fac,
                                 double* __restrict__ prec) {
   const int64_t ncol = int64_t(g.IA) * g.JA;
   const int64_t col = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
@@ -1493,6 +1500,15 @@ __global__ void k_precipitation(Grid g, Blocks B, const int32_t* __restrict__ cb
       if (skey[q] != key) continue;
       const double mult = double(st[q].n) / 1.0e18;
       const double rr = st[q].r;
+      w += mult * rr * rr * rr;
+    }
+  }
+  if (nr > 0) {
+    const int hi = lower_bound(rkey, nr, key + 1);
+    for (int q = lower_bound(rkey, nr, key); q < hi; ++q) {
+      const Mover& x = st[ridx[q]];
+      const double mult = double(x.n) / 1.0e18;
+      const double rr = x.r;
       w += mult * rr * rr * rr;
     }
   }
@@ -3255,6 +3271,7 @@ void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, doub
                                              S.asl, S.src, S.tid, S.tir, S.tpr, S.stage, S.skey, S.flags);
   const int32_t* rstart = nullptr;
   const int32_t* ridx = nullptr;
+  int nrecv = 0;
   if (!local) {
     SDM_CUDA_CHECK(cudaMemcpyAsync(S.h_nm, S.nsel, sizeof(int32_t), cudaMemcpyDeviceToHost, S.stream));
     SDM_CUDA_CHECK(cudaStreamSynchronize(S.stream));
@@ -3274,7 +3291,7 @@ void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, doub
     if (!wrap_x) exchange(comm, 0, west, east, ns);
     if (!wrap_y) exchange(comm, 1, south, north, ns);
     const int nr = ns - nm;
-    if (nr > 0) {  // the received SDs by key (stable): the movers into every block among them
+    if (nr > 0) {  // the received SDs by key (stable): the movers into every block and the precipitation among them
       k_iota_from<<<blocks_for(nr, th), th, 0, S.stream>>>(nr, nm, S.sidx);
       int bits = 1;
       while ((int64_t(1) << bits) < int64_t(S.nb) + ncol + 2) ++bits;
@@ -3287,11 +3304,13 @@ void sdm_gpu_boundary(int comm_f, int west, int east, int south, int north, doub
       k_key_starts<<<blocks_for(int64_t(S.nb) + 1, th), th, 0, S.stream>>>(nr, S.nb, S.skey_sorted, S.kstart);
       rstart = S.kstart;
       ridx = S.sidx_sorted;
+      nrecv = nr;
     }
   }
   const Blocks B = blocks();
   k_mover_ranges<<<blocks_for(S.nb, th), th, 0, S.stream>>>(S.nb, S.bseg, S.bcnt, S.sel, S.nsel, S.stage_cap, S.lstart);
-  k_precipitation<<<blocks_for(ncol, th), th, 0, S.stream>>>(g, B, S.cblk, S.lstart, S.skey, S.stage, S.iarea,
+  k_precipitation<<<blocks_for(ncol, th), th, 0, S.stream>>>(g, B, S.cblk, S.lstart, S.skey, S.stage, nrecv,
+                                                            S.skey_sorted, ridx, S.iarea,
                                                             4.0 / 3.0 * one_pi * rho_water / dt, S.prec);
   SDM_CUDA_CHECK(cudaMemcpyAsync(sflx_rain, S.prec, sizeof(double) * ncol, cudaMemcpyDefault, S.stream));
   if (moved_now) {  // the SDs that stay are in their new cells
