@@ -28,6 +28,9 @@ module scale_atmos_dyn_tinteg_short
   !
   public :: ATMOS_DYN_Tinteg_short_setup
 
+  !++ Public parameters & variables
+  logical, public :: ATMOS_DYN_Tinteg_short_halo = .false. !< the integrator exchanges the halos of the new state (RK4)
+
   !> Runge-Kutta loop
   abstract interface
      subroutine short( &
@@ -169,6 +172,9 @@ contains
 
     ATMOS_DYN_Tinteg_short_finalize => DYN_Tinteg_short_finalize
 
+    ! RK4 exchanges the halos of the new state in its last stage; the large step does it for the others
+    ATMOS_DYN_Tinteg_short_halo = ( ATMOS_DYN_Tinteg_short_TYPE == 'RK4' )
+
     select case( ATMOS_DYN_Tinteg_short_TYPE )
     case( 'RK3', 'RK3WS2002' )
        call ATMOS_DYN_Tinteg_short_rk3_setup( &
@@ -176,6 +182,14 @@ contains
        ATMOS_DYN_Tinteg_short => ATMOS_DYN_Tinteg_short_rk3
        ATMOS_DYN_Tinteg_short_finalize => ATMOS_DYN_Tinteg_short_rk3_finalize
     case( 'RK4' )
+       ! RK4 runs the HEVE short steps of this model (no metrics): another ATMOS_DYN_TYPE would be ignored
+       select case( ATMOS_DYN_Tstep_short_TYPE )
+       case( 'HEVE', 'FVM-HEVE', 'OFF', 'NONE' )
+       case default
+          LOG_ERROR("ATMOS_DYN_Tinteg_short_setup",*) "ATMOS_DYN_TINTEG_SHORT_TYPE = 'RK4' needs ATMOS_DYN_TYPE = 'HEVE' ", &
+                                                      "(HEVI: 'RK3'): ", trim(ATMOS_DYN_Tstep_short_TYPE)
+          call PRC_abort
+       end select
        call ATMOS_DYN_Tinteg_short_rk4_setup( &
             ATMOS_DYN_Tinteg_short_TYPE )
        ATMOS_DYN_Tinteg_short => ATMOS_DYN_Tinteg_short_rk4
@@ -183,6 +197,7 @@ contains
     case( 'RK7s6o', 'RK7s6oLawson1967', 'RK7s6oButcher1964' )
        if ( .not. (ATMOS_DYN_Tstep_short_TYPE == 'HEVE' .or. ATMOS_DYN_Tstep_short_TYPE == 'FVM-HEVE') ) then
          LOG_ERROR("ATMOS_DYN_Tinteg_short_setup",*) "ATMOS_DYN_TINTEG_SHORT_TYPE is now supported only for 'HEVE',", ATMOS_DYN_Tinteg_short_TYPE
+         call PRC_abort
        end if
        call ATMOS_DYN_Tinteg_short_rk7s6o_setup( &
               ATMOS_DYN_Tinteg_short_TYPE )
@@ -190,6 +205,7 @@ contains
    case( 'RK11s8o', 'RK11s8oCooperVerner1972' )
       if ( .not. (ATMOS_DYN_Tstep_short_TYPE == 'HEVE' .or. ATMOS_DYN_Tstep_short_TYPE == 'FVM-HEVE') ) then
          LOG_ERROR("ATMOS_DYN_Tinteg_short_setup",*) "ATMOS_DYN_TINTEG_SHORT_TYPE is now supported only for 'HEVE',", ATMOS_DYN_Tinteg_short_TYPE
+         call PRC_abort
       end if
       call ATMOS_DYN_Tinteg_short_rk11s8o_setup( &
                ATMOS_DYN_Tinteg_short_TYPE )

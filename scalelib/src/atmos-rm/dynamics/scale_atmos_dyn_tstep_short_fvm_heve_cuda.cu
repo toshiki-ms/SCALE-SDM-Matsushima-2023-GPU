@@ -14,6 +14,9 @@
 // (1-based) indices. The kernel is launched on the given stream (the OpenACC queue) and the call
 // returns without waiting.
 //
+// The Coriolis force and the divergence damping (lcd: either is in use, ldiv: the divergence damping is in
+// use) are added after the other terms, as in the Fortran code.
+//
 // Supported: walls at the bottom and the top (BND_D, BND_U), no TwoD; the caller checks this.
 
 #include <cuda_runtime.h>
@@ -66,6 +69,13 @@ struct Fields {
   const double *REF_dens, *REF_rhot;
   const double *POTT;  // RHOT / DENS of the stage (k_pott)
   const double *F2H;   // (2, KA): F2H(k,1), F2H(k,2) from CDZ (k_pott)
+  const double *CORIOLI, *DDIV;  // (IA, JA) Coriolis parameter, (KA, IA, JA) divergence (lcd, ldiv)
+  const double *FDZ, *FDX, *FDY;
+};
+
+struct Damping {
+  int lcd, ldiv;  // Coriolis force or divergence damping, divergence damping in use
+  double divdmp_coef;
 };
 
 __device__ __forceinline__ ptrdiff_t at(const Grid& g, int k, int i, int j) {
@@ -232,7 +242,8 @@ __device__ __forceinline__ double dpres(const Fields& f, ptrdiff_t x) {
 }
 
 __global__ void __launch_bounds__(128, 8)
-k_heve_stage(const Grid g, const Fields f, const Boxes bx, double dtrk, double J33G, double GRAV) {
+k_heve_stage(const Grid g, const Fields f, const Boxes bx, const Damping cd, double dtrk, double J33G,
+             double GRAV) {
   const int nk = g.KE - g.KS + 1;
   long n = long(blockIdx.x) * blockDim.x + threadIdx.x;
   if (n >= bx.start[bx.nb]) return;
@@ -265,7 +276,12 @@ k_heve_stage(const Grid g, const Fields f, const Boxes bx, double dtrk, double J
     advch = -(fx_xyw(g, f, k, x) - fx_xyw(g, f, k, x - si)) * f.RCDX[i - 1]
             - (fy_xyw(g, f, k, x) - fy_xyw(g, f, k, x - sj)) * f.RCDY[j - 1];
     const double wdamp = -f.wdamp_coef[k - 1] * f.MOMZ0[x];
-    f.MOMZ_RK[x] = f.MOMZ0[x] + dtrk * ((advcv + advch - pgft - buoyt) + wdamp + f.MOMZ_t[x]);
+    double momz = f.MOMZ0[x] + dtrk * ((advcv + advch - pgft - buoyt) + wdamp + f.MOMZ_t[x]);
+    if (cd.ldiv) {
+      const double div = cd.divdmp_coef / dtrk * f.FDZ[k - 1] * (f.DDIV[x + 1] - f.DDIV[x]);
+      momz = momz + dtrk * div;
+    }
+    f.MOMZ_RK[x] = momz;
   } else {
     f.MOMZ_RK[x] = 0.0;
   }
@@ -280,7 +296,15 @@ k_heve_stage(const Grid g, const Fields f, const Boxes bx, double dtrk, double J
     advcv = -(fz_uyz(g, f, J33G, k, x) - fz_uyz(g, f, J33G, k - 1, x - 1)) * f.RCDZ[k - 1];
     advch = -(fx_uyz(g, f, x) - fx_uyz(g, f, x - si)) * f.RFDX[i - 1]
             - (fy_uyz(g, f, x) - fy_uyz(g, f, x - sj)) * f.RCDY[j - 1];
-    f.MOMX_RK[x] = f.MOMX0[x] + dtrk * (advcv + advch - pgft + f.MOMX_t[x]);
+    double momx = f.MOMX0[x] + dtrk * (advcv + advch - pgft + f.MOMX_t[x]);
+    if (cd.lcd) {
+      const ptrdiff_t c = ptrdiff_t(i - 1) + ptrdiff_t(j - 1) * g.IA;  // CORIOLI(i,j)
+      const double cor = 0.125 * (f.CORIOLI[c + 1] + f.CORIOLI[c])
+                         * (f.MOMY[x + si] + f.MOMY[x] + f.MOMY[x + si - sj] + f.MOMY[x - sj]);
+      const double div = cd.divdmp_coef / dtrk * f.FDX[i - 1] * (f.DDIV[x + si] - f.DDIV[x]);
+      momx = momx + dtrk * (cor + div);
+    }
+    f.MOMX_RK[x] = momx;
   }
   return;
   }
@@ -292,7 +316,15 @@ k_heve_stage(const Grid g, const Fields f, const Boxes bx, double dtrk, double J
     advcv = -(fz_xvz(g, f, J33G, k, x) - fz_xvz(g, f, J33G, k - 1, x - 1)) * f.RCDZ[k - 1];
     advch = -(fx_xvz(g, f, x) - fx_xvz(g, f, x - si)) * f.RCDX[i - 1]
             - (fy_xvz(g, f, x) - fy_xvz(g, f, x - sj)) * f.RFDY[j - 1];
-    f.MOMY_RK[x] = f.MOMY0[x] + dtrk * (advcv + advch - pgft + f.MOMY_t[x]);
+    double momy = f.MOMY0[x] + dtrk * (advcv + advch - pgft + f.MOMY_t[x]);
+    if (cd.lcd) {
+      const ptrdiff_t c = ptrdiff_t(i - 1) + ptrdiff_t(j - 1) * g.IA;  // CORIOLI(i,j)
+      const double cor = -0.125 * (f.CORIOLI[c + g.IA] + f.CORIOLI[c])
+                         * (f.MOMX[x + sj] + f.MOMX[x] + f.MOMX[x - si + sj] + f.MOMX[x - si]);
+      const double div = cd.divdmp_coef / dtrk * f.FDY[j - 1] * (f.DDIV[x + sj] - f.DDIV[x]);
+      momy = momy + dtrk * (cor + div);
+    }
+    f.MOMY_RK[x] = momy;
   }
   return;
   }
@@ -327,7 +359,9 @@ extern "C" void atmos_dyn_heve_stage_cuda(
     const double* MOMX_t, const double* MOMY_t, const double* RHOT_t, const double* DPRES0,
     const double* RT2P, const double* wdamp_coef, const double* CDZ, const double* RCDZ,
     const double* RCDX, const double* RCDY, const double* RFDZ, const double* RFDX,
-    const double* RFDY, const double* REF_dens, const double* REF_rhot) {
+    const double* RFDY, const double* REF_dens, const double* REF_rhot,
+    int lcd, int ldiv, double divdmp_coef, const double* CORIOLI, const double* DDIV, const double* FDZ,
+    const double* FDX, const double* FDY) {
   Grid g{KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH,
          ptrdiff_t(KA), ptrdiff_t(KA) * IA, ptrdiff_t(KA) * IA * JA};
   Fields f{DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx,
@@ -336,7 +370,9 @@ extern "C" void atmos_dyn_heve_stage_cuda(
            DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,
            DPRES0, RT2P, wdamp_coef,
            CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,
-           REF_dens, REF_rhot, nullptr, nullptr};
+           REF_dens, REF_rhot, nullptr, nullptr,
+           CORIOLI, DDIV, FDZ, FDX, FDY};
+  const Damping cd{lcd, ldiv, divdmp_coef};
   const long long n3 = (long long)KA * IA * JA;
   if (g_pott_n != n3) {
     if (g_pott) HEVE_CUDA_CHECK(cudaFree(g_pott));
@@ -372,6 +408,6 @@ extern "C" void atmos_dyn_heve_stage_cuda(
   const int th = 128;
   if (n > 0)
     k_heve_stage<<<dim3(unsigned((n + th - 1) / th), 5), th, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        g, f, bx, dtrk, J33G, GRAV);
+        g, f, bx, cd, dtrk, J33G, GRAV);
   HEVE_CUDA_CHECK(cudaGetLastError());
 }

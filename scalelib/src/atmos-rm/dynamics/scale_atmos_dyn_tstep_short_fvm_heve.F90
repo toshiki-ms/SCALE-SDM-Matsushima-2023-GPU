@@ -81,6 +81,11 @@ module scale_atmos_dyn_tstep_short_fvm_heve
   logical :: cuda_ready = .false.
   logical :: cuda_split = .false.  !< ATMOS_DYN_overlap_cuda in use (some neighbour is another process)
   integer :: cuda_ncheck = 0
+
+  ! the RK4 stages (comp_comm, comp) compute the Coriolis force only if the parameter is not zero everywhere; the
+  ! parameter is fixed during the run, so this is checked once (per run: the setup clears cor_set)
+  logical :: cor_set = .false. !< cor_on is set
+  logical :: cor_on            !< the Coriolis parameter is not zero somewhere
 #ifdef SCALE_CUDA
   integer(c_intptr_t) :: cuda_stream  !< the OpenACC queue (see COMM_setup)
   real(RP), allocatable :: chk_DENS(:,:,:), chk_MOMZ(:,:,:), chk_MOMX(:,:,:), chk_MOMY(:,:,:)
@@ -92,7 +97,8 @@ module scale_atmos_dyn_tstep_short_fvm_heve
           DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx,                    &
           DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT,      &
           DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef,     &
-          CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot ) bind(C)
+          CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot,                &
+          lcd, ldiv, divdmp_coef, CORIOLI, DDIV, FDZ, FDX, FDY ) bind(C)
        use iso_c_binding, only: c_int, c_double, c_intptr_t
        integer(c_int),      value :: KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH
        real(c_double),      value :: dtrk, J33G, GRAV
@@ -105,6 +111,9 @@ module scale_atmos_dyn_tstep_short_fvm_heve
        real(c_double), intent(in) :: DPRES0(*), RT2P(*), wdamp_coef(*)
        real(c_double), intent(in) :: CDZ(*), RCDZ(*), RCDX(*), RCDY(*), RFDZ(*), RFDX(*), RFDY(*)
        real(c_double), intent(in) :: REF_dens(*), REF_rhot(*)
+       integer(c_int),      value :: lcd, ldiv
+       real(c_double),      value :: divdmp_coef
+       real(c_double), intent(in) :: CORIOLI(*), DDIV(*), FDZ(*), FDX(*), FDY(*)
      end subroutine atmos_dyn_heve_stage_cuda
   end interface
 #endif
@@ -215,6 +224,8 @@ contains
     implicit none
     !---------------------------------------------------------------------------
 
+    cor_set = .false.
+
 #ifndef SCALE_CUDA
     if ( ATMOS_DYN_use_cuda .or. ATMOS_DYN_check_cuda ) then
        LOG_ERROR("ATMOS_DYN_Tstep_short_fvm_heve_setup",*) 'ATMOS_DYN_use_cuda and ATMOS_DYN_check_cuda need the CUDA build ', &
@@ -284,8 +295,8 @@ contains
        DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,            &
        DENS,    MOMZ,    MOMX,    MOMY,    RHOT,             &
        DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,           &
-       DPRES0, RT2P, wdamp_coef,                             &
-       CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,              &
+       DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+       CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
        J33G, REF_dens, REF_rhot, dtrk, part                  )
     use scale_const, only: &
        GRAV => CONST_GRAV
@@ -296,23 +307,33 @@ contains
     real(RP), intent(in)  :: DENS (KA,IA,JA), MOMZ (KA,IA,JA), MOMX (KA,IA,JA), MOMY (KA,IA,JA), RHOT (KA,IA,JA)
     real(RP), intent(in)  :: DENS_t(KA,IA,JA), MOMZ_t(KA,IA,JA), MOMX_t(KA,IA,JA), MOMY_t(KA,IA,JA), RHOT_t(KA,IA,JA)
     real(RP), intent(in)  :: DPRES0(KA,IA,JA), RT2P(KA,IA,JA), wdamp_coef(KA)
-    real(RP), intent(in)  :: CDZ(KA), RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
+    real(RP), intent(in)  :: CORIOLI(IA,JA), divdmp_coef, DDIV(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ(KA), FDZ(KA-1), FDX(IA-1), FDY(JA-1)
+    real(RP), intent(in)  :: RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
     real(RP), intent(in)  :: J33G
     real(RP), intent(in)  :: REF_dens(KA,IA,JA), REF_rhot(KA,IA,JA)
     real(RP), intent(in)  :: dtrk
     integer,  intent(in)  :: part     !< 0: all points, 1: the strips along the lateral faces, 2: the inside
+
+    logical :: ldiv, lcd
     !---------------------------------------------------------------------------
+
+    ldiv = ( divdmp_coef > 0.0_RP )
+    lcd  = ( cor_on .or. ldiv )
 
     !$acc host_data use_device(DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi, &
     !$acc     DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT, &
     !$acc     DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef, &
-    !$acc     CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot)
+    !$acc     CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot, &
+    !$acc     CORIOLI, DDIV, FDZ, FDX, FDY)
     call atmos_dyn_heve_stage_cuda( KA, KS, KE, IA, IS, IE, JA, JS, JE, IEH, JEH, dtrk, J33G, GRAV, cuda_stream, &
                                     part,                                                                      &
                                     DENS_RK, MOMZ_RK, MOMX_RK, MOMY_RK, RHOT_RK, tflx_hi,                      &
                                     DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, DENS, MOMZ, MOMX, MOMY, RHOT,           &
                                     DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t, DPRES0, RT2P, wdamp_coef,          &
-                                    CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot                )
+                                    CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, REF_dens, REF_rhot,               &
+                                    merge( 1, 0, lcd ), merge( 1, 0, ldiv ), divdmp_coef,                      &
+                                    CORIOLI, DDIV, FDZ, FDX, FDY                                               )
     !$acc end host_data
 
     return
@@ -326,8 +347,8 @@ contains
        DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,            &
        DENS,    MOMZ,    MOMX,    MOMY,    RHOT,             &
        DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,           &
-       DPRES0, RT2P, wdamp_coef,                             &
-       CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,              &
+       DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+       CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
        J33G, REF_dens, REF_rhot, dtrk                        )
     implicit none
     real(RP), intent(in) :: DENS_RK(KA,IA,JA), MOMZ_RK(KA,IA,JA), MOMX_RK(KA,IA,JA), MOMY_RK(KA,IA,JA)
@@ -336,7 +357,9 @@ contains
     real(RP), intent(in) :: DENS (KA,IA,JA), MOMZ (KA,IA,JA), MOMX (KA,IA,JA), MOMY (KA,IA,JA), RHOT (KA,IA,JA)
     real(RP), intent(in) :: DENS_t(KA,IA,JA), MOMZ_t(KA,IA,JA), MOMX_t(KA,IA,JA), MOMY_t(KA,IA,JA), RHOT_t(KA,IA,JA)
     real(RP), intent(in) :: DPRES0(KA,IA,JA), RT2P(KA,IA,JA), wdamp_coef(KA)
-    real(RP), intent(in) :: CDZ(KA), RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
+    real(RP), intent(in) :: CORIOLI(IA,JA), divdmp_coef, DDIV(KA,IA,JA)
+    real(RP), intent(in) :: CDZ(KA), FDZ(KA-1), FDX(IA-1), FDY(JA-1)
+    real(RP), intent(in) :: RCDZ(KA), RCDX(IA), RCDY(JA), RFDZ(KA-1), RFDX(IA-1), RFDY(JA-1)
     real(RP), intent(in) :: J33G
     real(RP), intent(in) :: REF_dens(KA,IA,JA), REF_rhot(KA,IA,JA)
     real(RP), intent(in) :: dtrk
@@ -350,8 +373,8 @@ contains
                                               DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                        &
                                               DENS, MOMZ, MOMX, MOMY, RHOT,                             &
                                               DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,                   &
-                                              DPRES0, RT2P, wdamp_coef,                                 &
-                                              CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,                  &
+                                              DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+                                              CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
                                               J33G, REF_dens, REF_rhot, dtrk, 0                         )
 
     d1 = 0.0_RP; d2 = 0.0_RP; d3 = 0.0_RP; d4 = 0.0_RP; d5 = 0.0_RP; d6 = 0.0_RP; d7 = 0.0_RP; d8 = 0.0_RP
@@ -1511,8 +1534,8 @@ contains
        DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,      &
        DENS,    MOMZ,    MOMX,    MOMY,    RHOT,       &
        DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,     &
-       DPRES0, RT2P,                          &
-       num_diff, wdamp_coef,        &
+       DPRES0, RT2P, CORIOLI,                          &
+       num_diff, wdamp_coef, divdmp_coef, DDIV,        &
        CDZ, FDZ, FDX, FDY,                             &
        RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,             &
        PHI, GSQRT, J13G, J23G, J33G, MAPF,             &
@@ -1598,8 +1621,11 @@ contains
 
     real(RP), intent(in)         :: DPRES0  (KA,IA,JA)
     real(RP), intent(in)         :: RT2P    (KA,IA,JA)
+    real(RP), intent(in)         :: CORIOLI (   IA,JA)
     real(RP), intent(in)         :: num_diff(KA,IA,JA,5,3)
     real(RP), intent(in)         :: wdamp_coef(KA)
+    real(RP), intent(in)         :: divdmp_coef
+    real(RP), intent(in)         :: DDIV    (KA,IA,JA)
 
     real(RP), intent(in)         :: CDZ (KA)
     real(RP), intent(in)         :: FDZ (KA-1)
@@ -1656,6 +1682,9 @@ contains
     real(RP) :: advcv ! vertical advection
     real(RP) :: wdamp ! rayleight damping for W
     real(RP) :: div   ! divergence damping
+    real(RP) :: cor   ! Coriolis force
+    logical  :: ldiv  ! divergence damping in use
+    logical  :: lcd   ! Coriolis force or divergence damping in use
 
     integer  :: IIS, IIE
     integer  :: JJS, JJE
@@ -1663,6 +1692,14 @@ contains
     integer  :: KKS, KKE
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+
+    ! the Coriolis force and the divergence damping of ATMOS_DYN_Tstep_short_fvm_heve, when they are in use
+    if ( .not. cor_set ) then
+       cor_on  = any( CORIOLI(:,:) /= 0.0_RP )
+       cor_set = .true.
+    endif
+    ldiv = ( divdmp_coef > 0.0_RP )
+    lcd  = ( cor_on .or. ldiv )
 
 #ifdef _OPENACC
     ! work arrays kept on the device between calls
@@ -1828,6 +1865,10 @@ contains
                 - buoyt   )      & ! buoyancy force
                 + wdamp                  & ! Rayleigh damping
                 + MOMZ_t(k,i,j) )        ! physics tendency
+             if ( ldiv ) then
+                div = divdmp_coef / dtrk * FDZ(k) * ( DDIV(k+1,i,j)-DDIV(k,i,j) ) ! divergence damping
+                MOMZ_RK(k,i,j) = MOMZ_RK(k,i,j) + dtrk * div
+             endif
           enddo
        enddo
     enddo
@@ -1892,12 +1933,12 @@ contains
        BND_D, BND_U ) ! (in)
 
 
-    !$omp parallel private(i,j,k,advcv,advch,div)
+    !$omp parallel private(i,j,k,advcv,advch,div,pgft,cor)
 
     !-----< update momentum (x) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft,cor)
     do j = JJS, JJE
        do i = IIS, min(IIE, IEH)
           !OCL NORECURRENCE
@@ -1913,6 +1954,13 @@ contains
                 + dtrk * ( advcv + advch          & ! advection
                 - pgft           & ! pressure gradient force
                 + MOMX_t(k,i,j)        ) ! physics tendency
+             if ( lcd ) then
+                cor = 0.125_RP * ( CORIOLI(  i+1,j  )+CORIOLI(  i,j  ) ) & ! [x,y,z->u,y,z]
+                               * ( MOMY   (k,i+1,j  )+MOMY   (k,i,j  ) &
+                                 + MOMY   (k,i+1,j-1)+MOMY   (k,i,j-1) )   ! [x,v,z->u,y,z]
+                div = divdmp_coef / dtrk * FDX(i) * ( DDIV(k,i+1,j)-DDIV(k,i,j) ) ! divergence damping
+                MOMX_RK(k,i,j) = MOMX_RK(k,i,j) + dtrk * ( cor + div )
+             endif
           enddo
        enddo
     enddo
@@ -1961,12 +2009,12 @@ contains
        BND_D, BND_U ) ! (in)
 
 
-    !$omp parallel private(i,j,k,advcv,advch,div,pgft)
+    !$omp parallel private(i,j,k,advcv,advch,div,pgft,cor)
 
     !-----< update momentum (y) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft,cor)
     do j = JJS, min(JJE, JEH)
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -1981,6 +2029,13 @@ contains
                 + dtrk * ( advcv + advch        & ! advection
                 - pgft         & ! pressure gradient force
                 + MOMY_t(k,i,j)      ) ! physics tendency
+             if ( lcd ) then
+                cor = - 0.125_RP * ( CORIOLI(  i  ,j+1)+CORIOLI(  i  ,j) ) & ! [x,y,z->x,v,z]
+                                 * ( MOMX   (k,i  ,j+1)+MOMX   (k,i  ,j) &
+                                   + MOMX   (k,i-1,j+1)+MOMX   (k,i-1,j) )   ! [u,y,z->x,v,z]
+                div = divdmp_coef / dtrk * FDY(j) * ( DDIV(k,i,j+1)-DDIV(k,i,j) ) ! divergence damping
+                MOMY_RK(k,i,j) = MOMY_RK(k,i,j) + dtrk * ( cor + div )
+             endif
           enddo
        enddo
     enddo
@@ -2081,8 +2136,8 @@ contains
        DENS0,   MOMZ0,   MOMX0,   MOMY0,   RHOT0,      &
        DENS,    MOMZ,    MOMX,    MOMY,    RHOT,       &
        DENS_t,  MOMZ_t,  MOMX_t,  MOMY_t,  RHOT_t,     &
-       DPRES0, RT2P,                          &
-       num_diff, wdamp_coef,        &
+       DPRES0, RT2P, CORIOLI,                          &
+       num_diff, wdamp_coef, divdmp_coef, DDIV,        &
        CDZ, FDZ, FDX, FDY,                             &
        RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,             &
        PHI, GSQRT, J13G, J23G, J33G, MAPF,             &
@@ -2172,8 +2227,11 @@ contains
 
     real(RP), intent(in)         :: DPRES0  (KA,IA,JA)
     real(RP), intent(in)         :: RT2P    (KA,IA,JA)
+    real(RP), intent(in)         :: CORIOLI (   IA,JA)
     real(RP), intent(in)         :: num_diff(KA,IA,JA,5,3)
     real(RP), intent(in)         :: wdamp_coef(KA)
+    real(RP), intent(in)         :: divdmp_coef
+    real(RP), intent(in)         :: DDIV    (KA,IA,JA)
 
     real(RP), intent(in)         :: CDZ (KA)
     real(RP), intent(in)         :: FDZ (KA-1)
@@ -2236,6 +2294,9 @@ contains
     real(RP) :: advcv ! vertical advection
     real(RP) :: wdamp ! rayleight damping for W
     real(RP) :: div   ! divergence damping
+    real(RP) :: cor   ! Coriolis force
+    logical  :: ldiv  ! divergence damping in use
+    logical  :: lcd   ! Coriolis force or divergence damping in use
 
     integer  :: IIS, IIE
     integer  :: JJS, JJE
@@ -2243,6 +2304,14 @@ contains
     integer  :: KKS, KKE
     integer  :: k, i, j
     !---------------------------------------------------------------------------
+
+    ! the Coriolis force and the divergence damping of ATMOS_DYN_Tstep_short_fvm_heve, when they are in use
+    if ( .not. cor_set ) then
+       cor_on  = any( CORIOLI(:,:) /= 0.0_RP )
+       cor_set = .true.
+    endif
+    ldiv = ( divdmp_coef > 0.0_RP )
+    lcd  = ( cor_on .or. ldiv )
 
 #ifdef SCALE_CUDA
     if ( ( ATMOS_DYN_use_cuda .or. ATMOS_DYN_check_cuda ) .and. .not. cuda_ready ) &
@@ -2253,8 +2322,8 @@ contains
                                                  DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
                                                  DENS, MOMZ, MOMX, MOMY, RHOT,                       &
                                                  DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
-                                                 DPRES0, RT2P, wdamp_coef,                           &
-                                                 CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                 DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+                                                 CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
                                                  J33G, REF_dens, REF_rhot, dtrk, merge( 1, 0, cuda_split ) )
        ! split: pack the strips, queue the inside, then start the exchange (it waits for the pack only)
        call COMM_vars_multi( (/ I_COMM_DENS_RK, I_COMM_MOMZ_RK, I_COMM_MOMX_RK, I_COMM_MOMY_RK, I_COMM_RHOT_RK /), &
@@ -2265,8 +2334,8 @@ contains
                                                     DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
                                                     DENS, MOMZ, MOMX, MOMY, RHOT,                       &
                                                     DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
-                                                    DPRES0, RT2P, wdamp_coef,                           &
-                                                    CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                    DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+                                                    CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
                                                     J33G, REF_dens, REF_rhot, dtrk, 2                   )
           call COMM_post_multi( (/ I_COMM_DENS_RK, I_COMM_MOMZ_RK, I_COMM_MOMX_RK, I_COMM_MOMY_RK, I_COMM_RHOT_RK /) )
        endif
@@ -2438,6 +2507,10 @@ contains
                 - buoyt   )      & ! buoyancy force
                 + wdamp                  & ! Rayleigh damping
                 + MOMZ_t(k,i,j) )        ! physics tendency
+             if ( ldiv ) then
+                div = divdmp_coef / dtrk * FDZ(k) * ( DDIV(k+1,i,j)-DDIV(k,i,j) ) ! divergence damping
+                MOMZ_RK(k,i,j) = MOMZ_RK(k,i,j) + dtrk * div
+             endif
           enddo
        enddo
     enddo
@@ -2502,12 +2575,12 @@ contains
        BND_D, BND_U ) ! (in)
 
 
-    !$omp parallel private(i,j,k,advcv,advch,div,pgft)
+    !$omp parallel private(i,j,k,advcv,advch,div,pgft,cor)
 
     !-----< update momentum (x) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft,cor)
     do j = JJS, JJE
        do i = IIS, min(IIE, IEH)
           !OCL NORECURRENCE
@@ -2523,6 +2596,13 @@ contains
                 + dtrk * ( advcv + advch          & ! advection
                 - pgft           & ! pressure gradient force
                 + MOMX_t(k,i,j)        ) ! physics tendency
+             if ( lcd ) then
+                cor = 0.125_RP * ( CORIOLI(  i+1,j  )+CORIOLI(  i,j  ) ) & ! [x,y,z->u,y,z]
+                               * ( MOMY   (k,i+1,j  )+MOMY   (k,i,j  ) &
+                                 + MOMY   (k,i+1,j-1)+MOMY   (k,i,j-1) )   ! [x,v,z->u,y,z]
+                div = divdmp_coef / dtrk * FDX(i) * ( DDIV(k,i+1,j)-DDIV(k,i,j) ) ! divergence damping
+                MOMX_RK(k,i,j) = MOMX_RK(k,i,j) + dtrk * ( cor + div )
+             endif
           enddo
        enddo
     enddo
@@ -2571,12 +2651,12 @@ contains
        BND_D, BND_U ) ! (in)
 
 
-    !$omp parallel private(i,j,k,advcv,advch,div,pgft)
+    !$omp parallel private(i,j,k,advcv,advch,div,pgft,cor)
 
     !-----< update momentum (y) >-----
 
     !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft)
+    !$acc parallel loop async collapse(3) default(present) private(advcv,advch,div,pgft,cor)
     do j = JJS, min(JJE, JEH)
        do i = IIS, IIE
           !OCL NORECURRENCE
@@ -2591,6 +2671,13 @@ contains
                 + dtrk * ( advcv + advch        & ! advection
                 - pgft         & ! pressure gradient force
                 + MOMY_t(k,i,j)      ) ! physics tendency
+             if ( lcd ) then
+                cor = - 0.125_RP * ( CORIOLI(  i  ,j+1)+CORIOLI(  i  ,j) ) & ! [x,y,z->x,v,z]
+                                 * ( MOMX   (k,i  ,j+1)+MOMX   (k,i  ,j) &
+                                   + MOMX   (k,i-1,j+1)+MOMX   (k,i-1,j) )   ! [u,y,z->x,v,z]
+                div = divdmp_coef / dtrk * FDY(j) * ( DDIV(k,i,j+1)-DDIV(k,i,j) ) ! divergence damping
+                MOMY_RK(k,i,j) = MOMY_RK(k,i,j) + dtrk * ( cor + div )
+             endif
           enddo
        enddo
     enddo
@@ -2685,8 +2772,8 @@ contains
                                                          DENS0, MOMZ0, MOMX0, MOMY0, RHOT0,                  &
                                                          DENS, MOMZ, MOMX, MOMY, RHOT,                       &
                                                          DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,             &
-                                                         DPRES0, RT2P, wdamp_coef,                           &
-                                                         CDZ, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,            &
+                                                         DPRES0, RT2P, CORIOLI, wdamp_coef, divdmp_coef, DDIV, &
+                                                         CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
                                                          J33G, REF_dens, REF_rhot, dtrk                      )
 #endif
 
