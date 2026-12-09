@@ -1190,12 +1190,17 @@ contains
              end do
           enddo
           enddo
+          ! a later read (in-run resume, TIME_DT_RESUME) replaces the device copies, which the time step uses
+          !$acc update device(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC) if_present
        else
+          ! a later read: the device copies are replaced first, as ATMOS_vars_fillhalo then runs on the GPU
+          !$acc update device(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC) if_present
           call ATMOS_vars_fillhalo
        end if
 
-       ! from here on the model state lives on the GPU: the time step runs on the device copies,
-       ! and ATMOS_vars_host_sync copies them back for the output done on the host
+       ! from the first read on the model state lives on the GPU: the time step runs on the device copies,
+       ! and ATMOS_vars_host_sync copies them back for the output done on the host (on a later read the
+       ! data are present and these directives do nothing)
        !$acc enter data copyin(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC) &
        !$acc            create(DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, &
        !$acc                   DENS_tp, MOMZ_tp, RHOU_tp, RHOV_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOH_p, RHOQ_tp, &

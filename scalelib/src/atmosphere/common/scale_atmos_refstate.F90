@@ -754,9 +754,6 @@ contains
        ! output reference profile
        call ATMOS_REFSTATE_write
 
-       ! keep the copies used by the dynamics on the GPU up to date
-       !$acc update device(ATMOS_REFSTATE_dens, ATMOS_REFSTATE_pott, ATMOS_REFSTATE_qv, ATMOS_REFSTATE_pres) if_present
-
     endif
 
     return
@@ -933,6 +930,10 @@ contains
     call GCONV_2Dto3Dtopology( pott, 1, ATMOS_REFSTATE_pott, .true.)
     call GCONV_2Dto3Dtopology( qv,   1, ATMOS_REFSTATE_qv,   .true.)
 
+    ! during the run (an update, or an in-run resume) the dynamics keeps these arrays on the GPU, and
+    ! COMM_vars8 exchanges the halos there: the new values go to the GPU first, and come back with the halos
+    !$acc update device(ATMOS_REFSTATE_dens, ATMOS_REFSTATE_temp, ATMOS_REFSTATE_pres, ATMOS_REFSTATE_pott, &
+    !$acc               ATMOS_REFSTATE_qv) if_present
     call COMM_vars8( ATMOS_REFSTATE_dens(:,:,:), 1 )
     call COMM_vars8( ATMOS_REFSTATE_temp(:,:,:), 2 )
     call COMM_vars8( ATMOS_REFSTATE_pres(:,:,:), 3 )
@@ -943,6 +944,9 @@ contains
     call COMM_wait ( ATMOS_REFSTATE_pres(:,:,:), 3, .false. )
     call COMM_wait ( ATMOS_REFSTATE_pott(:,:,:), 4, .false. )
     call COMM_wait ( ATMOS_REFSTATE_qv  (:,:,:), 5, .false. )
+    !$acc wait
+    !$acc update host(ATMOS_REFSTATE_dens, ATMOS_REFSTATE_temp, ATMOS_REFSTATE_pres, ATMOS_REFSTATE_pott, &
+    !$acc             ATMOS_REFSTATE_qv) if_present
 
     return
   end subroutine ATMOS_REFSTATE_calc3D
