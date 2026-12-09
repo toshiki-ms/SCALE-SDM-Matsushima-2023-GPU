@@ -438,7 +438,7 @@ contains
     real(RP), intent(in)  :: J13G(KA,IA,JA,7)
     real(RP), intent(in)  :: J23G(KA,IA,JA,7)
     real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: MAPF(IA,JA,2,7)
+    real(RP), intent(in)  :: MAPF(IA,JA,2,4)
     logical,  intent(in)  :: TwoD
     real(RP), intent(in)  :: RCDZ(KA)
     real(RP), intent(in)  :: RCDX(IA)
@@ -449,16 +449,18 @@ contains
     logical,  intent(in)  :: BND_U
     integer :: k, i, j
 
-!$acc data copy(DDIV) copyin(MOMZ, MOMX, MOMY, GSQRT, J13G, J23G, MAPF, RCDZ, RCDX, RCDY, RFDZ, FDZ)
+    ! asynchronous (no synchronisation inside a CUDA graph): the large step keeps the arrays on the device, so the
+    ! data region moves nothing
+!$acc data copy(DDIV) copyin(MOMZ, MOMX, MOMY, GSQRT, J13G, J23G, MAPF, RCDZ, RCDX, RCDY, RFDZ, FDZ) async
     call PROF_rapstart("DYN_divercence", 2)
 
-    ! 3D divergence
+    ! 3D divergence at the levels that the divergence damping uses (KS to KE+1)
 
     if ( TwoD ) then
        !$omp parallel do private(j,k) OMP_SCHEDULE_
        !$acc parallel loop async collapse(2) default(present)
        do j = JS, JE+1
-       do k = KS-1, KE+1
+       do k = KS, KE+1
           DDIV(k,IS,j) = ( MOMZ(k,IS,j) - MOMZ(k-1,IS,j) ) * RCDZ(k) &
                        + ( MOMY(k,IS,j  ) - MOMY(k,IS,j-1) ) * RCDY(j)
        enddo
@@ -486,7 +488,7 @@ contains
        !$acc parallel loop async collapse(3) default(present)
        do j = JS, JE+1
        do i = IS, IE+1
-       do k = KS-1, KE+1
+       do k = KS, KE+1
           DDIV(k,i,j) = ( MOMZ(k,i,j) - MOMZ(k-1,i  ,j  ) ) * RCDZ(k) &
                       + ( MOMX(k,i  ,j  ) - MOMX(k,i-1,j  ) ) * RCDX(i) &
                       + ( MOMY(k,i  ,j  ) - MOMY(k,i,  j-1) ) * RCDY(j)

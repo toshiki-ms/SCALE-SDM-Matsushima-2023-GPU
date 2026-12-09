@@ -539,7 +539,8 @@ contains
     use scale_monitor, only: &
        MONITOR_put
     use scale_atmos_dyn_tinteg_short, only: &
-       ATMOS_DYN_tinteg_short
+       ATMOS_DYN_tinteg_short, &
+       ATMOS_DYN_Tinteg_short_halo
     use scale_atmos_dyn_tinteg_tracer, only: &
        ATMOS_DYN_tinteg_tracer
     use scale_spnudge, only: &
@@ -1067,6 +1068,19 @@ contains
 
        call PROF_rapend  ("DYN_Large_Tendency", 2)
 
+       ! the divergence for the divergence damping of the short steps
+       if ( divdmp_coef > 0.0_RP ) then
+          call ATMOS_DYN_divergence( DDIV,                          & ! (out)
+                                     MOMZ, MOMX, MOMY,              & ! (in)
+                                     GSQRT, J13G, J23G, J33G, MAPF, & ! (in)
+                                     BND_D, BND_U, TwoD,            & ! (in)
+                                     RCDZ, RCDX, RCDY, RFDZ, FDZ    ) ! (in)
+       else if ( step == 1 ) then
+          !$acc kernels async
+          DDIV(:,:,:) = 0.0_RP
+          !$acc end kernels
+       endif
+
        !------------------------------------------------------------------------
        ! Start short time integration
        !------------------------------------------------------------------------
@@ -1094,6 +1108,20 @@ contains
                                     I_COMM_DENS, I_COMM_MOMZ, I_COMM_MOMX, I_COMM_MOMY, I_COMM_RHOT ) ! (in)
 
        call PROF_rapend  ("DYN_Short_Tinteg", 2)
+
+       if ( .not. ATMOS_DYN_Tinteg_short_halo ) then
+          ! the halos of the new state, for the next short step (RK4 exchanges them in its last stage)
+          call COMM_vars( DENS(:,:,:), I_COMM_DENS, recv_dir = dir_dens )
+          call COMM_vars( MOMZ(:,:,:), I_COMM_MOMZ, recv_dir = dir_momz )
+          call COMM_vars( MOMX(:,:,:), I_COMM_MOMX, recv_dir = dir_momx )
+          call COMM_vars( MOMY(:,:,:), I_COMM_MOMY, recv_dir = dir_momy )
+          call COMM_vars( RHOT(:,:,:), I_COMM_RHOT, recv_dir = dir_rhot )
+          call COMM_wait( DENS(:,:,:), I_COMM_DENS, .false., recv_dir = dir_dens )
+          call COMM_wait( MOMZ(:,:,:), I_COMM_MOMZ, .false., recv_dir = dir_momz )
+          call COMM_wait( MOMX(:,:,:), I_COMM_MOMX, .false., recv_dir = dir_momx )
+          call COMM_wait( MOMY(:,:,:), I_COMM_MOMY, .false., recv_dir = dir_momy )
+          call COMM_wait( RHOT(:,:,:), I_COMM_RHOT, .false., recv_dir = dir_rhot )
+       endif
 
 
        call FILE_HISTORY_set_disable( .false. )
